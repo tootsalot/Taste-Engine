@@ -52,6 +52,17 @@ def test_one_year(conn, make_client):
     assert earlier.new_authors == 1
 
 
+def test_this_year_is_the_profiles_local_year(conn, make_client):
+    from datetime import datetime, timezone
+
+    synced(conn, make_client)  # the profile is on Phoenix time (UTC-7)
+    new_year_utc = datetime(2027, 1, 1, 3, 0, tzinfo=timezone.utc)  # still 31 December there
+    assert bookstats.load(conn, now=new_year_utc).this_year == "2026"
+    assert bookstats.load(conn, now=datetime(2027, 1, 1, 8, 0, tzinfo=timezone.utc)).this_year == (
+        "2027"
+    )
+
+
 def test_an_empty_library(conn):
     s = bookstats.load(conn)
     assert (s.reads, s.unique, s.years, s.per_year) == (0, 0, [], [])

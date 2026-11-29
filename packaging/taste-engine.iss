@@ -6,6 +6,15 @@
 ; Per user, no admin prompt: installs to %LOCALAPPDATA%\Programs\Taste Engine. Profiles
 ; and settings live in %LOCALAPPDATA%\taste-engine, outside the install folder, so
 ; updating or repairing never touches them. Uninstall deletes them only when asked.
+;
+; Weekly backups go to <data folder>\backups unless a folder is chosen. Setup asks on a
+; "Backups" page (not in a silent install, and not when the app has already recorded an
+; answer) and records it by running the installed app with --set-backup-folder. A chosen
+; folder is the person's own. Uninstall asks about backups separately from the data ("Also
+; delete my backups", with the folder shown), and deleting them is the app's job
+; (--delete-backups): only the backup files it made, never the rest of a folder. The app
+; writes a chosen folder's path to <data folder>\backup_folder.txt (taste/auto_backup.py)
+; so the uninstaller can show it.
 
 #ifndef AppVersion
   #error Pass /DAppVersion=x.y.z (scripts/build_release.py does)
@@ -111,6 +120,8 @@ var
   InstalledVersion: String;  // '' when Taste Engine isn't installed for this user
   UninstallCommand: String;
   MaintenancePage: TInputOptionWizardPage;
+  BackupPage: TInputDirWizardPage;
+  BackupChoiceRecorded: Boolean;  // the app already has an answer to "where should backups go"
   Leaving: Boolean;  // closing setup on purpose, so don't ask "Exit Setup?"
 
 // The next number in a dotted version, removed from the front of S.
@@ -166,11 +177,70 @@ begin
   Result := True;
 end;
 
+// Whether the app's window state file says backups were already answered. The app writes
+// the file itself, always as `"backup_folder_chosen": true` (json.dumps, indent 2), so a
+// plain search is enough and no JSON reader is needed.
+function BackupAnswerRecorded: Boolean;
+var
+  Raw: AnsiString;
+begin
+  Result := LoadStringFromFile(ExpandConstant('{#DataFolder}\ui_state.json'), Raw)
+    and (Pos('"backup_folder_chosen": true', String(Raw)) > 0);
+end;
+
+// The command-line form of a folder: quoted, and a folder that ends in a backslash (a drive
+// root) gets a second one, or Windows reads \" as a quote inside the argument.
+function QuotedFolder(Folder: String): String;
+begin
+  if Folder <> '' then
+    if Folder[Length(Folder)] = '\' then
+      Folder := Folder + '\';
+  Result := '"' + Folder + '"';
+end;
+
+// A full path (C:\... or \\server\...) outside the data folder, which holds the profiles and
+// goes with them. The app checks that the folder can be written when it records it.
+function BackupFolderIsUsable(Folder: String): Boolean;
+var
+  Data: String;
+begin
+  Result := False;
+  Folder := Trim(Folder);
+  // Copy never fails on a short string, where Folder[2] would. A quote can't be in a Windows
+  // path, but one typed here would break the quoting of the command line later.
+  if not ((Copy(Folder, 2, 2) = ':\') or (Copy(Folder, 1, 2) = '\\'))
+     or (Pos('"', Folder) > 0) then
+  begin
+    MsgBox('Enter the folder''s full path, like C:\Backups.', mbError, MB_OK);
+    Exit;
+  end;
+  Data := ExpandConstant('{#DataFolder}');
+  if (CompareText(RemoveBackslashUnlessRoot(Folder), Data + '\backups') <> 0)
+     and (Pos(Lowercase(Data + '\'), Lowercase(Folder + '\')) = 1) then
+  begin
+    MsgBox('Choose a folder outside ' + Data + ', which holds your profiles and is deleted '
+      + 'with them.', mbError, MB_OK);
+    Exit;
+  end;
+  Result := True;
+end;
+
 procedure InitializeWizard;
 var
   Change: Integer;
   Action, Note: String;
 begin
+  // After the shortcut choices. Not shown when the app already has an answer (updates and
+  // repairs), and never in a silent install (no wizard at all).
+  BackupChoiceRecorded := BackupAnswerRecorded;
+  BackupPage := CreateInputDirPage(wpSelectTasks, 'Backups',
+    'Where should backups go?',
+    '{#AppName} saves a copy of each profile''s history, recaps and picture, never your '
+    + 'keys, once a week and keeping the last four (Settings > Backups changes both). Choose '
+    + 'a folder, or keep the one below.',
+    False, '');
+  BackupPage.Add('Backup folder:');
+  BackupPage.Values[0] := ExpandConstant('{#DataFolder}\backups');
   if not IsInstalled then
     Exit;
   Change := CompareVersions('{#AppVersion}', InstalledVersion);
@@ -198,7 +268,9 @@ end;
 function ShouldSkipPage(PageID: Integer): Boolean;
 begin
   Result := False;
-  if IsInstalled then
+  if PageID = BackupPage.ID then
+    Result := BackupChoiceRecorded
+  else if IsInstalled then
     Result := (PageID = wpLicense) or (PageID = wpSelectTasks);
 end;
 
@@ -207,6 +279,11 @@ var
   ResultCode: Integer;
 begin
   Result := True;
+  if CurPageID = BackupPage.ID then
+  begin
+    Result := BackupFolderIsUsable(BackupPage.Values[0]);
+    Exit;
+  end;
   if not IsInstalled then
     Exit;
   if (CurPageID = MaintenancePage.ID) and MaintenancePage.Values[1] then
@@ -232,6 +309,25 @@ begin
     Confirm := False;
 end;
 
+// The Backups page's answer goes to the app, which checks the folder and writes it and the
+// fact that it was chosen (kept default included) to its own files. A silent install never
+// asked, so it records nothing and the app asks the first time a backup is due.
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  ResultCode: Integer;
+  Folder: String;
+begin
+  if (CurStep <> ssPostInstall) or WizardSilent or BackupChoiceRecorded then
+    Exit;
+  Folder := RemoveBackslashUnlessRoot(Trim(BackupPage.Values[0]));
+  if not Exec(ExpandConstant('{app}\{#AppExe}'),
+              '--set-backup-folder ' + QuotedFolder(Folder) + ' '
+                + AddQuotes(ExpandConstant('{#DataFolder}')),
+              '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
+    SuppressibleMsgBox('{#AppName} couldn''t use ' + Folder + ' for backups. It will ask '
+      + 'again the first time it makes one.', mbInformation, MB_OK, IDOK);
+end;
+
 // Setup offers to close a running app (CloseApplications); the uninstaller can't, so it asks.
 // A silent uninstall gives up instead of waiting.
 function InitializeUninstall: Boolean;
@@ -246,15 +342,56 @@ begin
     end;
 end;
 
-// The uninstall question. Unticked by default: profiles stay unless asked.
-function AskToDeleteData: Boolean;
+// The folder the person chose for backups, or '' while the default is used. The app keeps
+// its path on one line in backup_folder.txt (UTF-8 with a byte order mark); any leftover
+// non-ASCII characters at the start, from a reader that didn't take the mark, are dropped.
+function CustomBackupFolder: String;
+var
+  Lines: TArrayOfString;
+begin
+  Result := '';
+  if LoadStringsFromFile(ExpandConstant('{#DataFolder}\backup_folder.txt'), Lines)
+     and (GetArrayLength(Lines) > 0) then
+    Result := Trim(Lines[0]);
+  while Result <> '' do
+  begin
+    if Result[1] <= #127 then
+      Break;
+    Delete(Result, 1, 1);
+  end;
+end;
+
+// Where the backups are: the folder the person chose, else the default one.
+function BackupsFolder: String;
+begin
+  Result := CustomBackupFolder;
+  if Result = '' then
+    Result := ExpandConstant('{#DataFolder}\backups');
+end;
+
+// The uninstall questions, both unticked by default: nothing is deleted unless asked.
+// "Also delete my profiles..." never touches backups, wherever they are. "Also delete my
+// backups" is its own box, and only shows when the backup folder is there.
+procedure AskWhatToDelete(var WipeData, WipeBackups: Boolean);
 var
   Form: TSetupForm;
-  Box: TNewCheckBox;
-  Note: TNewStaticText;
+  Box, BackupBox: TNewCheckBox;
+  Note, BackupNote: TNewStaticText;
   Button: TNewButton;
+  Backups: String;
+  HasBackups: Boolean;
+  FormHeight: Integer;
 begin
-  Form := CreateCustomForm(ScaleX(440), ScaleY(150), False, False);
+  WipeData := False;
+  WipeBackups := False;
+  Backups := BackupsFolder;
+  HasBackups := DirExists(Backups);
+  // Roomy on purpose: the notes wrap by the length of the data folder's path (a long user
+  // name adds a line), and a note must never run into the next box or the button.
+  FormHeight := ScaleY(165);
+  if HasBackups then
+    FormHeight := ScaleY(265);
+  Form := CreateCustomForm(ScaleX(440), FormHeight, False, False);
   try
     Form.Caption := 'Uninstall {#AppName}';
     Box := TNewCheckBox.Create(Form);
@@ -273,6 +410,25 @@ begin
     Note.WordWrap := True;
     Note.Caption := 'They''re in ' + ExpandConstant('{#DataFolder}') + '. Left unticked, '
       + 'they stay, and {#AppName} finds them if you install it again.';
+    if HasBackups then
+    begin
+      BackupBox := TNewCheckBox.Create(Form);
+      BackupBox.Parent := Form;
+      BackupBox.Left := ScaleX(16);
+      BackupBox.Top := ScaleY(112);
+      BackupBox.Width := Form.ClientWidth - ScaleX(32);
+      BackupBox.Height := ScaleY(20);
+      BackupBox.Caption := 'Also delete my backups';
+      BackupBox.Checked := False;
+      BackupNote := TNewStaticText.Create(Form);
+      BackupNote.Parent := Form;
+      BackupNote.Left := ScaleX(34);
+      BackupNote.Top := ScaleY(138);
+      BackupNote.Width := Form.ClientWidth - ScaleX(50);
+      BackupNote.WordWrap := True;
+      BackupNote.Caption := Backups + #13#10 + 'Only the backup files {#AppName} made are '
+        + 'deleted; anything else in that folder stays. Left unticked, they all stay.';
+    end;
     Button := TNewButton.Create(Form);
     Button.Parent := Form;
     Button.Caption := 'Continue';
@@ -284,33 +440,83 @@ begin
     Button.Top := Form.ClientHeight - Button.Height - ScaleY(14);
     Form.ActiveControl := Button;
     Form.FlipAndCenterIfNeeded(True, UninstallProgressForm, False);
-    Result := (Form.ShowModal = mrOk) and Box.Checked;
+    if Form.ShowModal = mrOk then
+    begin
+      WipeData := Box.Checked;
+      if HasBackups then
+        WipeBackups := BackupBox.Checked;
+    end;
   finally
     Form.Free;
   end;
 end;
 
+// The app deletes the backup files it made (and the emptied folders), nothing else. There
+// is no fallback here: deleting a folder wholesale could take what the person keeps in
+// a folder they chose.
+procedure DeleteBackups;
+var
+  ResultCode: Integer;
+  Folder: String;
+begin
+  Folder := RemoveBackslashUnlessRoot(BackupsFolder);
+  if not Exec(ExpandConstant('{app}\{#AppExe}'),
+              '--delete-backups ' + QuotedFolder(Folder) + ' '
+                + AddQuotes(ExpandConstant('{#DataFolder}')),
+              '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
+    MsgBox('Your backups couldn''t be deleted. You can delete the {#AppName} backup files in '
+      + Folder + ' yourself.', mbInformation, MB_OK);
+end;
+
+// If the app can't run: the app's own entries in the data folder, one by one. Never the
+// backups folder, which only DeleteBackups (the app) may clean up.
+procedure DeleteOwnedEntries(Folder: String);
+begin
+  DelTree(Folder + '\profiles', True, True, True);
+  DelTree(Folder + '\recaps', True, True, True);
+  DelTree(Folder + '\cache', True, True, True);
+  DelTree(Folder + '\reports', True, True, True);
+  DeleteFile(Folder + '\ui_state.json');
+  DeleteFile(Folder + '\backup_folder.txt');
+  DeleteFile(Folder + '\taste.db');
+  DeleteFile(Folder + '\taste.db-journal');
+  DeleteFile(Folder + '\taste.db-wal');
+  DeleteFile(Folder + '\taste.db-shm');
+  RemoveDir(Folder);  // only when nothing is left in it
+end;
+
 // The app deletes its own keys (it knows how they're named in Credential Manager), then
-// the data folder. If it can't run, the folder still goes; the keys may stay.
-procedure DeleteData;
+// its data. If it can't run, the data still goes; the keys may stay. Backups are left for
+// DeleteBackups, so the folder itself stays while any remain.
+procedure DeleteData(BackupsDeleted: Boolean);
 var
   ResultCode: Integer;
   Folder: String;
 begin
   Folder := ExpandConstant('{#DataFolder}');
-  if not Exec(ExpandConstant('{app}\{#AppExe}'), '--delete-all-data', '', SW_HIDE,
+  // The folder goes with the flag: the app would otherwise follow a TASTE_DATA_DIR set
+  // for the user, and delete another folder than the one the question named.
+  if not Exec(ExpandConstant('{app}\{#AppExe}'), '--delete-all-data ' + AddQuotes(Folder), '', SW_HIDE,
               ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
-    DelTree(Folder, True, True, True);
-  if DirExists(Folder) then
+    DeleteOwnedEntries(Folder);
+  if DirExists(Folder) and (BackupsDeleted or not DirExists(Folder + '\backups')) then
     MsgBox('Some of your data couldn''t be deleted. You can delete this folder yourself:'
       + #13#10 + Folder, mbInformation, MB_OK);
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  WipeData, WipeBackups: Boolean;
 begin
   // Before the files go, while the app is still there to delete its keys. A silent
-  // uninstall never deletes data.
+  // uninstall never deletes anything. Backups first, while the note naming a chosen
+  // folder is still there, and so the data folder can be emptied after.
   if (CurUninstallStep = usUninstall) and not UninstallSilent then
-    if AskToDeleteData then
-      DeleteData;
+  begin
+    AskWhatToDelete(WipeData, WipeBackups);
+    if WipeBackups then
+      DeleteBackups;
+    if WipeData then
+      DeleteData(WipeBackups);
+  end;
 end;

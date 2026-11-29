@@ -6,14 +6,14 @@ from threading import Event
 import pytest
 from PySide6.QtWidgets import QDialog
 
-from taste import profiles, recommend, settings
+from taste import auto_backup, profiles, recommend, settings
 from taste.desktop import main_window
 from taste.desktop.context import AppContext
 from taste.desktop.main_window import MainWindow
 from taste.desktop.workers import ModelCheckWorker
 from taste.recommend import comparison
 from taste.secrets_store import SecretStore
-from tests.conftest import FakeKeyring
+from tests.conftest import FakeKeyring, wait_for_writes
 
 
 def checks(count=24):
@@ -43,6 +43,9 @@ def startup(qtbot, monkeypatch):
     monkeypatch.setattr(MainWindow, "make_recaps", lambda self: None)
     monkeypatch.setattr(MainWindow, "offer_past_recaps", lambda self: None)
     ChoiceDialog.opened = []
+    # Answered already: the weekly backup's first question is a sheet too, and the rating
+    # question waits for any sheet that is open (tests/test_auto_backup_ui.py covers that one).
+    auto_backup.keep_default()
     calls = []
 
     def check(conn, cancelled=None, progress=None):
@@ -153,6 +156,7 @@ def test_choice_sets_every_medium_and_recomputes_cached_lists(startup, qtbot, mo
     monkeypatch.setattr(win.for_you, "start_refresh", lambda fetch: refreshed.append(fetch))
     show_after_launch(win, qtbot)
     assert win.ask_rating_model(answer="similar")
+    wait_for_writes(win.ctx)  # the choice is saved off the UI thread (2026-11-27)
     conn = profiles.open_profile("me")
     try:
         assert {
@@ -172,6 +176,7 @@ def test_choosing_current_usual_still_recomputes(startup, qtbot, monkeypatch):
     monkeypatch.setattr(win.for_you, "start_refresh", lambda fetch: refreshed.append(fetch))
     show_after_launch(win, qtbot)
     win.ask_rating_model(answer="usual")
+    wait_for_writes(win.ctx)  # the choice is saved off the UI thread (2026-11-27)
     assert refreshed == [False]
 
 
@@ -184,6 +189,7 @@ def test_bound_dialog_signals_apply_choice_or_decide_later(startup, qtbot, monke
     dialog = ChoiceDialog.opened[0]
     dialog.selected = "details"
     dialog.accept() if use else dialog.reject()
+    wait_for_writes(win.ctx)  # the choice is saved off the UI thread (2026-11-27)
     assert asked() == (recommend.MODEL_SET_VERSION if use else 0)
     assert win.model_dialog is None
 
@@ -201,6 +207,7 @@ def test_real_dialog_use_button_applies_selected_model(startup, qtbot, monkeypat
     dialog = win.model_dialog
     dialog.choices["similar"].setChecked(True)
     dialog.use_button.click()
+    wait_for_writes(win.ctx)  # the choice is saved off the UI thread (2026-11-27)
     assert asked() == recommend.MODEL_SET_VERSION
     conn = profiles.open_profile("me")
     try:
@@ -363,7 +370,6 @@ def test_stale_worker_cannot_offer_or_mark(startup, qtbot, monkeypatch, change):
     elif change == "version":
         monkeypatch.setattr(recommend, "MODEL_SET_VERSION", recommend.MODEL_SET_VERSION + 1)
     else:
-        win.CLOSE_WAIT_MS = 1
         win.close()
     # Prevent a new valid check from hiding a stale result's incorrect write.
     monkeypatch.setattr(win, "_maybe_check_rating_model", lambda: None)
@@ -436,3 +442,21 @@ def test_worker_error_does_not_print_private_exception_values(startup, monkeypat
     worker.run()
     assert messages == ["The rating check stopped on an unexpected error (ValueError)."]
     assert "private-made-up-token" not in str(capsys.readouterr())
+
+
+def test_the_question_never_replaces_a_sheet_someone_is_reading(startup, qtbot, monkeypatch):
+    """A check that ended while a result's sheet was open opened the question over it and
+    the sheet vanished. It waits, and asks once the sheet is closed."""
+    from taste.desktop import sheets
+
+    make, _ = startup
+    monkeypatch.setattr(main_window, "SHEET_RETRY_MS", 30)
+    win = make()
+    reading = sheets.notify(win, "Reading", "Something the person is reading.")
+    win.sync_on_launch()
+    win.show()
+    qtbot.waitUntil(lambda: win._model_offer is not None)
+    qtbot.wait(150)  # several retries
+    assert not ChoiceDialog.opened and sheets.current_sheet(win) is reading
+    reading.reject()
+    qtbot.waitUntil(lambda: bool(ChoiceDialog.opened), timeout=3000)

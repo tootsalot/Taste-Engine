@@ -13,7 +13,7 @@ from taste.desktop.context import AppContext
 from taste.desktop.for_you import EMPTY, EMPTY_AFTER_RUN, MixedList, RecCard, mixed_note, score_text
 from taste.recommend import Rec
 from taste.secrets_store import SecretStore
-from tests.conftest import FakeKeyring
+from tests.conftest import FakeKeyring, wait_for_writes
 from tests.fake_images import FakeImageSession
 
 
@@ -237,6 +237,7 @@ def test_real_page_filters_without_recomputing_and_dismisses_the_surprise(
         assert conn.execute("SELECT COUNT(*) FROM rec_runs").fetchone()[0] == runs
         surprise = tab.surprise
         tab.surprise_card.dismiss_button.click()
+        wait_for_writes(win.ctx)
         assert surprise.item_key not in {rec.item_key for rec in tab.all_recs}
         assert surprise.facts["source_item_key"] not in {
             rec.item_key for rec in recommend.latest(conn, surprise.facts["list_kind"])[0]
@@ -245,3 +246,21 @@ def test_real_page_filters_without_recomputing_and_dismisses_the_surprise(
     finally:
         conn.close()
         win.ctx.shutdown()
+
+
+def test_a_dismissed_surprise_leaves_its_card_when_the_other_picks_stay(qtbot):
+    ctx = AppContext(store=SecretStore(backend=FakeKeyring()), image_session=FakeImageSession())
+    tab = MixedList()
+    qtbot.addWidget(tab)
+    tab.set_profile("example")
+    tab.set_recs(picks(), True)
+    tab.render(ctx, lambda url: None, lambda kind, key: None)
+    try:
+        assert tab.surprise_card is not None
+        # The same grid of picks, saved again without the surprise (it was hidden).
+        tab.set_recs([rec for rec in picks() if not rec.facts.get("outside_usual")], True)
+        assert tab.dirty  # so the page draws this tab again
+        tab.render(ctx, lambda url: None, lambda kind, key: None)
+        assert tab.surprise is None and tab.surprise_card is None
+    finally:
+        ctx.shutdown()

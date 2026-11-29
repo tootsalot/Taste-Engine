@@ -1,9 +1,10 @@
-"""Profile dialogs and the question about choosing a rating model."""
+"""Profile sheets and the question about choosing a rating model (all in-app sheets,
+taste.desktop.sheets)."""
 
 from __future__ import annotations
 
-from PySide6.QtCore import QRegularExpression, Qt
-from PySide6.QtGui import QFont, QRegularExpressionValidator
+from PySide6.QtCore import QRegularExpression, QSize, Qt
+from PySide6.QtGui import QRegularExpressionValidator
 from PySide6.QtWidgets import (
     QButtonGroup,
     QDialog,
@@ -20,17 +21,23 @@ from PySide6.QtWidgets import (
 
 from taste import settings
 from taste.desktop import theme
+from taste.desktop.sheets import CLOSE_ROOM, Sheet
 from taste.desktop.widgets import Card, card_title, heading, label
 from taste.recommend import comparison
 
 
-class NewProfileDialog(QDialog):
+class NewProfileDialog(Sheet):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.setWindowTitle("New profile")
         self.setMinimumWidth(420)
+        self.set_preferred(QSize(480, 0))
         layout = QVBoxLayout(self)
-        layout.addWidget(heading("New profile", 22))
+        layout.setContentsMargins(28, 26, 28, 22)
+        layout.setSpacing(12)
+        title = heading("New profile", 22)
+        title.setContentsMargins(0, 0, CLOSE_ROOM - 10, 0)
+        layout.addWidget(title)
         layout.addWidget(
             label("Each profile has its own API keys, settings, and data.", role="muted", wrap=True)
         )
@@ -59,11 +66,14 @@ class NewProfileDialog(QDialog):
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
 
+    def initial_focus(self):
+        return self.profile_id
+
     def values(self) -> tuple[str, str]:
         return self.profile_id.text().strip(), self.display_name.text().strip()
 
 
-class ConfirmDeleteDialog(QDialog):
+class ConfirmDeleteDialog(Sheet):
     """Deleting a profile is permanent, so it takes typing the profile ID."""
 
     def __init__(self, profile_id: str, parent=None) -> None:
@@ -71,8 +81,13 @@ class ConfirmDeleteDialog(QDialog):
         self.expected = profile_id
         self.setWindowTitle("Delete profile")
         self.setMinimumWidth(440)
+        self.set_preferred(QSize(480, 0))
         layout = QVBoxLayout(self)
-        layout.addWidget(heading("Delete this profile?", 22))
+        layout.setContentsMargins(28, 26, 28, 22)
+        layout.setSpacing(12)
+        title = heading("Delete this profile?", 22)
+        title.setContentsMargins(0, 0, CLOSE_ROOM - 10, 0)
+        layout.addWidget(title)
         layout.addWidget(
             label(
                 f"This permanently deletes the profile's data and its saved API keys. "
@@ -95,21 +110,25 @@ class ConfirmDeleteDialog(QDialog):
         self.buttons.rejected.connect(self.reject)
         layout.addWidget(self.buttons)
 
+    def initial_focus(self):
+        return self.confirm
 
-class ModelChoiceDialog(QDialog):
+
+class ModelChoiceDialog(Sheet):
     """One choice for the four rated lists, with each held-out check in plain words."""
 
     def __init__(self, checks: dict, selected: str = "usual", parent=None) -> None:
         super().__init__(parent)
         self.setWindowTitle("Choose a rating model")
-        self.setWindowModality(Qt.WindowModality.WindowModal)
         self.resize(900, 740)
+        self.set_preferred(QSize(900, 740))
         self.setMinimumSize(640, 460)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(24, 24, 24, 24)
+        layout.setContentsMargins(28, 26, 28, 24)
         layout.setSpacing(theme.GAP)
         title = heading("How should For You guess your ratings?", 24)
         title.setWordWrap(True)
+        title.setContentsMargins(0, 0, CLOSE_ROOM - 10, 0)
         layout.addWidget(title)
         layout.addWidget(
             label(
@@ -139,7 +158,7 @@ class ModelChoiceDialog(QDialog):
             card.body.setSpacing(4)
             row = QHBoxLayout()
             radio = QRadioButton(title, card)
-            radio.setFont(theme.heading_font(theme.CARD_TITLE_PX, QFont.Weight.DemiBold))
+            radio.setFont(theme.card_title_font())  # reads as the card's title
             radio.setProperty("model_name", name)
             self.group.addButton(radio)
             self.choices[name] = radio
@@ -206,6 +225,9 @@ class ModelChoiceDialog(QDialog):
         button = self.sender()
         if button is not None:
             self.details[button.property("model_name")].setVisible(checked)
+
+    def initial_focus(self):
+        return self.group.checkedButton() or self
 
     def choice(self) -> str | None:
         if self.result() != QDialog.DialogCode.Accepted:

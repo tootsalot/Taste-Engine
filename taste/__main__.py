@@ -14,7 +14,12 @@ from taste.recommend import cross_lab, lab
 
 
 def cmd_sync(conn: sqlite3.Connection, profile_id: str, source: str, quick: bool = False) -> int:
-    results = runner.sync_sources(conn, profile_id, source, quick=quick)
+    try:
+        results = runner.sync_sources(conn, profile_id, source, quick=quick)
+    except KeyboardInterrupt:
+        # Every source has already stopped at its next message and closed its connection.
+        print("Sync stopped. What was saved is kept, and the next sync resumes.", file=sys.stderr)
+        return 130
     return 0 if all(results.values()) else 1
 
 
@@ -183,7 +188,8 @@ def status_lines(conn: sqlite3.Connection) -> list[str]:
     ]
     width = max(len(t) for t in tables)
     for table in tables:
-        count = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+        quoted = '"' + table.replace('"', '""') + '"'
+        count = conn.execute(f"SELECT COUNT(*) FROM {quoted}").fetchone()[0]
         lines.append(f"  {table:<{width}}  {count:>8,}")
     return lines
 

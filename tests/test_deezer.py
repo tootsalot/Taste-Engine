@@ -4,11 +4,21 @@ from datetime import timedelta
 
 from taste import enrich, images, recommend
 from tests.fake_recs import DEEZER_PHOTO, FakeDeezer
-from tests.test_enrich import NOW_DT
+from tests.test_enrich import NOW_DT, guarded
 
 
 def stored(conn):
     return dict(conn.execute("SELECT artist_key, picture_url FROM stg_deezer_artists"))
+
+
+def test_deezer_fetch_outside_a_transaction(conn, make_client):
+    fake = FakeDeezer({"Example New Y": [("Example New Y", "bbb")]})
+    client = guarded(conn, make_client, fake)
+    assert enrich.fetch_deezer_pictures(conn, client, ["Example New Y", "Example Nobody"], NOW_DT)
+    assert client.calls == 2
+    assert stored(conn) == {"example new y": DEEZER_PHOTO.format("bbb"), "example nobody": None}
+    run = conn.execute("SELECT status FROM sync_runs WHERE source = 'deezer'").fetchone()
+    assert run[0] == "success"
 
 
 def test_only_an_exact_name_match_counts(conn, make_client):

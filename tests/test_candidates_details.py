@@ -1,6 +1,7 @@
 """Ridge details learn metadata corrections from training ratings only."""
 
 import math
+import random
 from dataclasses import replace
 from datetime import date
 
@@ -145,6 +146,70 @@ def test_ridge_solver_handles_redundant_constant_and_zero_columns():
     assert candidates.ridge_weights(gram, rhs, 1) == weights
 
 
+def _reference_ridge_weights(gram, rhs, penalty):
+    """The Cholesky solver as it was before it skipped zero factors, kept to compare."""
+    size = len(rhs)
+    lower = [[0.0] * size for _ in range(size)]
+    for i in range(size):
+        row = lower[i]
+        for j in range(i):
+            other = lower[j]
+            value = gram[i][j]
+            for k in range(j):
+                value -= row[k] * other[k]
+            row[j] = value / other[j]
+        diagonal = gram[i][i] + penalty
+        for k in range(i):
+            diagonal -= row[k] * row[k]
+        if diagonal <= 0:
+            raise ValueError("The ridge normal matrix must be positive definite.")
+        row[i] = math.sqrt(diagonal)
+    forward = [0.0] * size
+    for i in range(size):
+        value = rhs[i]
+        for j in range(i):
+            value -= lower[i][j] * forward[j]
+        forward[i] = value / lower[i][i]
+    weights = [0.0] * size
+    for i in range(size - 1, -1, -1):
+        value = forward[i]
+        for j in range(i + 1, size):
+            value -= lower[j][i] * weights[j]
+        weights[i] = value / lower[i][i]
+    return weights
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_ridge_weights_identical_with_sparse_input(seed):
+    # Indicator columns like the Details design (mostly 0, some 1) plus a few scaled
+    # numbers, some columns never used, and only the lower triangle filled, as
+    # _details_design leaves it. Equality is exact: no approx.
+    rng = random.Random(seed)
+    size, titles = 40, 60
+    dense = rng.random() < 0.5
+    design = []
+    for _ in range(titles):
+        vector = [0.0] * size
+        for column in range(size - 8):
+            if column % 7 != 3 and rng.random() < 0.12:
+                vector[column] = 1.0
+        for column in range(size - 8, size):
+            if rng.random() < 0.7:
+                vector[column] = rng.gauss(0, 1)
+        design.append(vector)
+    gram = [[0.0] * size for _ in range(size)]
+    for i in range(size):
+        for j in range(i + 1 if not dense else size):
+            gram[i][j] = sum(vector[i] * vector[j] for vector in design)
+    rhs = [sum(vector[i] * rng.gauss(0, 2) for vector in design) for i in range(size)]
+    for penalty in (1, 3, 10, 30, 100, 0.5):
+        before = [row[:] for row in gram], rhs[:]
+        assert candidates.ridge_weights(gram, rhs, penalty) == _reference_ridge_weights(
+            gram, rhs, penalty
+        )
+        assert (gram, rhs) == before
+
+
 def test_sparse_design_cross_terms_match_a_dense_reference():
     ratings = [8.0, 6.0, 9.0, 3.0, 4.0, 6.0]
     rows = [(key, mine, 7.0) for key, mine in enumerate(ratings, 1)]
@@ -206,6 +271,30 @@ def test_details_tuning_refits_the_line_and_encoder_inside_each_training_fold(co
     candidates.fit_details(rows, facts, context)
     assert seen[:-1] == [{key for key, _, _ in rows if key % 5 != fold} for fold in range(5)]
     assert seen[-1] == {key for key, _, _ in rows}
+
+
+def test_details_cache_keeps_weights_not_the_gram_matrix(conn):
+    rows = [(key, 9.0 if key % 2 else 3.0, 6.0) for key in range(1, 41)]
+    facts = {key: {"media_type": "tv" if key % 2 else "movie"} for key, _, _ in rows}
+    context = candidates.Context(conn, "anime", dict.fromkeys(facts, 6.0), date(2026, 1, 1))
+    predict = candidates.fit_details(rows, facts, context)
+    slots = {key[3]: slot for key, slot in context.cache.items() if key[0] == "details"}
+    assert len(slots) == 6  # five inner folds and the whole training set
+    whole = slots[tuple(rows)]
+    for slot in slots.values():
+        assert len(slot["design"]) == 2  # the line and the encoder's tables
+        if slot is not whole:
+            # An inner fold needs every penalty, so it keeps weights and drops the Gram.
+            assert set(slot["weights"]) == set(candidates.DETAIL_PENALTIES)
+            assert "gram" not in slot
+    # The whole set solved only the penalty the check chose, and the weights are exactly
+    # what solving the design gives.
+    assert set(whole["weights"]) == {predict.penalty}
+    raw = candidates._detail_raw(rows, facts, context)
+    _, _, gram, rhs = candidates._details_design(rows, facts, raw)
+    for penalty, weights in whole["weights"].items():
+        assert weights == candidates.ridge_weights(gram, rhs, penalty)
+    assert predict.penalty in candidates.DETAIL_PENALTIES
 
 
 @pytest.mark.parametrize("medium", ("anime", "film", "tv", "book"))

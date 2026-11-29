@@ -64,8 +64,10 @@ class SyncRun:
 
     def finish(self, status: str, error_message: str | None = None) -> None:
         self.save()
+        # The first outcome stands: a source that finished as success and then had its
+        # summary message raise (another source stopped the sync) committed its data.
         self.conn.execute(
             "UPDATE sync_runs SET status = ?, ended_at = ?, error_message = ? "
-            "WHERE sync_run_id = ?",
+            "WHERE sync_run_id = ? AND status <> 'success'",
             (status, utc_now(), error_message, self.run_id),
         )

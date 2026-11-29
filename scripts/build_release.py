@@ -35,10 +35,10 @@ APP_NAME = "taste-engine"
 ISS = ROOT / "packaging" / "taste-engine.iss"
 
 
-# Pages the built app's window stacks: Dashboard, For You, Reports, Rev, Settings, and
-# the empty state before a profile exists. tests/test_build_release.py checks this
+# Pages the built app's window stacks: Dashboard, For You, Reports, Rev, Settings, the Search
+# results page, and the empty state before a profile exists. tests/test_build_release.py checks this
 # against the real window, so a new page can't make a release fail at the last step.
-SMOKE_PAGES = 6
+SMOKE_PAGES = 7  # the five pages, the Search results page, and the welcome screen
 
 
 def version() -> str:

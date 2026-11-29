@@ -65,9 +65,20 @@ def compare(conn: sqlite3.Connection, year: int | str) -> dict[str, dict]:
             Counter(g for item, _, _ in rows for g in set(genres.get(item, [])))
             for rows in (now, before)
         ]
+        # Hidden adult shows count in the shares, but a genre only they carry is never
+        # named while they're hidden.
+        hidden = activity.hidden_items(conn) if kind == "anime" else set()
+        named = {
+            g
+            for rows in (now, before)
+            for item, _, _ in rows
+            if item not in hidden
+            for g in genres.get(item, [])
+        }
         changes = [
             (g, shares[0][g] / len(now), shares[1][g] / len(before))
             for g in shares[0].keys() | shares[1].keys()
+            if g in named
         ]
         changes.sort(key=lambda x: (-(x[1] - x[2]), x[0]))
         growing = next((c for c in changes if c[1] - c[2] >= 0.1), None)

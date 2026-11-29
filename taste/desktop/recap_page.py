@@ -38,9 +38,9 @@ from PySide6.QtWidgets import (
 from taste import activity, recap, settings
 from taste.activity import Period
 from taste.desktop import motion, theme, ui_state
-from taste.desktop.context import AppContext
-from taste.desktop.widgets import Card, LazyPage, Segmented, heading, label, section
-from taste.desktop.workers import RecapWorker
+from taste.desktop.context import AppContext, profile_guard
+from taste.desktop.widgets import Card, LazyPage, Segmented, heading, label, page_title, section
+from taste.desktop.workers import RecapWorker, SaveWorker, save_name, tag_saves
 
 TITLE = "Rev"
 SIDE_WIDTH = 380
@@ -173,6 +173,12 @@ class Deck(QWidget):
         if not self.cards:
             return
         painter = QPainter(self)
+        try:
+            self._paint(painter)
+        finally:
+            painter.end()  # also when drawing fails: an open painter outlived the widget
+
+    def _paint(self, painter: QPainter) -> None:
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
         # Far ones first, so the current card is drawn on top.
@@ -200,7 +206,6 @@ class Deck(QWidget):
             fade.setColorAt(0, QColor(theme.SURFACE))
             fade.setColorAt(1, clear)
             painter.fillRect(QRectF(min(x0, x1), 0, edge, self.height()), fade)
-        painter.end()
 
     def mousePressEvent(self, event) -> None:  # noqa: N802 (Qt naming)
         point = QPointF(event.position().x(), self.height() / 2)
@@ -213,6 +218,8 @@ class Deck(QWidget):
 
 
 class RecapPage(LazyPage, QWidget):
+    saved = Signal(list)  # a save ended: the paths written (fewer than asked if it failed)
+
     def __init__(self, ctx: AppContext) -> None:
         super().__init__()
         self.ctx = ctx
@@ -227,6 +234,7 @@ class RecapPage(LazyPage, QWidget):
         # months quickly then draws the last one, not one thread per click.
         self.pending: Period | None = None
         self.saved_path: Path | None = None
+        self.save_worker: SaveWorker | None = None  # cards being written (workers.SaveWorker)
         self.waiting = False  # the latest drawing hasn't arrived yet
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
@@ -235,7 +243,7 @@ class RecapPage(LazyPage, QWidget):
         layout.setSpacing(12)
         top = QHBoxLayout()
         top.setSpacing(10)
-        top.addWidget(heading(TITLE, 28))
+        top.addWidget(page_title(TITLE))
         top.addSpacing(16)
         self.kind_switch = Segmented([("month", "Month"), ("year", "Year")])
         self.kind_switch.changed.connect(self.set_kind)
@@ -349,6 +357,7 @@ class RecapPage(LazyPage, QWidget):
 
     # -- periods ------------------------------------------------------------
 
+    @profile_guard
     def set_profile(self, profile_id: str | None) -> None:
         self.profile_id = profile_id
         self.status.setText("")
@@ -371,6 +380,7 @@ class RecapPage(LazyPage, QWidget):
         """Another profile's cards never stay on screen, and their memory goes at once.
         A drawing still running is that profile's too: its result is ignored."""
         self.worker = None
+        self.save_worker = None  # a save still writing is that profile's: its result is ignored
         self.pending = None
         self.waiting = False
         self.data = None
@@ -379,6 +389,7 @@ class RecapPage(LazyPage, QWidget):
         self.empty.setVisible(False)
         self._fill_thumbs()
 
+    @profile_guard
     def set_kind(self, kind: str) -> None:
         if kind == self.period.kind:
             return
@@ -396,6 +407,7 @@ class RecapPage(LazyPage, QWidget):
         finally:
             conn.close()
 
+    @profile_guard
     def show_period(self, period: Period, draw: bool = True) -> None:
         """Draw a period's recap. Periods after the current one aren't offered. Without
         `draw` the period is only chosen, and its cards are drawn when the page is shown."""
@@ -503,13 +515,16 @@ class RecapPage(LazyPage, QWidget):
         self.thumbs = []
         width = (SIDE_WIDTH - 44 - 2 * THUMB_GAP) // 3
         size = QSize(width, round(width * CARD_RATIO))
+        ratio = theme.pixel_ratio()  # drawn for the sharpest screen, so Qt only shrinks it
         for i, (name, image) in enumerate(self.cards):
             thumb = QToolButton()
             thumb.setObjectName("CardThumb")
             thumb.setCheckable(True)
-            thumb.setIcon(QIcon(QPixmap.fromImage(image.scaled(
-                size * 2, Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.SmoothTransformation))))  # fmt: skip
+            picture = QPixmap.fromImage(image.scaled(
+                size * ratio, Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation))  # fmt: skip
+            picture.setDevicePixelRatio(ratio)
+            thumb.setIcon(QIcon(picture))
             thumb.setIconSize(size)
             thumb.setToolTip(f"Card {i + 1}: {name}")
             thumb.clicked.connect(lambda _=False, n=i: self.show_card(n))
@@ -538,7 +553,17 @@ class RecapPage(LazyPage, QWidget):
             # Not while another period's cards are on their way: these would be saved
             # under the wrong name.
             button.setEnabled(count > 0 and not self.waiting)
-        self.save_all_button.setText(f"Save all {count} cards" if count else "Save all cards")
+        # A save in progress: both Save buttons wait, and the one pressed says so.
+        many = self.save_worker is not None and self.save_worker.many
+        one = self.save_worker is not None and not many
+        for button in (self.save_button, self.save_all_button):
+            if self.saving:
+                button.setEnabled(False)
+        self.save_button.setText("Saving…" if one else "Save this card")
+        if many:
+            self.save_all_button.setText("Saving…")
+        else:
+            self.save_all_button.setText(f"Save all {count} cards" if count else "Save all cards")
         self.position.setText(f"Card {index + 1} of {count}" if count else "")
         for i, thumb in enumerate(self.thumbs):
             thumb.setChecked(i == index)
@@ -572,43 +597,68 @@ class RecapPage(LazyPage, QWidget):
             target.mkdir(parents=True, exist_ok=True)
         return target
 
-    def _save(self, target: Path, index: int) -> Path | None:
-        path = target / self.data.save_name(index)
-        if not self.cards[index][1].save(str(path)):
+    @property
+    def saving(self) -> bool:
+        """A save is writing cards in the background."""
+        return self.save_worker is not None
+
+    def _start_save(self, indices: list[int], folder: str | None) -> list[Path]:
+        """Write these cards to the save folder on a thread (a PNG of a card takes about
+        90 ms to encode, so seven of them froze the window for over half a second). Returns
+        the paths being written; `saved` is emitted when they're done. With two profiles,
+        each card names its profile: one profile's Save used to overwrite another's cards
+        of the same month in the shared folder."""
+        if not self.cards or self.data is None or self.waiting or self.saving:
+            return []
+        if self.ctx.closing or not self.profile_id:
+            return []
+        target = self._target(folder)
+        if target is None:
+            return []
+        tagged = tag_saves()
+        jobs = [
+            (target / save_name(self.data, i, self.profile_id, tagged), self.cards[i][1])
+            for i in indices
+        ]
+        # Which deck these cards came from, so a later Rebuild can match them by card.
+        names = (recap.folder(self.profile_id, self.shown), [name for name, _ in self.cards])
+        worker = SaveWorker(jobs, names)
+        worker.target = target
+        worker.many = len(indices) > 1
+        worker.done.connect(self._save_done)  # a bound method: Qt drops it with the page
+        self.save_worker = worker
+        self.ctx.track(worker)
+        self._refresh_buttons()
+        self.status.setText("Saving…")
+        worker.start()
+        return [path for path, _ in jobs]
+
+    def _save_done(self, saved: list, asked: int) -> None:
+        worker = self.sender()
+        if worker is not self.save_worker:
+            return  # another profile's save, that ended after the page moved on
+        self.save_worker = None
+        self._refresh_buttons()
+        if saved:
+            self.saved_path = saved[-1]
+        if len(saved) < asked:
             self.status.setText("Couldn't save there. Try another folder.")
-            return None
-        # Which deck this card came from, so a later Rebuild can match it by card.
-        recap.remember_saved_names(
-            recap.folder(self.profile_id, self.shown), [name for name, _ in self.cards]
-        )
-        return path
+        elif worker.many:
+            self.status.setText(f"Saved {len(saved)} cards to {worker.target.name}")
+        else:
+            self.status.setText(f"Saved {saved[0].name}")
+        self.saved.emit(saved)
 
     def save_card(self, folder: str | None = None) -> Path | None:
         """Save the card on screen. The first time it asks where; after that it goes
-        straight there. `folder` stands in for the first-time question (tests)."""
-        if not self.cards or self.data is None or self.waiting:
-            return None
-        target = self._target(folder)
-        if target is None:
-            return None
-        path = self._save(target, self.deck.index)
-        if path is not None:
-            self.saved_path = path
-            self.status.setText(f"Saved {path.name}")
-        return path
+        straight there. `folder` stands in for the first-time question (tests). Returns
+        the file being written; the status line says when it's done."""
+        paths = self._start_save([self.deck.index], folder)
+        return paths[0] if paths else None
 
     def save_all(self, folder: str | None = None) -> list[Path]:
-        """Every card of this recap, to the same folder."""
-        if not self.cards or self.data is None or self.waiting:
-            return []
-        target = self._target(folder)
-        if target is None:
-            return []
-        saved = [p for i in range(len(self.cards)) if (p := self._save(target, i)) is not None]
-        if saved:
-            self.saved_path = saved[-1]
-            self.status.setText(f"Saved {len(saved)} cards to {target.name}")
-        return saved
+        """Every card of this recap, to the same folder; returns the files being written."""
+        return self._start_save(list(range(len(self.cards))), folder)
 
     def show_saved(self) -> None:
         target = self.saved_path.parent if self.saved_path else self.folder()
@@ -622,6 +672,7 @@ class RecapPage(LazyPage, QWidget):
         )
         self.show_button.setEnabled(target is not None)
 
+    @profile_guard
     def rebuild(self) -> RecapWorker | None:
         """Make the recap again now and keep it in its own folder. Pictures that failed
         earlier are asked for again, and cards of this recap already in the save folder

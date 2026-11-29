@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -15,14 +16,23 @@ TIMESTAMP_FORMAT = "%Y-%m-%d %H:%M:%S"
 # Index rows read per index when counting rows for the query planner (see optimize):
 # the top of the range SQLite advises, so a long history costs no more than a short one.
 ANALYSIS_LIMIT = 1000
+# How long a sync's connection waits for the write lock. Several sources sync at once,
+# each on its own connection, and a long write from one (the Last.fm backfill) has to be
+# waited out by the others instead of failing them.
+SYNC_BUSY_TIMEOUT_MS = 300_000
 
 
-def connect(path: str | Path, *, setup: bool = True) -> sqlite3.Connection:
+def connect(
+    path: str | Path, *, setup: bool = True, busy_timeout_ms: int = 10_000
+) -> sqlite3.Connection:
     """Open a profile database, creating the file, tables, settings, and views if needed.
 
     `setup=False` skips the schema work, for connections opened after it's known
-    to be done (the desktop app opens many short-lived ones). The connection runs in
-    autocommit mode. Use `transaction()` to group writes.
+    to be done (the desktop app opens many short-lived ones). With `setup=True` it is
+    skipped too, after a read, once this version set the database up (is_set_up).
+    The connection runs in
+    autocommit mode. Use `transaction()` to group writes. `busy_timeout_ms` is how long
+    a write waits for another connection's write lock (syncs use SYNC_BUSY_TIMEOUT_MS).
     """
     path = Path(path)
     if str(path) != ":memory:":
@@ -32,12 +42,28 @@ def connect(path: str | Path, *, setup: bool = True) -> sqlite3.Connection:
     conn.execute("PRAGMA foreign_keys = ON")
     # Wait instead of failing when another connection holds the write lock, and use
     # WAL so the app can read while a sync thread writes.
-    conn.execute("PRAGMA busy_timeout = 10000")
+    conn.execute(f"PRAGMA busy_timeout = {int(busy_timeout_ms)}")
     if str(path) != ":memory:":
         conn.execute("PRAGMA journal_mode = WAL")
-    if setup:
+    if setup and not is_set_up(conn):
         apply_schema(conn)
     return conn
+
+
+def is_set_up(conn: sqlite3.Connection) -> bool:
+    """Whether this database was set up by this version of the code, so opening it needs
+    no writes. It reads only: the stored stamp (PRAGMA user_version), then that no
+    later column is missing and no retired source is left (an older copy restored over
+    it, say). The full setup used to run on every open, writing defaults, scope notes,
+    the views, local times, and ANALYZE, and with an ordinary open's short busy timeout
+    it failed while another process synced.
+
+    The stamp folds in PRAGMA schema_version, which SQLite bumps on any table or view
+    change. A build older than the stamp never writes user_version but rebuilds its own
+    views on every open, so without it a newer build opened after it kept the old views."""
+    if conn.execute("PRAGMA user_version").fetchone()[0] != _setup_stamp(conn):
+        return False
+    return not _missing_columns(conn) and not _has_retired_sources(conn)
 
 
 # Columns added after a table first shipped. CREATE TABLE IF NOT EXISTS won't add
@@ -72,7 +98,18 @@ ADDED_COLUMNS = [
     ("stg_mal_anime_details", "unavailable_at", "TEXT"),
     ("stg_hardcover_books", "unavailable_at", "TEXT"),
     ("sync_lastfm_windows", "username", "TEXT NOT NULL DEFAULT ''"),
+    ("rec_dismissed", "title", "TEXT NOT NULL DEFAULT ''"),
+    ("stg_lastfm_track_info", "wiki", "TEXT"),
+    ("stg_lastfm_track_info", "wiki_checked_at", "TEXT"),
 ]
+
+
+def _missing_columns(conn: sqlite3.Connection) -> list[tuple[str, str, str]]:
+    columns: dict[str, set[str]] = {}
+    for table, _, _ in ADDED_COLUMNS:
+        if table not in columns:
+            columns[table] = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+    return [entry for entry in ADDED_COLUMNS if entry[1] not in columns[entry[0]]]
 
 
 def _add_missing_columns(conn: sqlite3.Connection) -> set[tuple[str, str]]:
@@ -80,7 +117,14 @@ def _add_missing_columns(conn: sqlite3.Connection) -> set[tuple[str, str]]:
     for table, column, decl in ADDED_COLUMNS:
         existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
         if column not in existing:
-            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+            try:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+            except sqlite3.OperationalError as exc:
+                # Another process upgrading at the same moment added it first. The column
+                # is there, and that process runs the upgrade steps that go with it.
+                if "duplicate column" not in str(exc).lower():
+                    raise
+                continue
             added.add((table, column))
     return added
 
@@ -96,13 +140,20 @@ _ITEM_TABLES = (
 )  # fmt: skip
 
 
-def _retire_old_sources(conn: sqlite3.Connection) -> None:
+def _has_retired_sources(conn: sqlite3.Connection) -> bool:
     marks = ", ".join("?" for _ in RETIRED_SOURCES)
-    found = conn.execute(
-        f"SELECT 1 FROM core_sources WHERE source IN ({marks})", RETIRED_SOURCES
-    ).fetchone()
-    if found is None:
+    return (
+        conn.execute(
+            f"SELECT 1 FROM core_sources WHERE source IN ({marks})", RETIRED_SOURCES
+        ).fetchone()
+        is not None
+    )
+
+
+def _retire_old_sources(conn: sqlite3.Connection) -> None:
+    if not _has_retired_sources(conn):
         return
+    marks = ", ".join("?" for _ in RETIRED_SOURCES)
     old = RETIRED_SOURCES
     items = f"(SELECT item_id FROM core_items WHERE source IN ({marks}))"
     creators = f"(SELECT creator_id FROM core_creators WHERE source IN ({marks}))"
@@ -142,7 +193,56 @@ def _retire_old_sources(conn: sqlite3.Connection) -> None:
         conn.execute(f"DELETE FROM core_sources WHERE source IN ({marks})", old)
 
 
+def _offer_card(conn: sqlite3.Connection, key: str) -> None:
+    """Turn a Dashboard card on once for a profile that already had its own choice of cards,
+    keeping every other choice. A marker records it, so later opens respect someone
+    turning the card off (a new profile gets the card from the setting's default)."""
+    from taste import settings  # local import: settings imports this module
+
+    marker = f"dashboard_card_{key}"
+    if conn.execute("SELECT 1 FROM app_state WHERE state_key = ?", (marker,)).fetchone():
+        return
+    cards = settings.get(conn, "dashboard_cards").split(",")
+    if key not in cards:
+        settings.set_value(conn, "dashboard_cards", [*cards, key])
+    conn.execute(
+        "INSERT INTO app_state (state_key, state_value, updated_at) VALUES (?, ?, ?)",
+        (marker, "offered", utc_now()),
+    )
+
+
+def setup_fingerprint() -> int:
+    """A number that changes whenever anything the setup writes could change: the schema,
+    the views, the columns added later, the settings registry, the Last.fm scope notes,
+    the retired sources, and the app's version. Hashed with the schema version into
+    PRAGMA user_version (see _setup_stamp), it tells a later open the setup is done."""
+    from taste import __version__, settings  # local import: settings imports this module
+
+    parts = [
+        (SQL_DIR / "schema.sql").read_text(encoding="utf-8"),
+        (SQL_DIR / "views.sql").read_text(encoding="utf-8"),
+        repr(ADDED_COLUMNS),
+        repr(RETIRED_SOURCES),
+        repr([(s.key, s.kind, repr(s.default)) for s in settings.SETTINGS]),
+        repr(sorted(settings.STANDARD_SCOPE_NOTES.items())),
+        __version__,
+    ]
+    digest = hashlib.sha256("\x00".join(parts).encode("utf-8")).digest()
+    return int.from_bytes(digest[:4], "big") & 0x7FFFFFFF or 1  # 0 means never set up
+
+
+def _setup_stamp(conn: sqlite3.Connection) -> int:
+    """The value user_version holds once this code set the database up: the fingerprint
+    and the schema's current version, hashed into a positive signed 32-bit number."""
+    schema_version = conn.execute("PRAGMA schema_version").fetchone()[0]
+    text = f"{setup_fingerprint()}:{schema_version}"
+    digest = hashlib.sha256(text.encode("utf-8")).digest()
+    return int.from_bytes(digest[:4], "big") & 0x7FFFFFFF or 1  # 0 means never set up
+
+
 def apply_schema(conn: sqlite3.Connection) -> None:
+    """Set up the tables, columns, settings, and views, and record the stamp that lets
+    later opens skip all of it (see is_set_up)."""
     # Local imports: both modules import this one.
     from taste import local_time, settings
 
@@ -156,6 +256,7 @@ def apply_schema(conn: sqlite3.Connection) -> None:
         cards = settings.get(conn, "dashboard_cards").split(",")
         if "airing" not in cards:
             settings.set_value(conn, "dashboard_cards", [*cards, "airing"])
+    _offer_card(conn, "trend")
     if ("stg_tmdb_tv", "original_language") in added:
         # TV picks leave out anime by origin; shows synced before 2.3 get theirs
         # from the stored responses, once (no network).
@@ -169,6 +270,9 @@ def apply_schema(conn: sqlite3.Connection) -> None:
     conn.executescript("BEGIN;\n" + views + "\nCOMMIT;")
     local_time.refresh(conn)
     optimize(conn)
+    # Last, so a setup that stopped partway runs again on the next open, and after the
+    # ANALYZE, whose first run creates sqlite_stat1 and so changes the schema version.
+    conn.execute(f"PRAGMA user_version = {int(_setup_stamp(conn))}")
 
 
 def optimize(conn: sqlite3.Connection) -> None:
@@ -178,8 +282,8 @@ def optimize(conn: sqlite3.Connection) -> None:
     October" read every play ever synced and then kept October's, instead of starting
     from October's dates. On a library of 20,000 plays the Dashboard's month card took
     25 ms and a month's recap 116 ms; with the counts, 2 ms and 49 ms (2026-11-10).
-    Runs each time the schema is set up (a profile's first open, the start of a sync or
-    refresh) and again once a sync has finished. It reads a sample of each index, so it
+    Runs each time the schema is set up (a profile's first open, and the first open after
+    an upgrade) and again once a sync has finished. It reads a sample of each index, so it
     stays quick on a long history: about 10 ms on a 96 MB library.
 
     A plain ANALYZE, not PRAGMA optimize, whose choice of tables depends on the SQLite
@@ -190,12 +294,28 @@ def optimize(conn: sqlite3.Connection) -> None:
     with contextlib.suppress(sqlite3.Error):  # locked or read-only: the old counts stay
         conn.execute(f"PRAGMA analysis_limit = {ANALYSIS_LIMIT}")
         conn.execute("ANALYZE")
+        # Not the events: a sample of the first entries of an index whose leading column
+        # is the source reads as "one source holds about 1,000 rows", whatever it holds.
+        # From about 100,000 plays SQLite then drove a period query from every event
+        # instead of the date index (a year of plays: 2.4 s, against 0.25 s with true
+        # counts, measured 2026-11-28). The events' own indexes are counted in full: 45 ms
+        # on 150,000 plays, and the cost grows with the history like the history does.
+        conn.execute("PRAGMA analysis_limit = 0")
+        conn.execute("ANALYZE core_behavior_events")
+        conn.execute(f"PRAGMA analysis_limit = {ANALYSIS_LIMIT}")
 
 
 @contextmanager
 def transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
-    """Run a block of writes as one transaction. Rolls back on any exception."""
-    conn.execute("BEGIN")
+    """Run a block of writes as one transaction. Rolls back on any exception, a failed
+    COMMIT included.
+
+    It takes the write lock at once (BEGIN IMMEDIATE). A deferred BEGIN that read first
+    and wrote later could find another connection had written in between, and SQLite
+    then fails it straight away with "database is locked" instead of waiting its turn.
+    Taking the lock first makes parallel syncs queue on the busy timeout.
+    """
+    conn.execute("BEGIN IMMEDIATE")
     try:
         yield conn
     except BaseException:
@@ -204,7 +324,15 @@ def transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
         if conn.in_transaction:
             conn.execute("ROLLBACK")
         raise
-    conn.execute("COMMIT")
+    try:
+        conn.execute("COMMIT")
+    except BaseException:
+        # A COMMIT that fails (a deferred constraint, a full disk) can leave the
+        # transaction open, and every later write on this connection would join it.
+        if conn.in_transaction:
+            with contextlib.suppress(sqlite3.Error):
+                conn.execute("ROLLBACK")
+        raise
 
 
 def utc_now() -> str:

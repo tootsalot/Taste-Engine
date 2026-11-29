@@ -10,3 +10,4 @@ select = ["E", "F", "W", "I", "B", "UP", "SIM"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+markers = ["real_reads: a stale Dashboard or For You reads its numbers on a worker thread (the app's own behavior), not on the UI thread"]

@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import html
+import re
 from collections.abc import Sequence
 
 from PySide6.QtCore import QEvent, QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen
 from PySide6.QtWidgets import (
     QButtonGroup,
     QFrame,
@@ -20,6 +21,23 @@ from PySide6.QtWidgets import (
 )
 
 from taste.desktop import motion, theme
+
+# The app's own progress lines: "page 3 of 40" or "details for candidates, 10 of 200".
+# Anchored on those words, so a title like "Book 1 of 2" in a message never moves a bar,
+# and at most nine digits, so a count always fits Qt's int.
+_PROGRESS = re.compile(r"(?:\bpage |, )(\d{1,9}) of (\d{1,9})\b")
+
+
+def progress_counts(message: str) -> tuple[int, int] | None:
+    """(done, total) from a sync or refresh message, or None when it has no usable count.
+    A total of 0 gives None, so the bar stays busy instead of reading as finished."""
+    match = _PROGRESS.search(message)
+    if match is None:
+        return None
+    done, total = int(match.group(1)), int(match.group(2))
+    if total < 1:
+        return None
+    return min(done, total), total
 
 
 def plain_tip(text: str) -> str:
@@ -49,13 +67,16 @@ def heading(text: str, size: int = 26) -> QLabel:
     return widget
 
 
+def page_title(text: str) -> QLabel:
+    """A page's title at the top left: Space Grotesk, the same size on every page."""
+    return heading(text, theme.PAGE_TITLE_PX)
+
+
 def card_title(text: str) -> QLabel:
-    """A card's title: sentence case, semibold, the first thing read in the card (2.4)."""
+    """A card's title: sentence case, semibold Inter, the first thing read in the card.
+    Every card uses this one style, Settings included (the overhaul's mockups)."""
     widget = label(text, role="card-title")
-    font = QFont(theme.HEADING_FAMILY)
-    font.setPixelSize(theme.CARD_TITLE_PX)
-    font.setWeight(QFont.Weight.DemiBold)
-    widget.setFont(font)
+    widget.setFont(theme.card_title_font())
     return widget
 
 
@@ -71,6 +92,67 @@ def section(text: str) -> QLabel:
     return widget
 
 
+class ClickLabel(QLabel):
+    """Plain text that opens something when clicked (a genre's name on a chart): a pointing
+    hand over it, and, when asked, a stop for Tab with Enter or Space to open it and a
+    lilac outline while it has focus. Never markup."""
+
+    clicked = Signal()
+
+    def __init__(self, text: str = "") -> None:
+        super().__init__(text)
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        self._pressed = False
+        self._clickable = False
+
+    def set_clickable(self, on: bool = True, focus: bool = True) -> None:
+        """`focus`: whether Tab stops here (the name does; a number beside it needn't)."""
+        self._clickable = on
+        if on:
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+        else:
+            self.unsetCursor()
+        stop = Qt.FocusPolicy.TabFocus if on and focus else Qt.FocusPolicy.NoFocus
+        self.setFocusPolicy(stop)
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802 (Qt naming)
+        self._pressed = event.button() == Qt.MouseButton.LeftButton
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802 (Qt naming)
+        inside = self.rect().contains(event.position().toPoint())
+        if self._pressed and inside and self._clickable:
+            self.clicked.emit()
+        self._pressed = False
+        super().mouseReleaseEvent(event)
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802 (Qt naming)
+        keys = (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space)
+        if event.key() in keys and self._clickable and self.focusPolicy() != Qt.FocusPolicy.NoFocus:
+            self.clicked.emit()
+            return
+        super().keyPressEvent(event)
+
+    def focusInEvent(self, event) -> None:  # noqa: N802 (Qt naming)
+        super().focusInEvent(event)
+        self.update()
+
+    def focusOutEvent(self, event) -> None:  # noqa: N802 (Qt naming)
+        super().focusOutEvent(event)
+        self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: N802 (Qt naming)
+        super().paintEvent(event)
+        if self.hasFocus() and self.focusPolicy() != Qt.FocusPolicy.NoFocus:
+            painter = QPainter(self)
+            try:
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+                painter.setPen(QPen(QColor(theme.LILAC), 2))
+                painter.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 4, 4)
+            finally:
+                painter.end()
+
+
 def elided(text: str, font: QFont, width: int) -> str:
     """`text` on one line of `width` pixels, ending in an ellipsis if it had to be cut."""
     return QFontMetrics(font).elidedText(text, Qt.TextElideMode.ElideRight, width)
@@ -83,13 +165,17 @@ class ElidedLabel(QLabel):
 
     MIN_WIDTH = 60
 
-    def __init__(self, text: str = "", role: str | None = None, min_width: int = MIN_WIDTH) -> None:
+    def __init__(
+        self, text: str = "", role: str | None = None, min_width: int = MIN_WIDTH, lines: int = 1
+    ) -> None:
         """`min_width`: what it keeps however tight the row gets (a short notice keeps
-        its whole sentence while a longer one beside it shortens)."""
+        its whole sentence while a longer one beside it shortens). `lines`: how many
+        lines it may wrap to before the last one ends in "…" (a small tile's caption)."""
         super().__init__()
         self.setTextFormat(Qt.TextFormat.PlainText)
         if role:
             self.setProperty("role", role)
+        self.lines = lines
         self.min_width = min_width
         self.setMinimumWidth(min_width)
         self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
@@ -111,6 +197,15 @@ class ElidedLabel(QLabel):
     def minimumSizeHint(self) -> QSize:  # noqa: N802 (Qt naming)
         return QSize(self.min_width, super().minimumSizeHint().height())
 
+    def hasHeightForWidth(self) -> bool:  # noqa: N802 (Qt naming)
+        return self.lines > 1
+
+    def heightForWidth(self, width: int) -> int:  # noqa: N802 (Qt naming)
+        if self.lines == 1:
+            return -1
+        shown = wrapped_lines(self.full, self.font(), max(width, 1), self.lines)
+        return (shown.count("\n") + 1) * self.fontMetrics().lineSpacing()
+
     def resizeEvent(self, event) -> None:  # noqa: N802 (Qt naming)
         super().resizeEvent(event)
         self._fit()
@@ -122,10 +217,15 @@ class ElidedLabel(QLabel):
         self._fit()
 
     def _fit(self) -> None:
-        shown = elided(self.full, self.font(), max(self.width(), 1))
+        width = max(self.width(), 1)
+        if self.lines == 1:
+            shown = elided(self.full, self.font(), width)
+        else:
+            shown = wrapped_lines(self.full, self.font(), width, self.lines)
         QLabel.setText(self, shown)
+        cut = shown.split() != self.full.split()  # a line break alone isn't a cut
         tip = getattr(self, "own_tip", "")
-        QLabel.setToolTip(self, tip or (plain_tip(self.full) if shown != self.full else ""))
+        QLabel.setToolTip(self, tip or (plain_tip(self.full) if cut else ""))
 
 
 def elided_lines(text: str, font: QFont, width: int, lines: int) -> str:
@@ -134,6 +234,14 @@ def elided_lines(text: str, font: QFont, width: int, lines: int) -> str:
     word-wrapping label shows exactly these).
     """
     metrics = QFontMetrics(font)
+    wrapped = _wrap(text, metrics, width)
+    fits = all(metrics.horizontalAdvance(line) <= width for line in wrapped)
+    if len(wrapped) <= lines and fits:
+        return text
+    return wrapped_lines(text, font, width, lines)
+
+
+def _wrap(text: str, metrics: QFontMetrics, width: int) -> list[str]:
     wrapped: list[str] = []
     for word in text.split():
         trial = f"{wrapped[-1]} {word}" if wrapped else word
@@ -141,9 +249,16 @@ def elided_lines(text: str, font: QFont, width: int, lines: int) -> str:
             wrapped[-1] = trial
         else:
             wrapped.append(word)
-    fits = all(metrics.horizontalAdvance(line) <= width for line in wrapped)
-    if len(wrapped) <= lines and fits:
+    return wrapped
+
+
+def wrapped_lines(text: str, font: QFont, width: int, lines: int) -> str:
+    """`text` broken into at most `lines` lines of `width` with newlines, the last one
+    ending in an ellipsis when cut (for a label that doesn't wrap by itself)."""
+    metrics = QFontMetrics(font)
+    if metrics.horizontalAdvance(text) <= width:
         return text
+    wrapped = _wrap(text, metrics, width)
     if len(wrapped) > lines:
         wrapped = wrapped[: lines - 1] + [" ".join(wrapped[lines - 1 :])]
     return "\n".join(elided(line, font, width) for line in wrapped)
@@ -188,6 +303,7 @@ class Segmented(QFrame):
     """
 
     changed = Signal(str)
+    MARGIN = 3  # around the buttons, inside the track
 
     def __init__(
         self,
@@ -203,8 +319,12 @@ class Segmented(QFrame):
         self.setProperty("role", "segmented")
         self.pill = _Pill(self, accent)
         self.pill.hide()
+        self._lit: QPushButton | None = (
+            None  # the segment whose label is dark (the pill is under it)
+        )
+        self._was_on = False  # the pressed segment was already the chosen one
         row = QHBoxLayout(self)
-        row.setContentsMargins(2, 2, 2, 2)
+        row.setContentsMargins(self.MARGIN, self.MARGIN, self.MARGIN, self.MARGIN)
         row.setSpacing(0)
         self.group = QButtonGroup(self)
         self.buttons: dict[str, QPushButton] = {}
@@ -217,13 +337,24 @@ class Segmented(QFrame):
             # Tab reaches it (with its focus ring); a click doesn't leave a ring around
             # the lit pill (2.4).
             button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-            button.clicked.connect(lambda _=False, k=key: self.changed.emit(k))
+            # A click on the segment that is already on changes nothing: no signal, so
+            # nothing redraws or fades for it.
+            button.pressed.connect(lambda b=button: self._remember(b))
+            button.clicked.connect(lambda _=False, k=key: self._clicked(k))
             self._fit(button, text)
             self.group.addButton(button)
             row.addWidget(button)
             self.buttons[key] = button
 
         self.group.buttonToggled.connect(lambda button, on: on and self._move_pill(True))
+
+    def _remember(self, button: QPushButton) -> None:
+        self._was_on = button.isChecked()
+
+    def _clicked(self, key: str) -> None:
+        was_on, self._was_on = self._was_on, False
+        if not was_on:
+            self.changed.emit(key)
 
     def set_value(self, key: str) -> None:
         self.buttons[key].setChecked(True)
@@ -246,6 +377,25 @@ class Segmented(QFrame):
     def value(self) -> str:
         return next((k for k, b in self.buttons.items() if b.isChecked()), "")
 
+    def _light(self, button: QPushButton | None) -> None:
+        """Dark label on the segment the pill is under, light on every other. The label
+        used to turn dark when its segment was checked, which is before the pill gets
+        there: dark on dark for the length of the slide."""
+        if button is self._lit:
+            return
+        self._lit = button
+        for other in self.buttons.values():
+            lit = other is button
+            if other.property("lit") != lit:
+                other.setProperty("lit", lit)
+                other.style().unpolish(other)
+                other.style().polish(other)
+
+    def _under_pill(self) -> QPushButton | None:
+        """The segment under the middle of the pill right now."""
+        middle = self.pill.geometry().center()
+        return next((b for b in self.buttons.values() if b.geometry().contains(middle)), None)
+
     def _target(self):
         button = self.group.checkedButton()
         return button.geometry() if button is not None else None
@@ -263,6 +413,7 @@ class Segmented(QFrame):
         self.pill.lower()
         if not animate or not self.isVisible() or start.width() <= 0:
             self.pill.setGeometry(target)
+            self._light(self.group.checkedButton())
             return
 
         def step(t: float) -> None:
@@ -272,6 +423,7 @@ class Segmented(QFrame):
                 round(start.width() + (target.width() - start.width()) * t),
                 target.height(),
             )
+            self._light(self._under_pill())
 
         motion.tween(0.0, 1.0, step, motion.duration(220), owner=self)
 
@@ -297,13 +449,24 @@ class LazyPage:
     def lazy_refresh(self) -> None:
         raise NotImplementedError
 
+    def refresh_in_front(self) -> None:
+        """What the page in front does when a sync (or a setting) changed its numbers: by
+        default the same as lazy_refresh. A page that can read off the UI thread overrides
+        it, so the page keeps what it drew and updates when the numbers arrive (the
+        Dashboard's read held the window for 175 ms at the end of every sync)."""
+        self.lazy_refresh()
+
+    def refresh_on_show(self) -> None:
+        """What a stale page does when it is shown: by default the same as refresh_in_front."""
+        self.refresh_in_front()
+
     def while_hidden(self) -> None:
         pass
 
     def refresh_later(self) -> None:
         if self.isVisibleTo(self.window()):  # the page in front, window shown or not
             self.stale = False
-            self.lazy_refresh()
+            self.refresh_in_front()
         else:
             self.stale = True
             self.while_hidden()
@@ -312,7 +475,7 @@ class LazyPage:
         """Catch up after syncs that ran while the page was off screen."""
         if self.stale:
             self.stale = False
-            self.lazy_refresh()
+            self.refresh_on_show()
 
     def showEvent(self, event) -> None:  # noqa: N802 (Qt naming)
         super().showEvent(event)
@@ -336,19 +499,22 @@ class ScrollArea(QScrollArea):
     """
 
     viewport_resized = Signal(int)  # the viewport's new width
+    viewport_size = Signal(QSize)  # and its new size, for content that fits the height too
 
     def viewportEvent(self, event) -> bool:  # noqa: N802 (Qt naming)
         if event.type() == QEvent.Type.Resize:
             self.viewport_resized.emit(event.size().width())
+            self.viewport_size.emit(event.size())
         return super().viewportEvent(event)
 
 
 class Card(QFrame):
-    """A rounded surface panel."""
+    """A rounded surface panel, set apart from the page by tone (no border, no shadow)."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setProperty("role", "card")
         self.body = QVBoxLayout(self)
-        self.body.setContentsMargins(20, 18, 20, 18)
+        across, down = theme.CARD_PADDING
+        self.body.setContentsMargins(across, down, across, down)
         self.body.setSpacing(10)

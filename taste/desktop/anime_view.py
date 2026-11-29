@@ -8,17 +8,22 @@ Genre leans and where I drop shows stay all-time: a year has too few shows for t
 
 from __future__ import annotations
 
+from functools import partial
+
 from PySide6.QtCore import QSize
 from PySide6.QtWidgets import QGridLayout, QHBoxLayout, QWidget
 
 from taste import animestats, charts, settings
 from taste.activity import Finished
 from taste.animestats import AnimeStats
-from taste.desktop import motion, theme
+from taste.desktop import theme
 from taste.desktop.books_view import CoverWall, PersonCard, SpanBar, WallItem
-from taste.desktop.cards import GenreCard, StatTile, chart_card, tile_row
-from taste.desktop.context import AppContext
+from taste.desktop.cards import GenreCard, StatRow, chart_card
+from taste.desktop.context import AppContext, profile_guard
+from taste.desktop.details_dialog import open_details
+from taste.desktop.hot_takes import HotTakesCard, open_take
 from taste.desktop.plots import BandChart, BarChart
+from taste.desktop.span_load import SpanLoading
 from taste.desktop.widgets import label
 
 POSTER = QSize(84, 120)
@@ -37,7 +42,7 @@ def show_item(f: Finished) -> WallItem:
     return WallItem(f.title, f.poster_url, "\n".join(lines), badge)
 
 
-class AnimeView(QWidget):
+class AnimeView(SpanLoading, QWidget):
     """Everything on the Anime page under its title."""
 
     def __init__(self, ctx: AppContext) -> None:
@@ -59,8 +64,11 @@ class AnimeView(QWidget):
         top.addWidget(label("By the day you finished each show.", role="muted"))
         grid.addLayout(top, 0, 0, 1, 6)
 
-        self.tiles = [StatTile() for _ in range(6)]
-        grid.addLayout(tile_row(self.tiles), 1, 0, 1, 6)
+        # The first three numbers on a bold anime hero tile, the other three on small
+        # cards (the overhaul's mockups). `tiles` is still all six, in order.
+        self.stat_row = StatRow("anime")
+        self.tiles = self.stat_row.tiles
+        grid.addWidget(self.stat_row, 1, 0, 1, 6)
 
         self.wall = CoverWall(ctx, POSTER, theme.LILAC, "anime")
         self.wall_card = chart_card("Finished", self.wall, " ")
@@ -74,12 +82,17 @@ class AnimeView(QWidget):
         )
         grid.addWidget(self.scores_card, 2, 4, 1, 2)
 
-        self.genres = GenreCard(columns=1)
+        self.genres = GenreCard(columns=1, clickable=True)
+        self.genres.picked.connect(self._open_genre)
         grid.addWidget(self.genres, 3, 0, 1, 2)
         self.spread = BarChart(theme.LILAC, empty_text="No scores yet", value_labels=True)
+        self.spread.set_clickable(True)
+        self.spread.index_clicked.connect(self._open_score)
         self.spread_card = chart_card("Your scores, 1 to 10", self.spread, " ")
         grid.addWidget(self.spread_card, 3, 2, 1, 2)
         self.drop_chart = BarChart(theme.LILAC, empty_text="No dropped shows", value_labels=True)
+        self.drop_chart.set_clickable(True)
+        self.drop_chart.index_clicked.connect(self._open_drops)
         self.drop_card = chart_card(
             "Where you drop shows",
             self.drop_chart,
@@ -96,13 +109,36 @@ class AnimeView(QWidget):
             self.people_grid.addWidget(card, i // PEOPLE_COLUMNS, i % PEOPLE_COLUMNS)
         for column in range(PEOPLE_COLUMNS):
             self.people_grid.setColumnStretch(column, 1)
-        self.people_card = chart_card("Studios you keep coming back to", people_box, " ")
-        grid.addWidget(self.people_card, 4, 0, 1, 6)
+        self.hot = HotTakesCard(ctx, "anime")
+        self.hot.picked.connect(self._open_take)
+        grid.addWidget(self.hot, 4, 0, 1, 6)
 
-        for row, weight in enumerate((0, 0, 4, 3, 2)):
+        self.people_card = chart_card("Studios you keep coming back to", people_box, " ")
+        grid.addWidget(self.people_card, 5, 0, 1, 6)
+
+        for row, weight in enumerate((0, 0, 4, 3, 0, 2)):
             grid.setRowStretch(row, weight)
         for column in range(6):
             grid.setColumnStretch(column, 1)
+
+    # -- what is behind a bar ----------------------------------------------
+
+    def _open(self, query) -> None:
+        open_details(self.ctx, self.window(), self.profile_id, query, "anime")
+
+    def _open_score(self, index: int) -> None:
+        if self.stats is not None:
+            span = self.stats.span
+            self._open(partial(animestats.shows_with_score, score=index + 1, span=span))
+
+    def _open_drops(self, index: int) -> None:
+        self._open(partial(animestats.dropped_in_bin, bin_=index))
+
+    def _open_genre(self, genre: str) -> None:
+        self._open(partial(animestats.shows_in_genre, genre=genre))
+
+    def _open_take(self, row) -> None:
+        open_take(self.ctx, self.window(), self.profile_id, row)
 
     # -- data ---------------------------------------------------------------
 
@@ -110,8 +146,10 @@ class AnimeView(QWidget):
         self.profile_id = profile_id
         self.span = None  # "Report pages open on", once its years are known
 
+    @profile_guard
     def refresh(self, report: charts.ReportData) -> None:
         """Redraw. `report` brings the all-time parts (genre leans, drops)."""
+        self.generation += 1  # a span still being read is older than this
         self.genres.set_genres(
             report.generous,
             report.harsh,
@@ -138,19 +176,8 @@ class AnimeView(QWidget):
         self.span_bar.set_years(years)
         self.show_stats(stats)
 
-    def set_span(self, span: str) -> None:
-        if not self.profile_id:
-            return
-        self.span = span
-        conn = self.ctx.connect(self.profile_id)
-        try:
-            stats = animestats.load(conn, span)
-        finally:
-            conn.close()
-        if self.isVisible():
-            motion.crossfade(self, lambda: self.show_stats(stats))
-        else:
-            self.show_stats(stats)
+    def loader(self, conn, span: str) -> AnimeStats:
+        return animestats.load(conn, span)
 
     def show_stats(self, s: AnimeStats) -> None:
         self.stats = s
@@ -190,8 +217,7 @@ class AnimeView(QWidget):
             ),  # fmt: skip
             tile(s.top_decade or "-", "favorite decade", "by first season"),
         ]
-        for widget, value in zip(self.tiles, values, strict=True):
-            widget.set(value)
+        self.stat_row.set(values)
 
         self.wall.set_items([show_item(f) for f in s.shown])
         self.wall_card.title.setText("Finished" if s.span == "all" else f"Finished in {s.span}")
@@ -201,6 +227,7 @@ class AnimeView(QWidget):
             else "Nothing finished in this span."
         )
         self.scores.set_bands(s.bands)
+        self.hot.set_takes(s.hot, s.span)
         if any(s.scores):
             self.spread.set_data(s.scores, [str(n) for n in range(1, 11)], unit="shows")
         else:

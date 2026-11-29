@@ -13,6 +13,7 @@ The state lines come from taste.source_status, shared with the Dashboard.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import partial
 
 from PySide6.QtCore import QSize, QUrl, Signal
 from PySide6.QtGui import QAction, QDesktopServices, QIcon
@@ -24,19 +25,19 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMenu,
-    QMessageBox,
     QPushButton,
     QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
-from taste import credentials, settings, source_status
-from taste.desktop import motion, theme
+from taste import credentials, profiles, settings, source_status
+from taste.desktop import motion, sheets, theme
 from taste.desktop.context import AppContext
-from taste.desktop.widgets import Card, heading, label, plain_tip, set_role
+from taste.desktop.widgets import Card, card_title, label, plain_tip, set_role
 from taste.desktop.workers import CallWorker, ConnectionTestWorker
 from taste.http_client import HttpClient
+from taste.profiles import ProfileError
 from taste.runner import SOURCE_LABELS, SOURCES
 from taste.secrets_store import SecretStoreError
 from taste.settings import SettingError
@@ -63,8 +64,8 @@ HELP = {
 }
 COLUMNS = ("source", "account", "key", "save", "sync", "more")
 DOT = 10
-USERNAME_WIDTH = 150
-KEY_WIDTH = 220
+USERNAME_WIDTH = 130
+KEY_WIDTH = 180  # a narrow page (1180 px) has room for little more
 
 
 @dataclass
@@ -106,7 +107,7 @@ class SourcesCard(Card):
         self.saved_usernames: dict[str, str] = {}  # to tell when Save is needed
         self.key_inputs: dict[str, QLineEdit] = {}  # by key name, like MAL_CLIENT_ID
 
-        self.body.addWidget(heading("Sources", 18))
+        self.body.addWidget(card_title("Sources"))
         self.insecure_note = label(
             "This computer has no system credential store, so saved keys go in an "
             "unencrypted file in the data folder. On Windows this never happens.",
@@ -147,7 +148,9 @@ class SourcesCard(Card):
         title = QHBoxLayout()
         title.setSpacing(8)
         dot = QLabel()
-        dot.setPixmap(theme.source_dot(source, DOT).pixmap(QSize(DOT * 2, DOT * 2)))
+        dot.setPixmap(
+            theme.source_dot(source, DOT).pixmap(QSize(DOT * 2, DOT * 2), theme.pixel_ratio())
+        )
         dot.setFixedSize(DOT * 2, DOT * 2)
         title.addWidget(dot)
         title.addWidget(label(SOURCE_LABELS[source], role="strong"))
@@ -246,6 +249,11 @@ class SourcesCard(Card):
     # -- state ----------------------------------------------------------------
 
     def set_profile(self, profile_id: str | None) -> None:
+        if profile_id != self.profile_id and self.sign_in is not None:
+            # A Hardcover sign-in belongs to the profile that started it: stop it, so the
+            # browser's approval never lands while another profile is on screen.
+            self.sign_in.cancel()
+            self.sign_in = None
         self.profile_id = profile_id
         self.message.setText("")
         for field in self.key_inputs.values():
@@ -272,10 +280,16 @@ class SourcesCard(Card):
         """Each row's state, and which of its buttons show. Typed text stays."""
         if not self.profile_id:
             return
-        conn = self.ctx.connect(self.profile_id)
+        try:
+            conn = self.ctx.connect(self.profile_id)
+        except ProfileError:
+            return  # deleted meanwhile; the window reloads the list
         try:
             found = {s.source: s for s in source_status.load(conn, self.profile_id, self.ctx.store)}
             tz_name = settings.get(conn, "timezone")
+        except SecretStoreError as exc:
+            self.say(str(exc), ok=False)
+            return
         finally:
             conn.close()
         self.insecure_note.setVisible(not self.ctx.store.secure)
@@ -372,20 +386,50 @@ class SourcesCard(Card):
 
     def save_source(self, source: str) -> None:
         """Save what's typed in the row: the username, the key, or both."""
+        if not self.profile_id:
+            return
         saved, problems = [], []
+        username = None  # a changed username, saved off the UI thread
         if source in USERNAMES:
             key = USERNAMES[source]
             value = self.usernames[source].text()
             conn = self.ctx.connect(self.profile_id)
             try:
-                if settings.validate(key, value) != settings.get(conn, key):
-                    settings.set_value(conn, key, value)
-                    saved.append("username")
-                self.saved_usernames[source] = settings.get(conn, key)
+                typed = settings.validate(key, value)
+                if typed != settings.get(conn, key):
+                    username = typed
+                else:
+                    self.saved_usernames[source] = typed
             except SettingError as exc:
                 problems.append(str(exc))
             finally:
                 conn.close()
+        self._save_key(source, saved, problems)
+        if username is None:
+            self._finish_save(source, saved, problems)
+            return
+        # A sync may hold the database: the write waits its turn without freezing the
+        # window, and the message and status lines follow once it's saved.
+        self.ctx.writes.submit(
+            self.profile_id,
+            partial(settings.set_value, key=USERNAMES[source], raw=username),
+            partial(self._username_written, self.profile_id, source, saved, problems),
+            owner=self,
+            failure=f"Couldn't save your {SOURCE_LABELS[source]} username.",
+        )
+
+    def _username_written(self, profile_id, source, saved, problems, value, error) -> None:
+        if profile_id != self.profile_id:
+            return  # another profile is showing; its fields are its own
+        if error:
+            problems.append(f"Your username wasn't saved. {error}")
+        else:
+            self.saved_usernames[source] = value
+            saved.insert(0, "username")
+        self._finish_save(source, saved, problems)
+
+    def _save_key(self, source: str, saved: list, problems: list) -> None:
+        """A typed key goes to the key store now (never SQLite), and the field clears."""
         field = self.key_inputs.get(KEYS.get(source, ""))
         if field is not None and field.text().strip():
             try:
@@ -394,8 +438,13 @@ class SourcesCard(Card):
             except SecretStoreError as exc:
                 problems.append(str(exc))
             field.clear()  # never leave a key sitting in the window
+
+    def _finish_save(self, source: str, saved: list, problems: list) -> None:
         if problems:
-            self.say(" ".join(problems), ok=False)
+            # What did save is said too: a key saved before the username write failed
+            # is in the key store, and the field that held it is already cleared.
+            done = f"Saved your {SOURCE_LABELS[source]} {' and '.join(saved)}. " if saved else ""
+            self.say(done + " ".join(problems), ok=False)
         elif saved:
             self.say(f"Saved your {SOURCE_LABELS[source]} {' and '.join(saved)}.")
         else:
@@ -435,6 +484,9 @@ class SourcesCard(Card):
         self.testers = [w for w in self.testers if w.isRunning()]
 
     def _tested(self, ok: bool, text: str) -> None:
+        worker = self.sender()
+        if worker is not None and getattr(worker, "profile_id", None) != self.profile_id:
+            return  # another profile's test, from before a switch
         self.say(text, ok)
 
     def sync_now(self, source: str) -> None:
@@ -447,8 +499,10 @@ class SourcesCard(Card):
         factory = self.ctx.client_factory
         return factory(secrets) if factory is not None else HttpClient(secrets=secrets)
 
-    def _run_tmdb(self, call, then) -> CallWorker:
+    def _run_tmdb(self, call, then, profile_id: str | None = None) -> CallWorker:
         worker = CallWorker(call)
+        # Deleting the profile waits for its sign-in call (see SettingsPage.delete_profile).
+        worker.profile_id = profile_id or self.profile_id
         worker.done.connect(then)
         self.tmdb_worker = self.ctx.track(worker)
         worker.start()
@@ -460,14 +514,19 @@ class SourcesCard(Card):
         the account's access token. `approve(url)` stands in for the browser and the
         approval question (tests); it returns whether to go on."""
         profile_id = self.profile_id
-        read_token = self.ctx.store.get(profile_id, KEYS["tmdb"]) if profile_id else None
+        try:
+            read_token = self.ctx.store.get(profile_id, KEYS["tmdb"]) if profile_id else None
+        except SecretStoreError as exc:
+            self._tmdb_problem(str(exc))
+            return None
         if not read_token:
             self.refresh_status()
             return None
         client = self._client([read_token])
+        workers: list[CallWorker] = []  # each step waits on its own thread, never the next one
 
         def requested(token, error: str) -> None:
-            self.tmdb_worker.wait()
+            workers[0].wait()
             if self.profile_id != profile_id:
                 # The approval would be for a profile that is no longer on screen.
                 self.refresh_status()
@@ -480,18 +539,32 @@ class SourcesCard(Card):
                 self.say("")
                 self.refresh_status()
                 return
-            self._run_tmdb(lambda: tmdb.access_token(client, read_token, token), connected)
+            workers.append(
+                self._run_tmdb(
+                    lambda: tmdb.access_token(client, read_token, token), connected, profile_id
+                )
+            )
 
         def connected(result, error: str) -> None:
-            self.tmdb_worker.wait()
+            workers[-1].wait()
             if result is None:
                 self._tmdb_problem(f"Not connected: {error}")
+                return
+            if not profiles.exists(profile_id):
+                # Deleted while TMDB was open: its keys went with it, and saving now would
+                # leave a token behind for a profile that's gone.
+                self.refresh_status()
                 return
             # The token belongs to the profile whose read token asked for it, not to
             # whichever profile is on screen now.
             user_token, account_id = result
-            self.ctx.store.set(profile_id, "TMDB_USER_TOKEN", user_token)
-            self.ctx.store.set(profile_id, "TMDB_ACCOUNT_ID", account_id)
+            try:
+                self.ctx.store.set(profile_id, "TMDB_USER_TOKEN", user_token)
+                self.ctx.store.set(profile_id, "TMDB_ACCOUNT_ID", account_id)
+            except SecretStoreError as exc:
+                if self.profile_id == profile_id:
+                    self._tmdb_problem(f"Not connected: {exc}")
+                return
             if self.profile_id != profile_id:
                 self.refresh_status()
                 return
@@ -499,9 +572,11 @@ class SourcesCard(Card):
             self.refresh_status()
             self.changed.emit()
 
-        worker = self._run_tmdb(lambda: tmdb.request_token(client, read_token), requested)
+        workers.append(
+            self._run_tmdb(lambda: tmdb.request_token(client, read_token), requested, profile_id)
+        )
         self.say("Asking TMDB…")
-        return worker
+        return workers[0]
 
     def _tmdb_problem(self, text: str) -> None:
         self.refresh_status()
@@ -509,38 +584,46 @@ class SourcesCard(Card):
 
     def _approve_in_browser(self, url: str) -> bool:
         QDesktopServices.openUrl(QUrl(url))
-        answer = QMessageBox.question(
+        return sheets.confirm(
             self,
             "Approve Taste Engine on TMDB",
             "TMDB opened in your browser. Approve Taste Engine there, then click Yes here. "
             "Click No to stop.",
+            yes="Yes",
+            no="No",
         )
-        return answer == QMessageBox.StandardButton.Yes
 
     def disconnect_tmdb(self) -> CallWorker | None:
         """Forget the account's token here, and ask TMDB to forget it too."""
-        read_token = self.ctx.store.get(self.profile_id, KEYS["tmdb"])
-        user_token = self.ctx.store.get(self.profile_id, "TMDB_USER_TOKEN")
-        for name in ("TMDB_USER_TOKEN", "TMDB_ACCOUNT_ID"):
-            self.ctx.store.delete(self.profile_id, name)
+        try:
+            read_token = self.ctx.store.get(self.profile_id, KEYS["tmdb"])
+            user_token = self.ctx.store.get(self.profile_id, "TMDB_USER_TOKEN")
+            for name in ("TMDB_USER_TOKEN", "TMDB_ACCOUNT_ID"):
+                self.ctx.store.delete(self.profile_id, name)
+        except SecretStoreError as exc:
+            self._tmdb_problem(f"TMDB is still connected. {exc}")
+            return None
         self.say("TMDB disconnected.")
         self.refresh_status()
         self.changed.emit()
         if not (read_token and user_token):
             return None
         client = self._client([read_token, user_token])
+        workers: list[CallWorker] = []
 
         def revoked(_result, _error: str) -> None:
             # Forgotten here either way; TMDB forgetting it too is a courtesy.
-            self.tmdb_worker.wait()
+            workers[0].wait()
             self.refresh_status()
 
-        return self._run_tmdb(lambda: tmdb.revoke(client, read_token, user_token), revoked)
+        workers.append(self._run_tmdb(lambda: tmdb.revoke(client, read_token, user_token), revoked))
+        return workers[0]
 
     # -- Hardcover --------------------------------------------------------------
 
-    def _run_hardcover(self, call, then) -> CallWorker:
+    def _run_hardcover(self, call, then, profile_id: str | None = None) -> CallWorker:
         worker = CallWorker(call)
+        worker.profile_id = profile_id or self.profile_id  # deleting the profile waits
         worker.done.connect(then)
         self.hardcover_worker = self.ctx.track(worker)
         worker.start()
@@ -562,6 +645,7 @@ class SourcesCard(Card):
         client = hardcover.client_for(self._client([]))
         profile_id = self.profile_id
         now = self.ctx.now()
+        workers: list[CallWorker] = []
 
         def sign_in_and_swap():
             code = sign_in.wait()
@@ -570,30 +654,43 @@ class SourcesCard(Card):
             return tokens, hardcover.me(client, tokens.access)[1]
 
         def done(result, error: str) -> None:
-            self.hardcover_worker.wait()
-            self.sign_in = None
+            workers[0].wait()
+            if self.sign_in is sign_in:  # a switch may have started another one since
+                self.sign_in = None
+            here = self.profile_id == profile_id
             if result is None:
-                self.refresh_status()
-                if error == "Stopped.":
-                    self.say("")
-                else:
-                    self.say(f"Not connected: {error}", ok=False)
+                if here:
+                    stopped = error == "Stopped."
+                    self.refresh_status()
+                    self.say("" if stopped else f"Not connected: {error}", ok=stopped)
                 return
             tokens, username = result
-            credentials.save_hardcover(profile_id, self.ctx.store, tokens)
+            if not profiles.exists(profile_id) or self.ctx.closing:
+                return  # deleted meanwhile, or the app is closing: nothing to save it to
+            try:
+                # The tokens belong to the profile that started the sign-in.
+                credentials.save_hardcover(profile_id, self.ctx.store, tokens)
+            except SecretStoreError as exc:
+                if here:
+                    self.refresh_status()
+                    self.say(f"Not connected: {exc}", ok=False)
+                return
             self.refresh_status()
+            if not here:
+                return  # no message or sync for the profile on screen now
             who = f" as {username}" if username else ""
             self.say(f"Hardcover connected{who}. Bringing in your books now.")
             self.changed.emit()
             self.hardcover_connected.emit()
 
-        worker = self._run_hardcover(sign_in_and_swap, done)
+        workers.append(self._run_hardcover(sign_in_and_swap, done, profile_id))
         (browser or (lambda url: QDesktopServices.openUrl(QUrl(url))))(sign_in.url)
-        self.say(
-            "Approve Taste Engine on Hardcover in your browser. This page carries on by itself "
-            "once you're sent back."
-        )
-        return worker
+        if self.sign_in is sign_in:  # not stopped by a switch from the browser call (tests)
+            self.say(
+                "Approve Taste Engine on Hardcover in your browser. This page carries on by "
+                "itself once you're sent back."
+            )
+        return workers[0]
 
     def stop_hardcover(self) -> None:
         if self.sign_in is not None:
@@ -608,18 +705,25 @@ class SourcesCard(Card):
         """Forget the tokens here, and sign out on Hardcover too."""
         if not self.profile_id:
             return None
-        refresh = self.ctx.store.get(self.profile_id, "HARDCOVER_REFRESH_TOKEN")
-        credentials.forget_hardcover(self.profile_id, self.ctx.store)
+        try:
+            refresh = self.ctx.store.get(self.profile_id, "HARDCOVER_REFRESH_TOKEN")
+            credentials.forget_hardcover(self.profile_id, self.ctx.store)
+        except SecretStoreError as exc:
+            self.refresh_status()
+            self.say(f"Hardcover is still connected. {exc}", ok=False)
+            return None
         self.say("Hardcover disconnected.")
         self.refresh_status()
         self.changed.emit()
         if not refresh:
             return None
         client = self._client([refresh])
+        workers: list[CallWorker] = []
 
         def revoked(_result, _error: str) -> None:
             # Forgotten here either way; Hardcover forgetting it too is a courtesy.
-            self.hardcover_worker.wait()
+            workers[0].wait()
             self.refresh_status()
 
-        return self._run_hardcover(lambda: hardcover_auth.revoke(client, refresh), revoked)
+        workers.append(self._run_hardcover(lambda: hardcover_auth.revoke(client, refresh), revoked))
+        return workers[0]

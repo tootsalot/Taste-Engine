@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 
 from taste import core, recommend, settings, themes
 from taste.recommend import experiments
+from tests.conftest import wait_for_writes
 from tests.test_recommend import anime_world  # noqa: F401
 
 NOW = datetime(2026, 10, 14, tzinfo=timezone.utc)
@@ -178,6 +179,7 @@ def test_cross_page_shows_medium_colors_and_fits_both_window_sizes(qtbot, monkey
             )
         original = tab.recs[0].item_key
         tab.detail.dismiss_button.click()
+        wait_for_writes(win.ctx)
         assert original not in {r.item_key for r in tab.recs}
     finally:
         win.ctx.shutdown()

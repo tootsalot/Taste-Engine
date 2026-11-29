@@ -14,8 +14,9 @@ from collections import Counter
 from dataclasses import dataclass, field
 from statistics import mean
 
-from taste import activity, charts
+from taste import activity, charts, details, hottakes
 from taste.activity import Finished
+from taste.hottakes import HotTakes
 
 PEOPLE_SHOWN = 6
 PERSON_MIN = 2  # a studio counts as a favorite from this many finished shows
@@ -48,6 +49,8 @@ class AnimeStats:
     trend: list[tuple[str, float]] = field(default_factory=list)  # vs MAL by year, all time
     studios: list[Studio] = field(default_factory=list)
     shown: list[Finished] = field(default_factory=list)  # the wall: hidden adult shows left out
+    # Furthest from MAL: every scored show for all time (as vs MAL), else those finished.
+    hot: HotTakes = field(default_factory=HotTakes)
 
 
 def _years_and_studios(
@@ -107,6 +110,9 @@ def load(conn: sqlite3.Connection, span: str = "all") -> AnimeStats:
     against = [(mine, crowd) for mine, crowd in pairs if crowd is not None]
     released, studios = _years_and_studios(conn, [f.item_id for f in shows])
     genres = Counter(g for f in shows for g in f.genres)
+    # A genre only hidden adult shows carry is never named; its count has every show.
+    named = {g for f in activity.shown(shows) for g in f.genres}
+    top_genre = next(((g, n) for g, n in genres.most_common() if g in named), None)
     decades = Counter(f"{released[f.item_id] // 10 * 10}s" for f in shows if f.item_id in released)
     score_counts = [0] * 10
     for mine in my_scores:
@@ -140,8 +146,8 @@ def load(conn: sqlite3.Connection, span: str = "all") -> AnimeStats:
         hours=round(sum((f.episodes or 0) * (f.episode_seconds or 0) for f in shows) / 3600, 1),
         average=round(mean(my_scores), 2) if my_scores else None,
         vs_mal=round(mean(mine - crowd for mine, crowd in against), 2) if against else None,
-        top_genre=genres.most_common(1)[0][0] if genres else None,
-        top_genre_shows=genres.most_common(1)[0][1] if genres else 0,
+        top_genre=top_genre[0] if top_genre else None,
+        top_genre_shows=top_genre[1] if top_genre else 0,
         episodes=sum(f.episodes or 0 for f in shows),
         top_decade=decades.most_common(1)[0][0] if decades else None,
         bands=charts.score_bands([(crowd, mine) for mine, crowd in against]),
@@ -149,4 +155,131 @@ def load(conn: sqlite3.Connection, span: str = "all") -> AnimeStats:
         trend=charts.diff_by_year(conn) if span == "all" else [],
         studios=people[:PEOPLE_SHOWN],
         shown=activity.shown(shows),
+        hot=hottakes.load(
+            conn,
+            "anime",
+            None if span == "all" else [("mal_anime_id", f.mal_id) for f in shows if f.mal_id],
+        ),
     )
+
+
+# ---------------------------------------------------------------------------
+# What is behind a bar (taste.details): the shows a chart's click lists
+# ---------------------------------------------------------------------------
+
+
+def _bucket(score: float) -> int:
+    """The 1 to 10 bar a score falls in, as load() counts it."""
+    return min(max(int(score), 1), 10)
+
+
+def _finished_text(f: activity.Finished | None) -> str:
+    if f is None:
+        return ""
+    return f"Finished {f.day}" + (" (estimated)" if f.guessed else "")
+
+
+def _anime_rows(
+    conn: sqlite3.Connection, found: list[tuple[int, str, str | None, tuple]]
+) -> tuple[list[details.Row], int]:
+    """Rows for (item id, subtitle, value or None, sort key) found, sorted by key then
+    title, and how many adult shows were left out (counted, never named). A row with no
+    value of its own shows the MAL score."""
+    info = details.anime_info(conn, [item for item, *_ in found])
+    shown, hidden = [], 0
+    for item, subtitle, value, key in found:
+        about = info.get(item)
+        if about is None:
+            continue
+        if about.hidden:
+            hidden += 1
+            continue
+        shown.append((key, about, subtitle, value))
+    shown.sort(key=lambda r: (r[0], r[1].title))
+    rows = [
+        details.Row(
+            about.title,
+            subtitle,
+            value if value is not None else f"MAL {about.mean:.2f}" if about.mean else "",
+            about.poster,
+            medium="anime" if about.mal_id else "",
+            key=about.mal_id,
+        )
+        for _, about, subtitle, value in shown
+    ]
+    return rows, hidden
+
+
+def _newest_first(day: str | None) -> tuple:
+    """Sort key: the latest finish first, shows with no finish date last."""
+    if not day:
+        return (1, ())
+    return (0, tuple(-ord(c) for c in day))
+
+
+def shows_with_score(conn: sqlite3.Connection, score: int, span: str = "all") -> details.Details:
+    """The shows behind one bar of "Your scores, 1 to 10": for all time every show I
+    scored (watching and dropped ones too), for a year those I finished in it, one entry
+    per show, bucketed as load() buckets them."""
+    if span == "all":
+        shows = activity.finished_shows(conn, *activity.ALL_TIME, every_guess=True)
+        days = {f.item_id: f for f in sorted(shows, key=lambda f: f.day)}
+        scored = [
+            (item, days.get(item))
+            for item, raw in conn.execute(
+                "SELECT item_id, raw_score FROM core_ratings WHERE source = 'mal'"
+            )
+            if _bucket(raw) == score
+        ]
+    else:
+        year = activity.finished_shows(conn, f"{span}-01-01", f"{int(span) + 1}-01-01")
+        latest = {f.item_id: f for f in sorted(year, key=lambda f: f.day)}
+        scored = [
+            (f.item_id, f)
+            for f in latest.values()
+            if f.my_score is not None and _bucket(f.my_score) == score
+        ]
+    found = [
+        (item, _finished_text(f), None, _newest_first(f.day if f else None)) for item, f in scored
+    ]
+    rows, hidden = _anime_rows(conn, found)
+    when = "" if span == "all" else f" in {span}"
+    return details.build(
+        f"Shows you scored {score}{when}", "anime", rows, noun="show", hidden=hidden
+    )
+
+
+def dropped_in_bin(conn: sqlite3.Connection, bin_: int) -> details.Details:
+    """The shows I dropped between bin_*10 and bin_*10+9 percent in (the last bar is 90
+    and over), from the same list as "Where you drop shows". Furthest in first."""
+    found = [
+        (item, f"{watched} of {total} episodes", f"{pct:g}% watched", (-pct,))
+        for item, pct, watched, total in conn.execute(
+            "SELECT item_id, pct_complete, episodes_watched, total_episodes "
+            "FROM rpt_mal_dropped_on_hold "
+            "WHERE list_status = 'dropped' AND pct_complete IS NOT NULL"
+        )
+        if min(int(pct // 10), 9) == bin_
+    ]
+    rows, hidden = _anime_rows(conn, found)
+    low = bin_ * 10
+    where = f"{low}% and over" if bin_ == 9 else f"{low} to {low + 9}%"
+    return details.build(f"Shows you dropped at {where}", "anime", rows, noun="show", hidden=hidden)
+
+
+def shows_in_genre(conn: sqlite3.Connection, genre: str) -> details.Details:
+    """The scored shows behind one genre row of "Genres vs the MAL crowd": the same
+    join the genre view averages over, so the count is its `shows_scored`. Your score
+    is on each row (the MAL score too), the ones you scored highest first."""
+    found = [
+        (item, f"You gave it {mine:g}", f"MAL {mean:.2f}", (-mine, -(mine - mean)))
+        for item, mine, mean in conn.execute(
+            "SELECT sc.item_id, sc.my_score, sc.community_mean FROM rpt_mal_score_vs_community sc "
+            "JOIN core_item_tags it ON it.item_id = sc.item_id AND it.source = 'mal' "
+            "JOIN core_tags t ON t.tag_id = it.tag_id AND t.tag_kind = 'genre' "
+            "WHERE t.name = ?",
+            (genre,),
+        )
+    ]
+    rows, hidden = _anime_rows(conn, found)
+    return details.build(f"Shows you scored in {genre}", "anime", rows, noun="show", hidden=hidden)

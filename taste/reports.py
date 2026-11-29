@@ -8,7 +8,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
-from taste import activity
+from taste import activity, overview
 
 
 @dataclass(frozen=True)
@@ -71,6 +71,11 @@ def write_csv(conn: sqlite3.Connection, report: Report, path: Path) -> int:
         hidden = activity.hidden_items(conn)  # adult shows: counted, never named
         at = columns.index("item_id")
         rows = (row for row in rows if row[at] not in hidden)
+    if report.view == "rpt_mal_genre_vs_community":
+        named = overview._named_genres(conn)  # a genre only adult shows carry is never named
+        if named is not None:
+            at = columns.index("genre")
+            rows = (row for row in rows if row[at] in named)
     count = 0
     # utf-8-sig so Excel on Windows shows Japanese titles correctly.
     with path.open("w", newline="", encoding="utf-8-sig") as handle:
@@ -123,6 +128,9 @@ def summary_lines(conn: sqlite3.Connection) -> list[str]:
             "SELECT genre, shows_scored, avg_diff FROM rpt_mal_genre_vs_community "
             "ORDER BY avg_diff DESC, genre"
         ).fetchall()
+        named = overview._named_genres(conn)
+        if named is not None:
+            genres = [g for g in genres if g["genre"] in named]
         if genres:
             top = ", ".join(_genre_label(g) for g in genres[:5])
             bottom = ", ".join(_genre_label(g) for g in reversed(genres[-5:]))

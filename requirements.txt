@@ -1,5 +1,8 @@
 # Runtime
 requests==2.34.2
+# requests' HTTP layer, pinned to the version tested, so a fresh install can't pick up
+# an untested (or yanked) release.
+urllib3==2.8.0
 # requests' certificate bundle, pinned: before 2026.10.18 it trusted a root CA whose
 # intermediate keys were compromised (PYSEC-2026-4320).
 certifi==2026.10.19

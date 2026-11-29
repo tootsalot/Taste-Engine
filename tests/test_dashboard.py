@@ -5,7 +5,7 @@ from dataclasses import replace
 import pytest
 from PySide6.QtCore import Qt
 
-from taste import runner
+from taste import activity, runner
 from taste.desktop import theme
 from taste.desktop.dashboard import SHELF_MAX
 from taste.desktop.dashboard_cards import finished_tip
@@ -62,13 +62,14 @@ def test_a_sync_fills_the_cards(window, qtbot, images):
     assert shown["music"][1] == "of plays outside your top 10 artists"
     assert dash.welcome.isHidden() and not dash.recent.isHidden()
     # This month so far: the ten plays at "now"; the one ten days earlier was in September.
-    assert dash.month.numbers["plays"][0].text() == "10"
+    assert dash.month.tiles["plays"].head.value.text() == "10"
     assert dash.month.top_artist.text() == "Top artist: Example Seed One, 10 plays"
     # No finish dates on the fake list, and its last edits came before the first sync,
     # so no show counts as finished this month.
-    assert dash.month.numbers["shows"][0].isHidden()  # a zero is left out, not shown
+    assert dash.month.tiles["shows"].isHidden()  # a zero is left out, not shown
     # Ten four-minute plays: 40 minutes, from the track lengths the sync looked up.
-    assert dash.month.numbers["hours"][0].text() == "<1"
+    # One line of words per tile (the owner, 2026-11-28): the hours share the plays line.
+    assert dash.month.tiles["plays"].head.caption.text() == "plays · under an hour of music"
     assert dash.week_chart.values[-1] == 10 and dash.week_chart.partial_last
     tip = dash.crowd.cells["anime"].toolTip()
     assert "lower than MAL on" in tip and "rounded to a whole number" in tip
@@ -265,3 +266,165 @@ def test_scroll_bars_are_thin_with_no_default_groove():
     # Unstyled, Qt fills the track around the handle with a gray dotted pattern.
     assert "QScrollBar::add-page" in sheet and "QScrollBar::sub-page" in sheet
     assert "QScrollBar::handle:vertical:hover" in sheet
+
+
+# -- This month's top artist and top show ------------------------------------------------
+
+
+def month_glance(*, shows=3, books=2, films=4, artist=True, show=True, mal_id=301):
+    """A made-up month, to put in the card without a database."""
+    period = activity.Period("month", "2026-11")
+    top = (
+        activity.Finished(
+            1, "Example Plain Drama With A Long Title", "2026-11-03", 9.0, 8.1, None, 12, 1440,
+            mal_id=mal_id,
+        )
+        if show
+        else None
+    )  # fmt: skip
+    return activity.Glance(
+        period,
+        plays=1234,
+        hours=activity.Hours(80.0, 1.0),
+        shows_finished=shows,
+        top_artist=("Example Seed One", 410) if artist else None,
+        top_show=top,
+        books=books,
+        films=films,
+    )
+
+
+def month_card(window, qtbot, width):
+    from PySide6.QtWidgets import QVBoxLayout, QWidget
+
+    from taste.desktop.dashboard_cards import MonthCard
+
+    holder = QWidget()
+    qtbot.addWidget(holder)
+    box = QVBoxLayout(holder)
+    box.setContentsMargins(0, 0, 0, 0)
+    card = MonthCard(window.ctx)
+    box.addWidget(card)
+    holder.resize(width, 260)
+    holder.show()
+    qtbot.waitExposed(holder)
+    return holder, card
+
+
+def center_x(widget, card):
+    return widget.mapTo(card, widget.rect().center()).x()
+
+
+def test_top_artist_and_show_are_centered_on_their_own_tiles(window, qtbot):
+    """One row and two by two, two tiles and four: each line is in the middle of the tile
+    above it (the owner, 2026-11-28)."""
+    seen = set()
+    for tiles in ("two", "four"):
+        for width in (380, 520, 700, 900, 1200, 1700, 2400, 3400):
+            holder, card = month_card(window, qtbot, width)
+            glance = month_glance() if tiles == "four" else month_glance(books=0, films=0)
+            card.set_glance(glance)
+            qtbot.wait(20)
+            seen.add(card.columns)
+            for tile, pick in (("plays", card.top_artist), ("shows", card.top_show)):
+                assert pick.isVisible(), (tiles, width)
+                gap = center_x(card.tiles[tile], card) - center_x(pick, card)
+                assert abs(gap) <= 2, (tiles, width, card.columns, tile, gap)
+                # Straight under its own tile, and inside the card.
+                above = card.tiles[tile].geometry().bottom()
+                assert pick.mapTo(card, pick.rect().topLeft()).y() > above
+                assert pick.mapTo(card, pick.rect().topLeft()).x() >= 0
+                assert pick.mapTo(card, pick.rect().bottomRight()).x() <= card.width()
+            # Nothing under the books and films tiles.
+            assert set(card.slots) == {"plays", "shows"}
+            holder.close()
+    assert {2, 4} <= seen  # both layouts were checked
+
+
+def test_top_pick_has_its_picture_label_name_and_count(window, qtbot):
+    holder, card = month_card(window, qtbot, 1400)
+    card.set_glance(month_glance())
+    artist, show = card.top_artist, card.top_show
+    assert artist.caption.text() == "Top artist" and show.caption.text() == "Top show"
+    assert artist.name.text() == "Example Seed One" and artist.detail.text() == "410 plays"
+    assert show.detail.text() == "You gave it 9"
+    assert artist.text() == "Top artist: Example Seed One, 410 plays"
+    assert show.art.letter == "E" and artist.art.letter == "E"  # the lettered placeholder
+    assert artist.art.art_size.width() == artist.art.art_size.height()  # a cover
+    assert show.art.art_size.height() > show.art.art_size.width()  # a poster
+    # Plain text, and the whole sentence in the tooltip where a name is cut short.
+    assert artist.name.textFormat() == Qt.TextFormat.PlainText
+    holder.resize(520, 260)
+    card.set_glance(month_glance())
+    qtbot.wait(20)
+    assert "Example Plain Drama With A Long Title" in show.name.toolTip()
+    one = month_glance(artist=True)
+    card.set_glance(replace(one, top_artist=("Solo", 1)))
+    assert card.top_artist.detail.text() == "1 play"
+
+
+def test_top_pick_names_are_readable_on_the_card():
+    from PySide6.QtGui import QColor
+
+    from taste.desktop.dashboard_cards import tinted
+
+    def luminance(color):
+        def channel(v):
+            v /= 255
+            return v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4
+
+        r, g, b, _ = color.getRgb()
+        return 0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
+
+    card = luminance(QColor(theme.SURFACE))
+    for hue in (theme.CORAL, theme.LILAC, theme.AMBER, theme.TEAL):
+        name = luminance(tinted(hue))
+        assert (name + 0.05) / (card + 0.05) >= 4.5, hue
+        assert tinted(hue) != QColor(theme.TEXT)  # it does lean toward the medium's color
+
+
+def test_top_picks_without_data_say_so_and_do_not_click(window, qtbot):
+    holder, card = month_card(window, qtbot, 1400)
+    card.set_glance(month_glance(artist=False, show=False))
+    assert card.slots["plays"].text() == "No plays yet"
+    assert card.slots["shows"].text() == "No scored shows yet"
+    assert card.top_artist.isHidden() and card.top_show.isHidden()
+    # A show with no MAL id (nothing to open) shows its words but is not a link.
+    card.set_glance(month_glance(mal_id=None))
+    assert not card.top_show.isHidden() and card.top_show.hit is None
+    assert card.top_show.focusPolicy() == Qt.FocusPolicy.NoFocus
+    picks = []
+    card.picked.connect(picks.append)
+    qtbot.mouseClick(card.top_show, Qt.MouseButton.LeftButton)
+    assert picks == []
+
+
+def test_clicking_a_top_pick_opens_its_details(window, qtbot):
+    holder, card = month_card(window, qtbot, 1400)
+    card.set_glance(month_glance())
+    picks = []
+    card.picked.connect(picks.append)
+    qtbot.mouseClick(card.top_artist, Qt.MouseButton.LeftButton)
+    qtbot.mouseClick(card.top_show, Qt.MouseButton.LeftButton)
+    artist, show = picks
+    assert (artist.medium, artist.key) == ("artist", "Example Seed One")
+    assert (show.medium, show.key) == ("anime", 301)
+    assert card.top_artist.focusPolicy() == Qt.FocusPolicy.TabFocus  # Enter and Space too
+    picks.clear()
+    qtbot.keyClick(card.top_show, Qt.Key.Key_Return)
+    assert [h.key for h in picks] == [301]
+
+
+def test_the_dashboards_top_artist_opens_the_real_details_window(window, qtbot, images):
+    from taste.desktop.item_dialog import ItemDialog
+
+    synced(window, qtbot)
+    window.sidebar.setCurrentRow(PAGES.index("Dashboard"))
+    dash = window.dashboard
+    assert dash.month.top_artist.hit is not None
+    qtbot.mouseClick(dash.month.top_artist, Qt.MouseButton.LeftButton)
+    dialog = window.findChild(ItemDialog)
+    assert dialog is not None
+    qtbot.waitUntil(lambda: dialog.loaded, timeout=10000)
+    assert dialog.heading.text() == "Example Seed One"
+    dialog.close()

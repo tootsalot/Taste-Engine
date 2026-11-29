@@ -19,13 +19,25 @@ from urllib.parse import parse_qsl, quote, urlparse
 
 from taste import core, local_time
 from taste.config import MalSettings
-from taste.db import iso_to_utc, transaction, utc_now, utc_to_unix
+from taste.db import transaction, utc_now, utc_to_unix
 from taste.http_client import (
     RETRYABLE_HTTP_STATUSES,
     ApiError,
     HttpClient,
 )
 from taste.raw import store_page
+from taste.sources.coerce import (
+    BadRow,
+    RowGuard,
+    as_id,
+    as_int,
+    as_str,
+    as_utc,
+    opt_float,
+    opt_id,
+    opt_int,
+    opt_str,
+)
 from taste.sync_log import SyncRun
 
 SOURCE = "mal"
@@ -34,6 +46,11 @@ ENDPOINT = "/users/{username}/animelist"
 PAGE_LIMIT = 1000  # the API's maximum; 1001 returns HTTP 400
 SCORE_MIN, SCORE_MAX = 1.0, 10.0
 CAPTURE_SCOPE = "self_reported"
+API_HOST = "api.myanimelist.net"
+MAX_PAGES = 100  # a safety stop: 100,000 entries
+# Episode events one entry can add in a sync: never past the show's length, or this many
+# when MAL doesn't know it. A count far past either made millions of rows.
+MAX_EPISODE_EVENTS = 10_000
 
 LIST_STATUS_FIELDS = [
     "status",
@@ -109,11 +126,12 @@ def sync(
     run = SyncRun(conn, SOURCE, "full")
     removed = 0
     try:
-        pages = _fetch_all_pages(conn, client, settings, run, out)
-        if len(pages) > 1:
-            pages += _confirm_missing(conn, client, settings, run, out, pages)
+        pages, complete = _fetch_all_pages(conn, client, settings, run, out)
+        if complete and len(pages) > 1:
+            extra, complete = _confirm_missing(conn, client, settings, run, out, pages)
+            pages += extra
         with transaction(conn):
-            removed = _load(conn, run, pages)
+            removed = _load(conn, run, pages, complete, out)
             local_time.refresh(conn)
             run.save()
         run.finish("success")
@@ -148,14 +166,40 @@ def sync(
 # ---------------------------------------------------------------------------
 
 
+def _next_page(value: Any) -> str | None:
+    """paging.next, only when it's another page of a MAL user's list. Any other link
+    would get the client ID header, so it's refused rather than fetched."""
+    if value in (None, ""):
+        return None
+    try:
+        parts = urlparse(value) if isinstance(value, str) else None
+        port = parts.port if parts else None
+    except ValueError:
+        parts = None
+    if (
+        parts is None
+        or parts.scheme != "https"
+        or parts.hostname != API_HOST
+        or parts.username is not None
+        or parts.password is not None
+        or port not in (None, 443)
+        or not parts.path.startswith("/v2/users/")
+        or not parts.path.endswith("/animelist")
+    ):
+        raise ApiError("MAL sent a next page somewhere else", retryable=False)
+    return value
+
+
 def _fetch_all_pages(
     conn: sqlite3.Connection,
     client: HttpClient,
     settings: MalSettings,
     run: SyncRun,
     out: Callable[[str], None],
-) -> list[tuple[int, dict[str, Any]]]:
-    url: str | None = f"{API_BASE}/users/{quote(settings.username)}/animelist"
+) -> tuple[list[tuple[int, dict[str, Any]]], bool]:
+    """Every page of the list, each stored raw, and whether the read reached the last
+    page (False when MAX_PAGES stopped it, so nothing counts as removed)."""
+    url: str | None = f"{API_BASE}/users/{quote(settings.username, safe='')}/animelist"
     # Always with adult shows: without nsfw=true MAL silently leaves them out, and a sync
     # would then treat them as removed and delete their history. "Include NSFW anime"
     # only decides whether they're shown (the user's call, 2026-10-19).
@@ -164,10 +208,15 @@ def _fetch_all_pages(
     pages: list[tuple[int, dict[str, Any]]] = []
     page_number = 1
     while url:
+        if page_number > MAX_PAGES:
+            out(f"MAL: stopped after {MAX_PAGES} pages; nothing counts as removed this time")
+            return pages, False
         response = client.get_json(url, params=params, headers=headers, checker=check_response)
         # paging.next already carries every query parameter, so record those for later pages.
         recorded = params if params is not None else dict(parse_qsl(urlparse(url).query))
         entries = response.data["data"]
+        if not isinstance(entries, list):
+            raise ApiError("MAL sent a page without a list of entries", retryable=False)
         with transaction(conn):
             raw_id = store_page(
                 conn,
@@ -184,10 +233,11 @@ def _fetch_all_pages(
             run.save()
         out(f"MAL: page {page_number} fetched ({len(entries)} entries)")
         pages.append((raw_id, response.data))
-        url = (response.data.get("paging") or {}).get("next")
+        paging = response.data.get("paging")
+        url = _next_page(paging.get("next") if isinstance(paging, dict) else None)
         params = None
         page_number += 1
-    return pages
+    return pages, True
 
 
 def _confirm_missing(
@@ -197,13 +247,14 @@ def _confirm_missing(
     run: SyncRun,
     out: Callable[[str], None],
     pages: list[tuple[int, dict[str, Any]]],
-) -> list[tuple[int, dict[str, Any]]]:
+) -> tuple[list[tuple[int, dict[str, Any]]], bool]:
     """MAL pages by offset, so an edit between two page requests can shift the list and
     leave an entry on neither page; it would then be treated as removed, history and all.
     When a read of several pages misses entries that were on the list, the list is read
     again, and the missing entries it does find are kept (as extra pages). An entry
-    missing from both reads really was removed."""
-    seen = {entry["node"]["id"] for _, payload in pages for entry in payload["data"]}
+    missing from both reads really was removed. Also returns whether the second read
+    was whole."""
+    seen = {_entry_id(entry) for _, payload in pages for entry in payload["data"]}
     listed = {
         r[0]
         for r in conn.execute(
@@ -212,16 +263,21 @@ def _confirm_missing(
     }
     missing = listed - seen
     if not missing:
-        return []
+        return [], True
     out(f"MAL: {len(missing)} entries weren't in that read; reading the list again to be sure")
     fetched = run.rows_fetched
-    again = _fetch_all_pages(conn, client, settings, run, out)
+    again, complete = _fetch_all_pages(conn, client, settings, run, out)
     found = [
-        (raw_id, {"data": [e for e in payload["data"] if e["node"]["id"] in missing]})
+        (raw_id, {"data": [e for e in payload["data"] if _entry_id(e) in missing]})
         for raw_id, payload in again
     ]
     run.rows_fetched = fetched + sum(len(p["data"]) for _, p in found)
-    return [(raw_id, payload) for raw_id, payload in found if payload["data"]]
+    return [(raw_id, payload) for raw_id, payload in found if payload["data"]], complete
+
+
+def _entry_id(entry: Any) -> int | None:
+    node = entry.get("node") if isinstance(entry, dict) else None
+    return opt_id(node.get("id")) if isinstance(node, dict) else None
 
 
 # ---------------------------------------------------------------------------
@@ -229,21 +285,41 @@ def _confirm_missing(
 # ---------------------------------------------------------------------------
 
 
-def _load(conn: sqlite3.Connection, run: SyncRun, pages: list[tuple[int, dict[str, Any]]]) -> int:
-    """Load every fetched entry into staging and core. Returns the number of removals."""
+def _load(
+    conn: sqlite3.Connection,
+    run: SyncRun,
+    pages: list[tuple[int, dict[str, Any]]],
+    complete: bool = True,
+    out: Callable[[str], None] = print,
+) -> int:
+    """Load every fetched entry into staging and core. Returns the number of removals.
+
+    An entry that can't be read is skipped (and said so), and then nothing counts as
+    removed: the skipped one wasn't seen, but it's still on the list."""
     now = utc_now()
+    guard = RowGuard(conn)
     for raw_id, payload in pages:
         for entry in payload["data"]:
-            node, list_status = entry["node"], entry["list_status"]
-            upsert_stg_anime(conn, node, raw_id, now)
-            change, before = _upsert_stg_list_entry(
-                conn, node["id"], list_status, run.run_id, raw_id, now
-            )
-            if change == "inserted":
-                run.rows_inserted += 1
-            elif change == "updated":
-                run.rows_updated += 1
-            _load_core(conn, node["id"], before)
+            with guard.row():
+                if not isinstance(entry, dict):
+                    raise BadRow("entry")
+                node, list_status = entry.get("node"), entry.get("list_status")
+                if not isinstance(node, dict):
+                    raise BadRow("node")
+                if not isinstance(list_status, dict):
+                    raise BadRow("list_status")
+                anime_id = upsert_stg_anime(conn, node, raw_id, now)
+                change, before = _upsert_stg_list_entry(
+                    conn, anime_id, list_status, run.run_id, raw_id, now
+                )
+                if change == "inserted":
+                    run.rows_inserted += 1
+                elif change == "updated":
+                    run.rows_updated += 1
+                _load_core(conn, anime_id, before)
+    guard.report("MAL", "entries", out)
+    if guard.skipped or not complete:
+        return 0
     # Only reached when every page came back, so a missing entry really was removed.
     return _apply_removals(conn, run.run_id, now)
 
@@ -252,17 +328,24 @@ def _none_if_blank(value: Any) -> Any:
     return value if value not in ("", None) else None
 
 
+def _dict(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
 def poster_url(node: dict[str, Any]) -> str | None:
-    picture = node.get("main_picture") or {}
-    return picture.get("medium") or picture.get("large")
+    picture = _dict(node.get("main_picture"))
+    return opt_str(picture.get("medium")) or opt_str(picture.get("large"))
 
 
-def upsert_stg_anime(conn: sqlite3.Connection, node: dict[str, Any], raw_id: int, now: str):
-    """Upsert one anime from a list entry's node or a details response (same shape)."""
-    alt = node.get("alternative_titles") or {}
-    season = node.get("start_season") or {}
-    broadcast = node.get("broadcast") or {}
-    anime_id = node["id"]
+def upsert_stg_anime(conn: sqlite3.Connection, node: dict[str, Any], raw_id: int, now: str) -> int:
+    """Upsert one anime from a list entry's node or a details response (same shape).
+    Returns its id. Raises BadRow for a node without a usable id or title."""
+    alt = _dict(node.get("alternative_titles"))
+    season = _dict(node.get("start_season"))
+    broadcast = _dict(node.get("broadcast"))
+    anime_id = as_id(node.get("id"), "id")
+    title = as_str(node.get("title"), "title")
+    synonyms = alt.get("synonyms")
     conn.execute(
         "INSERT INTO stg_mal_anime (mal_anime_id, title, title_en, title_ja, synonyms_json, "
         "media_type, num_episodes, start_season_year, start_season, airing_status, start_date, "
@@ -291,48 +374,52 @@ def upsert_stg_anime(conn: sqlite3.Connection, node: dict[str, Any], raw_id: int
         "broadcast_day = excluded.broadcast_day, broadcast_time = excluded.broadcast_time",
         (
             anime_id,
-            node["title"],
-            _none_if_blank(alt.get("en")),
-            _none_if_blank(alt.get("ja")),
-            json.dumps(alt.get("synonyms") or [], ensure_ascii=False),
-            node.get("media_type"),
-            node.get("num_episodes") or None,  # 0 means unknown
-            season.get("year"),
-            season.get("season"),
-            node.get("status"),
-            node.get("start_date"),
-            node.get("end_date"),
-            node.get("rating"),
-            node.get("source"),
-            node.get("average_episode_duration") or None,
-            node.get("mean"),
-            node.get("num_scoring_users"),
+            title,
+            _none_if_blank(opt_str(alt.get("en"))),
+            _none_if_blank(opt_str(alt.get("ja"))),
+            json.dumps(synonyms if isinstance(synonyms, list) else [], ensure_ascii=False),
+            opt_str(node.get("media_type")),
+            opt_int(node.get("num_episodes")) or None,  # 0 means unknown
+            opt_int(season.get("year")),
+            opt_str(season.get("season")),
+            opt_str(node.get("status")),
+            opt_str(node.get("start_date")),
+            opt_str(node.get("end_date")),
+            opt_str(node.get("rating")),
+            opt_str(node.get("source")),
+            opt_int(node.get("average_episode_duration")) or None,
+            opt_float(node.get("mean")),
+            opt_int(node.get("num_scoring_users")),
             poster_url(node),
-            node.get("nsfw"),
+            opt_str(node.get("nsfw")),
             raw_id,
             now,
-            node.get("num_list_users"),
-            node.get("popularity"),
-            node.get("rank"),
-            _none_if_blank((node.get("synopsis") or "").strip()),
-            _none_if_blank(broadcast.get("day_of_the_week")),
-            _none_if_blank(broadcast.get("start_time")),
+            opt_int(node.get("num_list_users")),
+            opt_int(node.get("popularity")),
+            opt_int(node.get("rank")),
+            _none_if_blank((opt_str(node.get("synopsis")) or "").strip()),
+            _none_if_blank(opt_str(broadcast.get("day_of_the_week"))),
+            _none_if_blank(opt_str(broadcast.get("start_time"))),
         ),
     )
-    conn.execute("DELETE FROM stg_mal_anime_genres WHERE mal_anime_id = ?", (anime_id,))
-    for genre in node.get("genres") or []:
-        conn.execute(
-            "INSERT INTO stg_mal_anime_genres (mal_anime_id, genre_id, genre_name) "
-            "VALUES (?, ?, ?) ON CONFLICT (mal_anime_id, genre_id) DO NOTHING",
-            (anime_id, genre["id"], genre["name"]),
-        )
-    conn.execute("DELETE FROM stg_mal_anime_studios WHERE mal_anime_id = ?", (anime_id,))
-    for studio in node.get("studios") or []:
-        conn.execute(
-            "INSERT INTO stg_mal_anime_studios (mal_anime_id, studio_id, studio_name) "
-            "VALUES (?, ?, ?) ON CONFLICT (mal_anime_id, studio_id) DO NOTHING",
-            (anime_id, studio["id"], studio["name"]),
-        )
+    for table, column, key in (
+        ("stg_mal_anime_genres", "genre", "genres"),
+        ("stg_mal_anime_studios", "studio", "studios"),
+    ):
+        conn.execute(f"DELETE FROM {table} WHERE mal_anime_id = ?", (anime_id,))
+        listed = node.get(key)
+        for named in listed if isinstance(listed, list) else []:
+            # One genre or studio that can't be read is left out, not the whole show.
+            named = _dict(named)
+            named_id, name = opt_id(named.get("id")), opt_str(named.get("name"))
+            if named_id is None or name is None:
+                continue
+            conn.execute(
+                f"INSERT INTO {table} (mal_anime_id, {column}_id, {column}_name) "
+                f"VALUES (?, ?, ?) ON CONFLICT (mal_anime_id, {column}_id) DO NOTHING",
+                (anime_id, named_id, name),
+            )
+    return anime_id
 
 
 # Columns compared to decide whether a list entry changed since the last sync.
@@ -362,19 +449,21 @@ def _upsert_stg_list_entry(
 ) -> tuple[str, sqlite3.Row | None]:
     """Upsert one list entry. Returns ('inserted', 'updated', or 'unchanged') and the
     entry as it was before this sync (None for an entry seen for the first time)."""
+    watched = ls.get("num_episodes_watched")
+    tags = ls.get("tags")
     values = {
-        "status": ls["status"],
-        "score": ls.get("score") or None,  # MAL uses 0 for "not scored"
-        "num_episodes_watched": ls.get("num_episodes_watched") or 0,
+        "status": as_str(ls.get("status"), "status"),
+        "score": opt_int(ls.get("score")) or None,  # MAL uses 0 for "not scored"
+        "num_episodes_watched": 0 if watched is None else as_int(watched, "episodes watched"),
         "is_rewatching": int(bool(ls.get("is_rewatching"))),
-        "num_times_rewatched": ls.get("num_times_rewatched"),
-        "priority": ls.get("priority"),
-        "rewatch_value": ls.get("rewatch_value"),
-        "tags_json": json.dumps(ls.get("tags") or [], ensure_ascii=False),
-        "comments": ls.get("comments") or "",
-        "start_date": _none_if_blank(ls.get("start_date")),
-        "finish_date": _none_if_blank(ls.get("finish_date")),
-        "mal_updated_at": iso_to_utc(ls["updated_at"]),
+        "num_times_rewatched": opt_int(ls.get("num_times_rewatched")),
+        "priority": opt_int(ls.get("priority")),
+        "rewatch_value": opt_int(ls.get("rewatch_value")),
+        "tags_json": json.dumps(tags if isinstance(tags, list) else [], ensure_ascii=False),
+        "comments": opt_str(ls.get("comments")) or "",
+        "start_date": _none_if_blank(opt_str(ls.get("start_date"))),
+        "finish_date": _none_if_blank(opt_str(ls.get("finish_date"))),
+        "mal_updated_at": as_utc(ls.get("updated_at"), "updated_at"),
     }
     existing = conn.execute(
         f"SELECT {', '.join(_TRACKED)}, removed_at FROM stg_mal_list_entries "
@@ -428,8 +517,9 @@ def load_anime_core(conn: sqlite3.Connection, anime_id: int) -> int:
         "SELECT * FROM stg_mal_anime WHERE mal_anime_id = ?", (anime_id,)
     ).fetchone()
     release_year = anime["start_season_year"]
-    if release_year is None and anime["start_date"]:
-        release_year = int(anime["start_date"][:4])
+    start = anime["start_date"]
+    if release_year is None and isinstance(start, str) and start[:4].isdigit():
+        release_year = int(start[:4])
     item_id = core.upsert_item(
         conn,
         source=SOURCE,
@@ -519,7 +609,7 @@ def _load_core(conn: sqlite3.Connection, anime_id: int, before: sqlite3.Row | No
     )
 
     _load_events(conn, item_id, anime_id, entry)
-    _load_episode_events(conn, item_id, anime_id, entry, before)
+    _load_episode_events(conn, item_id, anime_id, entry, before, anime["num_episodes"])
 
 
 def _watch_cycle(entry: sqlite3.Row, before: sqlite3.Row) -> str:
@@ -545,8 +635,10 @@ def _load_episode_events(
     anime_id: int,
     entry: sqlite3.Row,
     before: sqlite3.Row | None,
+    num_episodes: int | None = None,
 ) -> None:
-    """One episode_watched event per episode my progress went up by since the last sync.
+    """One episode_watched event per episode my progress went up by since the last sync,
+    never past the show's length (MAX_EPISODE_EVENTS when MAL doesn't know it).
 
     MAL keeps only the current count, not a history, so each new episode is dated at
     the entry's last edit (an upper bound: I may have watched it a little earlier). A
@@ -558,7 +650,8 @@ def _load_episode_events(
         return
     watch = _watch_cycle(entry, before)
     occurred_at = entry["mal_updated_at"]
-    for episode in range(before["num_episodes_watched"] + 1, after + 1):
+    last = min(after, min(num_episodes or MAX_EPISODE_EVENTS, MAX_EPISODE_EVENTS))
+    for episode in range(before["num_episodes_watched"] + 1, last + 1):
         core.upsert_event(
             conn,
             item_id=item_id,

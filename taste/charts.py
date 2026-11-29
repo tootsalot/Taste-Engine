@@ -85,13 +85,18 @@ TREND_MIN_SHOWS = 3  # a year with fewer scored finishes than this isn't on the 
 def diff_by_year(conn: sqlite3.Connection) -> list[tuple[str, float]]:
     """My average difference from MAL by the year I finished the show, oldest first.
 
-    Uses every finish date, guessed ones included: this is the all-time picture.
+    Uses every finish date, guessed ones included: this is the all-time picture. The
+    year is my local one when the finish has an exact time (a typed date has no time
+    zone, so it's taken as written).
     """
+    year = "substr(COALESCE(l.local_date, e.occurred_at_utc), 1, 4)"
     rows = conn.execute(
-        "SELECT substr(e.occurred_at_utc, 1, 4) AS year, AVG(sc.score_diff), COUNT(*) "
+        f"SELECT {year} AS year, AVG(sc.score_diff), COUNT(*) "
         "FROM core_behavior_events e JOIN rpt_mal_score_vs_community sc "
-        "ON sc.item_id = e.item_id WHERE e.source = 'mal' AND e.event_type = 'watch_finished' "
-        "GROUP BY substr(e.occurred_at_utc, 1, 4) ORDER BY year"
+        "ON sc.item_id = e.item_id "
+        "LEFT JOIN core_event_local_times l ON l.event_id = e.event_id "
+        "WHERE e.source = 'mal' AND e.event_type = 'watch_finished' "
+        f"GROUP BY {year} ORDER BY year"
     ).fetchall()
     found = [(r[0], round(r[1], 2)) for r in rows if r[2] >= TREND_MIN_SHOWS]
     return found[-TREND_YEARS:]
@@ -114,6 +119,17 @@ def _next(period: str, key: str) -> str:
         year, month = int(key[:4]), int(key[5:7])
         return f"{year + 1:04d}-01" if month == 12 else f"{year:04d}-{month + 1:02d}"
     return str(int(key) + 1)
+
+
+def period_bounds(period: str, key: str) -> tuple[str, str]:
+    """The local days a period key covers, as (first day, day after the last): the same
+    days plays_by_period counted into that key."""
+    end = _next(period, key)
+    if period == "week":
+        return key, end
+    if period == "month":
+        return f"{key}-01", f"{end}-01"
+    return f"{key}-01-01", f"{end}-01-01"
 
 
 def plays_by_period(

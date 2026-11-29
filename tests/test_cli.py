@@ -38,6 +38,60 @@ def test_sync_reports_missing_settings(monkeypatch, capsys):
     assert "Last.fm needs: Last.fm API key, username" in out
 
 
+def test_ctrl_c_stops_every_source(monkeypatch, capsys):
+    """Ctrl+C reaches only the main thread. Every source thread stops at its next message,
+    the command says so in one plain line and returns 130, and no run stays 'running'."""
+    import _thread
+    import threading
+
+    from taste import credentials
+    from taste.secrets_store import SecretStore
+    from taste.sources.hardcover_auth import Tokens
+    from tests.test_runner_parallel import ALL, install, no_sync_threads_left, until_stopped
+
+    monkeypatch.setattr(cli, "load_env", lambda: None)
+    profiles.create("default")
+    store = SecretStore()  # the data folder is a temp one, and the real keyring is off
+    seed = profiles.open_profile("default")
+    try:
+        settings.set_value(seed, "mal_username", "example_user")
+        settings.set_value(seed, "lastfm_username", "example_user")
+    finally:
+        seed.close()
+    store.set("default", "MAL_CLIENT_ID", "fake-mal-client-id")
+    store.set("default", "LASTFM_API_KEY", "fake-lastfm-key-0123456789")
+    store.set("default", "TMDB_READ_TOKEN", "fake-tmdb-read-token")
+    store.set("default", "TMDB_USER_TOKEN", "fake-tmdb-user-token")
+    store.set("default", "TMDB_ACCOUNT_ID", "1")
+    credentials.save_hardcover(
+        "default", store, Tokens("fake-hc-access", "fake-hc-refresh", "2099-01-01 00:00:00")
+    )
+
+    barrier = threading.Barrier(len(ALL), timeout=5)  # trips only with every source running
+    stopped = {}
+
+    def body(name, thread_conn, out):
+        barrier.wait()
+        if name == "mal":
+            _thread.interrupt_main()
+        until_stopped(name, out, stopped)
+
+    install(monkeypatch, body)
+    assert cli.main(["sync", "all"]) == 130
+    captured = capsys.readouterr()
+    assert (
+        captured.err.strip() == "Sync stopped. What was saved is kept, and the next sync resumes."
+    )
+    assert stopped == dict.fromkeys(ALL, "_Stopped")
+    assert no_sync_threads_left()
+    check = profiles.open_profile("default")
+    try:
+        left = check.execute("SELECT COUNT(*) FROM sync_runs WHERE status = 'running'").fetchone()
+        assert left[0] == 0
+    finally:
+        check.close()
+
+
 def test_default_profile_created_on_first_use(capsys):
     assert cli.main(["status"]) == 0
     assert profiles.exists("default")

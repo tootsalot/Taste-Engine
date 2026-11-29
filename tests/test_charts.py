@@ -106,3 +106,29 @@ def test_months_without_plays_still_show_as_zero(conn):
     months = charts.load(conn).periods["month"]
     assert months[0] == ("2025-12", 1) and months[-1] == ("2026-06", 1)
     assert len(months) == 7 and sum(p for _, p in months) == 2
+
+
+def test_the_vs_mal_trend_goes_by_my_local_year(conn):
+    """A show finished on New Year's Eve evening in my time zone (already January 1 in
+    UTC) counts in the old year, like every other per-period number."""
+    from taste import core, local_time
+    from taste.db import transaction
+
+    add_scored_anime(conn, 3, "Drama", 8, 7.0)
+    unix = int(datetime(2026, 1, 1, 3, 0, tzinfo=timezone.utc).timestamp())  # 8 PM in Phoenix
+    with transaction(conn):
+        for i, (item_id,) in enumerate(conn.execute("SELECT item_id FROM core_items").fetchall()):
+            core.upsert_event(
+                conn,
+                item_id=item_id,
+                source="mal",
+                event_type="watch_finished",
+                occurred_at_utc="2026-01-01 03:00:00",
+                occurred_at_unix=unix + i,
+                time_precision="second",
+                time_basis="observed_change",
+                capture_scope="",
+                source_event_key=f"finished-{i}",
+            )
+        local_time.refresh(conn)
+    assert charts.diff_by_year(conn) == [("2025", 1.0)]

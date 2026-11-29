@@ -110,3 +110,70 @@ def test_suggestions_never_name_a_hidden_show(conn, make_client):
         text = " ".join(rec.reasons + rec.facts.get("details", []))
         assert "Example Drama A" not in text, rec.title
     assert recs["201"].reasons[0].startswith("Because you really liked Example Action F")
+
+
+def genre_world(conn, make_client):
+    """Six adult shows share a genre no shown show has, more shows than any other genre."""
+    entries = [
+        entry(show(401, "Example Older Drama", 7.0, ["Drama"]), "completed", 7, "2025-05-01"),
+        entry(show(402, "Example Older Drama Two", 7.0, ["Drama"]), "completed", 7, "2025-06-01"),
+        entry(show(301, "Example Plain Drama", 7.4, ["Drama"]), "completed", 7, "2026-09-10"),
+    ]
+    for i in range(6):
+        adult = show(310 + i, f"Example Adult {i}", 7.0, ["Erotica"])
+        adult["nsfw"] = "black"
+        entries.append(entry(adult, "completed", 8, f"2026-09-{12 + i}"))
+    for i in range(5):  # no finish date: counted for all time, in no year
+        entries.append(entry(show(320 + i, f"Example Action {i}", 7.0, ["Action"]), "completed", 7))
+    client, _ = make_client(FakeMal(entries=entries, details={}))
+    mal.sync(conn, client, MalSettings(FAKE_MAL_CLIENT_ID, "example_user"), out=lambda m: None)
+    settings.set_value(conn, "drift_min_titles", 2)
+
+
+def test_a_genre_only_hidden_shows_have_is_never_named(conn, make_client):
+    from taste import drift, persona
+
+    genre_world(conn, make_client)
+    sept = Period("month", "2026-09")
+    assert recap.build(conn, sept, OCT_14).anime.top_genre == ("Erotica", 6)  # shown: NSFW on
+    hide(conn)
+    month = recap.build(conn, sept, OCT_14).anime
+    assert month.finished == 7  # every show still counts
+    assert month.top_genre == ("Drama", 1)
+    stats = animestats.load(conn, "2026")
+    assert len(stats.finished) == 7
+    assert (stats.top_genre, stats.top_genre_shows) == ("Drama", 1)
+    traits, shows, top = persona._anime(conn)
+    assert shows == 14 and top == "Action"
+    anime = drift.compare(conn, 2026)["anime"]
+    assert anime["count"] == 7
+    assert anime["growing"] is None
+    assert "Erotica" not in " ".join(anime["lines"])
+
+
+def test_the_genre_lean_never_names_a_genre_only_hidden_shows_have(conn, make_client):
+    """The Dashboard's Genres vs MAL card and the Reports page read these: with adult shows
+    hidden, a genre they alone carry isn't a row, though they stay in every other number."""
+    genre_world(conn, make_client)
+    settings.set_value(conn, "genre_min_sample", 5)
+    names = {g.genre for side in overview.genre_lean(conn) for g in side}
+    assert "Erotica" in names  # shown while NSFW is on
+    hide(conn)
+    names = {g.genre for side in overview.genre_lean(conn) for g in side}
+    assert "Erotica" not in names and "Action" in names
+
+
+def test_the_genre_csv_and_summary_never_name_a_genre_only_hidden_shows_have(
+    conn, make_client, tmp_path
+):
+    genre_world(conn, make_client)
+    settings.set_value(conn, "genre_min_sample", 5)
+    report = next(r for r in reports.REPORTS if r.view == "rpt_mal_genre_vs_community")
+    path = tmp_path / report.csv_name
+    reports.write_csv(conn, report, path)
+    assert "Erotica" in path.read_text(encoding="utf-8-sig")  # shown while NSFW is on
+    hide(conn)
+    reports.write_csv(conn, report, path)
+    text = path.read_text(encoding="utf-8-sig")
+    assert "Erotica" not in text and "Action" in text
+    assert "Erotica" not in " ".join(reports.summary_lines(conn))

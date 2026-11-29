@@ -2,7 +2,7 @@ import pytest
 import requests
 
 from taste.http_client import ApiError, GaveUpError, HttpClient
-from tests.conftest import FAKE_LASTFM_KEY, FakeResponse, FakeTransport
+from tests.conftest import FAKE_LASTFM_KEY, FakeResponse, FakeTransport, runs_without_requests
 
 
 def sequence(*responses):
@@ -96,3 +96,68 @@ def test_throttle_spaces_requests(sleeper):
     now[0] += 0.1
     client.get_json("https://example.test")
     assert sleeper.delays == [pytest.approx(0.2)]
+
+
+def test_http_client_with_a_fake_transport_does_not_import_requests():
+    runs_without_requests(
+        "from taste.http_client import HttpClient\n"
+        "class Fake:\n"
+        "    def get(self, url, **kw):\n"
+        "        raise TimeoutError\n"
+        "    def request(self, method, url, **kw):\n"
+        "        raise TimeoutError\n"
+        "client = HttpClient(Fake())\n"
+        "assert client.transport is not None\n"
+    )
+
+
+def test_http_client_without_a_transport_builds_a_real_session():
+    # The default path imports requests on first use, and the client is unchanged.
+    client = HttpClient()
+    assert isinstance(client.transport, requests.Session)
+
+
+@pytest.mark.parametrize(
+    ("error", "retryable", "text"),
+    [
+        (requests.Timeout("slow"), True, "network error: Timeout"),
+        (requests.ConnectionError("down"), True, "network error: ConnectionError"),
+        (requests.TooManyRedirects("loop"), False, "request error: TooManyRedirects"),
+    ],
+)
+def test_requests_errors_still_map_to_the_apps_errors(error, retryable, text):
+    client = HttpClient(
+        FakeTransport(lambda u, p: error), sleep=lambda s: None, max_retries=0, jitter=lambda: 0
+    )
+    response, api_error, _ = client._attempt("https://example.test", None, None, lambda s, d: None)
+    assert response is None
+    assert api_error.retryable is retryable
+    assert text in str(api_error)
+
+
+# ---------------------------------------------------------------------------
+# Audit fixes (2026-11-27)
+# ---------------------------------------------------------------------------
+
+
+def test_a_key_cut_by_the_length_limit_is_still_redacted(make_client):
+    """The error body was cut to 300 characters before redacting, so a key that straddled
+    the cut was no longer a whole match and its first half went out in the message."""
+    for pad in range(250, 300):
+        body = {"detail": "x" * pad + FAKE_LASTFM_KEY}
+        client, _ = make_client(lambda url, params, body=body: FakeResponse(400, body))
+        with pytest.raises(ApiError) as info:
+            client.get_json("https://example.test")
+        assert FAKE_LASTFM_KEY[:8] not in str(info.value), pad
+        assert len(str(info.value)) < 400
+
+
+def test_a_deeply_nested_body_reads_as_not_json(make_client):
+    class Deep(FakeResponse):
+        def json(self):
+            raise RecursionError("maximum recursion depth exceeded")
+
+    client, transport = make_client(lambda url, params: Deep(200, None), max_retries=1)
+    with pytest.raises(GaveUpError, match="isn't JSON"):
+        client.get_json("https://example.test")
+    assert len(transport.calls) == 2

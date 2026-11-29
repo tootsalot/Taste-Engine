@@ -66,13 +66,28 @@ def test_keywords_are_trimmed_deduplicated_validated_and_bounded(conn, kind, fie
 
 
 @pytest.mark.parametrize("kind,field", [("movie", "keywords"), ("tv", "results")])
-def test_missing_keyword_data_stays_unknown_and_empty_answer_stays_known(conn, kind, field):
+def test_an_answer_without_keyword_data_counts_as_none_and_keeps_stored_keywords(conn, kind, field):
+    """Every details request asks for keywords. An answer without them used to leave the
+    column NULL, so the title was fetched again on every sync (the 4.1 list)."""
     data = deepcopy(CATALOG[(kind, 11 if kind == "movie" else 31)])
     del data["keywords"]
     table = "stg_tmdb_movies" if kind == "movie" else "stg_tmdb_tv"
     tmdb.save_details(conn, kind, data, None, "2026-10-20 00:00:00")
-    assert conn.execute(f"SELECT keywords_json FROM {table}").fetchone()[0] is None
-    assert (kind, data["id"]) in tmdb._detail_ids(conn, NOW, account_only=False)
+    assert conn.execute(f"SELECT keywords_json FROM {table}").fetchone()[0] == "[]"
+    assert (kind, data["id"]) not in tmdb._detail_ids(conn, NOW, account_only=False)
+    # A row from before keywords were read (NULL) answered without them: none, not asked again.
+    conn.execute(f"UPDATE {table} SET keywords_json = NULL")
+    tmdb.save_details(conn, kind, data, None, "2026-10-20 00:00:00")
+    assert conn.execute(f"SELECT keywords_json FROM {table}").fetchone()[0] == "[]"
+    assert (kind, data["id"]) not in tmdb._detail_ids(conn, NOW, account_only=False)
+    # Keywords already stored survive an answer that leaves them out.
+    data["keywords"] = {field: [{"id": 1, "name": "invented keyword"}]}
+    tmdb.save_details(conn, kind, data, None, "2026-10-20 00:00:00")
+    del data["keywords"]
+    tmdb.save_details(conn, kind, data, None, "2026-10-20 00:00:00")
+    assert conn.execute(f"SELECT keywords_json FROM {table}").fetchone()[0] == (
+        '["invented keyword"]'
+    )
     data["keywords"] = {field: []}
     tmdb.save_details(conn, kind, data, None, "2026-10-20 00:00:00")
     assert conn.execute(f"SELECT keywords_json FROM {table}").fetchone()[0] == "[]"
@@ -148,3 +163,15 @@ def test_quick_sync_fetches_details_only_for_titles_never_detailed(conn, make_cl
     fake.calls.clear()
     tmdb.sync(conn, client, CFG, out=lambda _: None, now=NOW)
     assert ("GET", "/3/tv/31") in fake.calls
+
+
+def test_a_title_answering_without_keywords_is_fetched_once_not_every_sync(conn, make_client):
+    catalog = deepcopy(CATALOG)
+    del catalog[("movie", 11)]["keywords"]
+    fake = FakeTmdb(catalog=catalog)
+    client, _ = make_client(fake)
+    tmdb.sync(conn, client, CFG, out=lambda _: None, now=NOW)
+    assert ("GET", "/3/movie/11") in fake.calls
+    fake.calls.clear()
+    tmdb.sync(conn, client, CFG, out=lambda _: None, now=NOW)
+    assert ("GET", "/3/movie/11") not in fake.calls

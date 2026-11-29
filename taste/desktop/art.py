@@ -3,7 +3,7 @@
 ArtLoader downloads (through taste.images.ImageCache) and decodes each image at
 the size it's shown, on a small thread pool. The UI thread only turns the
 finished QImage into a QPixmap. Decoded pixmaps are kept in QPixmapCache,
-capped at 20 MB (more on a scaled display, where each picture has more pixels).
+capped at 64 MB (more on a scaled display, where each picture has more pixels).
 
 ArtTile is the widget: a rounded box that shows a placeholder (the title's
 first letter) until its picture arrives, and keeps it if the picture can't be had.
@@ -22,8 +22,10 @@ from PySide6.QtGui import (
     QGuiApplication,
     QImage,
     QImageReader,
+    QLinearGradient,
     QPainter,
     QPainterPath,
+    QPen,
     QPixmap,
     QPixmapCache,
 )
@@ -34,9 +36,10 @@ from taste import images
 from taste.desktop import motion, theme
 from taste.desktop.widgets import plain_tip
 
-MEMORY_CACHE_KB = 20 * 1024
+MEMORY_CACHE_KB = 64 * 1024  # room for every For You list's pictures at once
 THREADS = 4
 RESIZE_SETTLE_MS = 150
+CACHED_MS = 120  # a picture slower than this was downloaded, not read from the disk cache
 
 
 def cache_key(url: str, size: QSize) -> str:
@@ -99,16 +102,24 @@ class ArtLoader(QObject):
         self._finished.connect(self._on_finished)
 
     def pixmap(
-        self, url: str | None, size: QSize, watcher: ArtTile | None = None
+        self,
+        url: str | None,
+        size: QSize,
+        watcher: ArtTile | None = None,
+        network: bool = True,
     ) -> QPixmap | None:
         """The picture if it's ready. Otherwise starts loading it and returns None;
-        `watcher` is told when it arrives or fails."""
+        `watcher` is told when it arrives or fails. `network=False`: only a picture already
+        in the disk cache is decoded, nothing is downloaded (For You's lists that are not
+        in front are made ready this way: pictures download when someone looks)."""
         if not images.allowed(url):
             return None
         key = cache_key(url, size)
         found = QPixmapCache.find(key)
         if found is not None and not found.isNull():
             return found
+        if not network and not self.cache.path_for(url).is_file():
+            return None
         failed_at = self.failed.get(key)
         if failed_at is not None and self.clock() - failed_at >= images.RETRY_TRANSIENT_SECONDS:
             if self.cache.failed_for_good(url):
@@ -139,8 +150,13 @@ class ArtLoader(QObject):
         return not self.pending
 
     def clear(self) -> None:
-        """Delete the saved pictures and forget which ones failed, so all get a fresh try."""
+        """Delete the saved pictures and forget which ones failed, so all get a fresh try.
+        On a big cache the deletion takes a while: the Settings page runs `cache.clear()` in
+        a worker and calls `forget_failures()` when it ends."""
         self.cache.clear()
+        self.forget_failures()
+
+    def forget_failures(self) -> None:
         self.cache.clear_failures()
         self.failed.clear()
 
@@ -172,6 +188,8 @@ class ArtTile(QWidget):
         self.letter = ""
         self._pixmap: QPixmap | None = None
         self._opacity = 1.0  # below 1 while a picture that just arrived fades in
+        self._asked_at = 0.0  # when the picture was last asked for
+        self._deferred = False  # no download until the tile is shown (set_art eager=False)
         self._ratio = 0.0  # the display scale the current picture was asked for at
         # A sidebar sliding open resizes every tile on every frame. The sharp picture is
         # asked for once the size settles; until then the current one is drawn scaled.
@@ -182,17 +200,37 @@ class ArtTile(QWidget):
         self.setFixedSize(size)
         self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
 
-    def set_art(self, url: str | None, title: str = "", fallback: str | None = None) -> None:
-        """`fallback` is tried when `url` can't be had (missing, refused, too big)."""
+    def set_art(
+        self,
+        url: str | None,
+        title: str = "",
+        fallback: str | None = None,
+        eager: bool = True,
+    ) -> None:
+        """`fallback` is tried when `url` can't be had (missing, refused, too big).
+        `eager=False`: a picture already on disk or in memory shows at once, but nothing is
+        downloaded until the tile is shown."""
         self.url = url
         self.fallback = fallback
         self._opacity = 1.0
+        self._deferred = not eager
+        self._asked_at = time.monotonic()
         self.letter = (title.strip()[:1] or "?").upper()
         self.setToolTip(plain_tip(title))
-        self._pixmap = self.loader.pixmap(url, self._pixels(), self)
-        if self._pixmap is None and not self._waiting():
+        self._pixmap = self.loader.pixmap(url, self._pixels(), self, network=eager)
+        if self._pixmap is None and eager and not self._waiting():
             self._use_fallback()
         self.update()
+
+    def showEvent(self, event) -> None:  # noqa: N802 (Qt naming)
+        super().showEvent(event)
+        if self._deferred:
+            self._deferred = False
+            if self.url and self._pixmap is None:
+                self._pixmap = self.loader.pixmap(self.url, self._pixels(), self)
+                if self._pixmap is None and not self._waiting():
+                    self._use_fallback()
+                self.update()
 
     def set_size(self, size: QSize) -> None:
         """Show the picture at a new size. The old one is drawn scaled until the new
@@ -219,7 +257,7 @@ class ArtTile(QWidget):
         )
 
     def _load_at_size(self) -> None:
-        if self.url:
+        if self.url and not self._deferred:
             found = self.loader.pixmap(self.url, self._pixels(), self)
             if found is not None:
                 self._pixmap = found
@@ -241,8 +279,10 @@ class ArtTile(QWidget):
         if self.url and key == cache_key(self.url, self._pixels()):
             first = self._pixmap is None
             self._pixmap = self.loader.pixmap(self.url, self._pixels())
-            if first and self.isVisible():
-                # Arrived after the placeholder was on screen: fade it in over it.
+            # One that took a moment (a download) fades in over the placeholder that was on
+            # screen; one read back from the disk cache in a few milliseconds just appears.
+            slow = time.monotonic() - self._asked_at > CACHED_MS / 1000
+            if first and slow and self.isVisible():
                 self._opacity = 0.0
                 motion.tween(0.0, 1.0, self._set_opacity, motion.duration(260), owner=self)
             self.update()
@@ -282,7 +322,29 @@ class ArtTile(QWidget):
         self._paint_placeholder(painter, rect)
 
     def _paint_placeholder(self, painter: QPainter, rect: QRectF) -> None:
-        painter.fillRect(rect, QColor(theme.RAISED))
-        painter.setPen(self.accent)
+        # A picture that was never there reads as a small designed tile, not a broken
+        # image: the medium's color washed over the card tone, a faint inner edge, and the
+        # title's first letter in the same color.
+        base = QColor(theme.RAISED)
+        top, bottom = QColor(base), QColor(base)
+        for color, share in ((top, 0.20), (bottom, 0.05)):
+            color.setRgbF(
+                base.redF() + (self.accent.redF() - base.redF()) * share,
+                base.greenF() + (self.accent.greenF() - base.greenF()) * share,
+                base.blueF() + (self.accent.blueF() - base.blueF()) * share,
+            )
+        wash = QLinearGradient(rect.topLeft(), rect.bottomRight())
+        wash.setColorAt(0.0, top)
+        wash.setColorAt(1.0, bottom)
+        painter.fillRect(rect, wash)
+        edge = QColor(self.accent)
+        edge.setAlphaF(0.22)
+        painter.setPen(QPen(edge, 1))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        inner = rect.adjusted(0.5, 0.5, -0.5, -0.5)
+        painter.drawRoundedRect(inner, self.radius, self.radius)
+        letter = QColor(self.accent)
+        letter.setAlphaF(0.85)
+        painter.setPen(letter)
         painter.setFont(theme.heading_font(max(int(min(rect.width(), rect.height()) / 3), 10)))
         painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, self.letter)

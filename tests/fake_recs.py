@@ -276,6 +276,7 @@ class FakeLastfmApi:
         self.track_calls: list[tuple[str, str]] = []
         self.lengths: dict[str, int] = {}  # track name -> ms; 0 means Last.fm has none
         self.unknown_tracks: set[str] = set()
+        self.wikis: dict[str, str] = {}  # track name -> its wiki summary (HTML, as Last.fm sends)
 
     def __call__(self, url: str, params: dict[str, Any]) -> FakeResponse:
         method = params.get("method")
@@ -287,15 +288,13 @@ class FakeLastfmApi:
                 return FakeResponse(403, {"error": 10, "message": "Invalid API key"})
             if params["track"] in self.unknown_tracks:
                 return FakeResponse(200, {"error": 6, "message": "Track not found"})
-            return FakeResponse(
-                200,
-                {
-                    "track": {
-                        "name": params["track"],
-                        "duration": str(self.lengths.get(params["track"], TRACK_MS)),
-                    }
-                },
-            )
+            track = {
+                "name": params["track"],
+                "duration": str(self.lengths.get(params["track"], TRACK_MS)),
+            }
+            if params["track"] in self.wikis:
+                track["wiki"] = {"summary": self.wikis[params["track"]]}
+            return FakeResponse(200, {"track": track})
         self.calls.append((method, params.get("artist")))
         if self.bad_key:
             return FakeResponse(403, {"error": 10, "message": "Invalid API key"})

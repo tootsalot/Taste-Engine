@@ -12,16 +12,18 @@ Conventions used throughout:
 
 Table prefixes: `sync_` bookkeeping, `raw_` API pages as fetched, `stg_` per-source staging, `core_` source-agnostic model, `rec_` saved recommendations, `rpt_` report views.
 
-Posters and album covers aren't stored in the database. Only their URLs are (`core_item_images`); the pictures themselves are cached as files in `<data folder>/cache/images`, capped at 100 MB.
+Posters and album covers aren't stored in the database. Only their URLs are (`core_item_images`); the pictures themselves are cached as files in `<data folder>/cache/images`, capped at 100 MB unless I choose 300 MB or 1 GB in Settings, Advanced.
 
 Recaps (the Rev page's cards) are image files, not database rows: `<data folder>/recaps/<profile>/<period>/` holds `01-cover.png`, `02-music.png`, and so on, plus `recap.json` with the numbers behind them. `recap_runs` (below) only remembers which were made.
 
-Window preferences shared by every profile (whether the sidebar is collapsed, Simple or Advanced settings, and whether Reports shows plays per week, month, or year) live in `<data folder>/ui_state.json`, not in any database. A missing or unreadable file means the defaults.
+Window preferences shared by every profile (whether the sidebar is collapsed, Simple or Advanced settings, whether Reports shows plays per week, month, or year, and where the weekly backups go: `backup_folder`, empty or missing for the default, and `backup_folder_chosen`, true once the person has answered, the default included) live in `<data folder>/ui_state.json`, not in any database. A missing or unreadable file means the defaults.
 
 `for_you_mix_filter` in that file is a mapping from profile ID to `all`, `anime`, `film`,
 `tv`, or `book`. It remembers each viewer's Across media filter without changing saved
 recommendation rows or profile settings. Missing or invalid values, including the former
 `music` value, use `all`.
+
+Weekly automatic backups are files, not rows: `<backup folder>/<profile_id>/backup-<UTC YYYYMMDD-HHMMSS>.tasteprofile` (the backup folder is `<data folder>/backups` unless the person chose another one, which is one folder for every profile and never inside the data folder; a chosen folder's path is also written on one line to `<data folder>/backup_folder.txt` so the uninstaller can name it), the same archive as a hand-made backup (see Portable profile backups). The newest few per profile are kept (`backup_keep`, four unless changed), and the app is never given a key to put in one. The `auto_backup` setting turns them off and `backup_every` says how old the newest may get; whether one is due comes from the newest file's stamp, so no table holds it. The uninstaller's "Also delete my backups" runs `taste-engine --delete-backups <folder>`, which removes only these files (and a half-written one), then emptied subfolders, then the folder if empty.
 
 A profile's own picture, when one is chosen, is `<profile_id>.picture.png` beside its database in the profiles folder: a 256 px square cut from the middle of the chosen image. It's not in the database, and it's deleted with the profile.
 
@@ -190,6 +192,8 @@ Unique on `(played_at_unix, artist_name, track_name)`. That's the dedupe key, si
 
 Extra details fetched for recommendations and art, cached and refreshed about every 30 days. Last.fm artist keys are the lowercased artist name, the same as `lastfm_artist_key` in `core_creator_external_ids`.
 
+A details sheet also fills in what is missing when it opens (a show's synopsis, a book's description, an artist's or track's text), with the same requests and the same cache rows, so each is fetched once; one with no text is recorded as a miss and asked again after 30 days.
+
 ### `stg_mal_anime_details`
 Which anime have had their MAL details fetched (`/anime/{id}`), and when. The details themselves land in `stg_mal_anime` and the two tables below.
 
@@ -220,6 +224,8 @@ Sequels, prequels, side stories, and other relations.
 | related_id | INTEGER PK | The related show. |
 | related_title | TEXT | Its title as MAL sent it. |
 | relation_type | TEXT | MAL's relation, for example `sequel`, `prequel`, `side_story`, `summary`. `other` when MAL sends none. |
+
+Indexed on `related_id` too, because hiding a season follows links from either side.
 
 ### `stg_lastfm_artist_info`
 Who a suggested artist is (`artist.getinfo`), for the For You panel. Cached 30 days; a row with every field NULL is a miss.
@@ -292,6 +298,8 @@ Track lengths from Last.fm `track.getinfo`, for "about how many hours" on the Da
 | track_name | TEXT | As scrobbled. |
 | duration_ms | INTEGER | Length in milliseconds. NULL when Last.fm has none (it sends 0) or doesn't know the track. |
 | fetched_at | TEXT | When it was looked up (UTC). |
+| wiki | TEXT | Last.fm's short description of the track as plain text, looked up when the track's details sheet opens. NULL when Last.fm has none. |
+| wiki_checked_at | TEXT | When the description was asked for (UTC). NULL: never asked. A track with no description is asked again after 30 days. |
 
 ---
 
@@ -369,7 +377,7 @@ Details per title: title (name), original title, release or first air date, runt
 
 | Column on both detail tables | Type | Description |
 |---|---|---|
-| keywords_json | TEXT | JSON array of TMDB keyword names. NULL means no usable keywords answer has been fetched; `'[]'` means TMDB returned none. Added to existing profiles through `db.ADDED_COLUMNS`. |
+| keywords_json | TEXT | JSON array of TMDB keyword names. NULL means keywords were never asked for (a row from before they were read), so the next sync asks; `'[]'` means TMDB returned none, or answered without keyword data. An answer without keyword data keeps keywords already stored. Added to existing profiles through `db.ADDED_COLUMNS`. |
 
 Keywords append to the existing detail request: `credits,keywords` for films and `keywords`
 for TV. Film names come from `keywords.keywords`, TV names from `keywords.results`. Names
@@ -607,7 +615,7 @@ One row per setting. Types, defaults, and validation live in `taste/settings.py`
 
 | Column | Type | Description |
 |---|---|---|
-| setting_key | TEXT PK | Profile: `display_name`, `mal_username`, `lastfm_username`, `timezone`, `include_nsfw`. Last.fm: `lastfm_capture_scope`, `lastfm_scope_note`. Reports: `genre_min_sample`, `in_line_threshold`, `top_n_all_time`, `top_n_per_year`, `top_n_per_month`. Recommendations: `rec_count`, `rec_min_raters`, `rec_media_types`, `rec_include_plan_to_watch`, `rec_seed_artists`, `rec_model_anime`, `rec_model_film`, `rec_model_tv`, `rec_model_book`. Syncing and storage: `lastfm_history` (`all`, `5`, `2`, or `1` years: where the first Last.fm sync starts; a longer span later adds one window reading the older plays), `lastfm_lookback_days`, `raw_retention_days`. |
+| setting_key | TEXT PK | Profile: `display_name`, `mal_username`, `lastfm_username`, `timezone`, `include_nsfw`. Last.fm: `lastfm_capture_scope`, `lastfm_scope_note`. Reports: `genre_min_sample`, `in_line_threshold`, `top_n_all_time`, `top_n_per_year`, `top_n_per_month`, `hot_takes_min_mal`, `hot_takes_min_hardcover`, `hot_takes_min_tmdb` (how many people must have rated a title on MAL, Hardcover, or TMDB before it counts in a page's Hot takes; 100, 20, and 100 by default; read from `core_community_ratings.num_raters`). Recommendations: `rec_count`, `rec_min_raters`, `rec_media_types`, `rec_include_plan_to_watch`, `rec_seed_artists`, `rec_model_anime`, `rec_model_film`, `rec_model_tv`, `rec_model_book`, `film_prior_votes` (TMDB votes before an average is trusted; 1000 by default). Recaps: `recap_monthly`, `recap_yearly` (booleans, on by default: make each period's recap by itself). Syncing and storage: `lastfm_history` (`all`, `5`, `2`, or `1` years: where the first Last.fm sync starts; a longer span later adds one window reading the older plays), `lastfm_lookback_days`, `raw_retention_days`, `sync_on_launch` (`off`, `launch`, or `daily`), `sync_while_open` (`off`, `3h`, or `6h`: a timer in the open app starts Sync everything). Backups: `auto_backup` (boolean, on by default: the automatic backup), `backup_every` (`daily`, `weekly`, or `monthly`: 1, 7, or 30 days; `weekly` by default), `backup_keep` (`2`, `4`, `8`, or `12` newest kept per profile; `4` by default). Display: `clock_format`, `week_start`, `report_span`, `dashboard_cards` (comma-separated card names; `trend` is the Taste over time card). A stored value this version can't read (not a number, an unknown choice) is read as the setting's default. |
 | setting_value | TEXT | The value as text (booleans are `1` / `0`, `rec_media_types` is a comma-separated list such as `tv,movie,ona,ova`). Views `CAST` the numeric ones. |
 | updated_at | TEXT | When it was last changed (UTC). |
 
@@ -618,7 +626,7 @@ One row per setting. Types, defaults, and validation live in `taste/settings.py`
 Every recommendation run is saved with its settings, scores, and reasons, so a list can be explained later and compared with older runs. The For You page shows the newest run of each kind.
 
 ### `rec_runs`
-One row per computed list.
+One row per computed list. After each save, only the newest 20 runs of each kind are kept (older ones and their `rec_items` are deleted); a dismissal saved without a title is given its name first, so the Hidden picks list keeps it.
 
 | Column | Type | Description |
 |---|---|---|
@@ -686,13 +694,14 @@ The suggestions in a run, best first.
 | facts_json | TEXT | JSON object of extra numbers for the card, `{}` for runs saved before it existed. `mal_mean`: the show's MAL mean, shown next to the prediction. `chance_8_plus`: the chance (0 to 1) that I'd give it an 8 or more, from how far my real scores landed from predictions made without them (5 folds); missing under 20 scored shows. `match_label`: "Strong match", "Good match", or "Worth a try", by thirds of the `music_discover` list. `best_match`: a `music_discover` pick's highest Last.fm similarity to any one artist I play (0 to 1), which the card shows as a percentage; runs saved before 4.0 don't have it and show the label alone. `fallback_image`: a Deezer photo the card switches to if the cover can't be downloaded. `details`: the numbers behind the reasons (vote counts, genre leans, match strength), shown as the card's tooltip. |
 
 ### `rec_dismissed`
-"Not interested". These are never suggested again. App state, not a taste signal (yet).
+"Not interested". These are never suggested again. App state, not a taste signal unless the experimental "Learn a little from Not interested" setting is on (it reads only the dismissed titles themselves). A dismissal also hides the same item in other lists when `core_item_external_ids` records it there, and for anime every season of the same work (MAL's sequel and prequel links, followed both ways). A pick from the mixed list is stored under its own list.
 
 | Column | Type | Description |
 |---|---|---|
-| kind | TEXT PK | `anime`, `artist`, or `film`. |
-| item_key | TEXT PK | MAL anime ID, Last.fm artist key, or TMDB film ID. |
+| kind | TEXT PK | `anime`, `artist`, `film`, `tv`, or `book`. |
+| item_key | TEXT PK | MAL anime ID, Last.fm artist key, TMDB film or TV ID, or Hardcover book ID. |
 | dismissed_at | TEXT | When it was dismissed (UTC). |
+| title | TEXT | The name the card showed, for the hidden list. `''` on rows saved before it existed; those are named from the source tables when shown. |
 
 ---
 
@@ -700,6 +709,8 @@ The suggestions in a run, best first.
 
 ### `app_state`
 Per-profile app state, separate from editable settings. Columns: `state_key` (TEXT primary key), `state_value` (TEXT), and `updated_at` (UTC TEXT). Key `past_recaps` stays absent until I start or decline the offer, then holds `making`, `done`, or `declined`. The app uses it to resume an interrupted batch or stop repeating a declined offer; finished recap output remains in `recap_runs` and the recap files.
+
+Key `dashboard_card_trend` (value `offered`) is written once per profile, the first time its database is set up by a version that has the Taste over time card. If the profile already had its own choice of Dashboard cards without it, the card is added then; the marker means turning it off later sticks.
 
 Key `rec_model_asked` stores the answered rating-model set version as decimal text.
 `recommend.MODEL_SET_VERSION` starts at 1. Choosing a model stores this version along
@@ -748,6 +759,13 @@ All views read from core, plus `app_settings` through `rpt_settings`. Every Last
 | `rpt_tmdb_ratings` | item_id, media_type (`film` or `tv_show`), title, release_year, my_rating, tmdb_average, tmdb_votes, rating_diff, rated_at (when I rated it, not when I watched) |
 
 Ties in the ranked views are broken alphabetically, so the order is stable.
+
+
+## Database setup stamp
+
+A profile database records that this version of the app already set it up in `PRAGMA user_version`, which is not a table. The number is a hash of the schema and views, the columns added later (`ADDED_COLUMNS`), the settings registry, the Last.fm scope notes, the retired sources, the app's version, and SQLite's own schema version. Opening a database reads it, checks that no later column is missing and no retired source is left, and skips the setup (defaults, views, local times, ANALYZE) when all match, so an ordinary open does no writes. `0` means never set up. The stamp is written last, so a setup that stopped partway runs again on the next open. A database with a stamp from an older version, or none, is set up again and restamped.
+
+A sync's connection waits up to 300 seconds for another writer, every other connection 10 seconds (`busy_timeout`). Write transactions begin with `BEGIN IMMEDIATE`, so several syncs queue instead of failing with "database is locked".
 
 
 ## Portable profile backups (3.0)

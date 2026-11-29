@@ -82,7 +82,27 @@ def test_every_setting_belongs_to_a_group_in_display_order():
         "Recommendations",
         "Recaps",
         "Syncing and storage",
+        "Backups",
     ]
+    assert by_group["Backups"] == ["auto_backup", "backup_every", "backup_keep"]
+
+
+def test_the_backup_settings_default_to_what_every_profile_did_before(conn):
+    assert settings.get(conn, "auto_backup") is True
+    assert settings.get(conn, "backup_every") == "weekly"
+    assert settings.get(conn, "backup_keep") == "4"
+    assert settings.BY_KEY["auto_backup"].label == "Back up automatically"
+    assert not settings.BY_KEY["backup_every"].advanced
+    assert settings.BY_KEY["backup_keep"].advanced
+    assert list(settings.BY_KEY["backup_every"].choices) == ["daily", "weekly", "monthly"]
+    assert list(settings.BY_KEY["backup_keep"].choices) == ["2", "4", "8", "12"]
+    for key in ("backup_every", "backup_keep"):
+        assert settings.BY_KEY[key].help.endswith(".")
+    with pytest.raises(settings.SettingError):
+        settings.set_value(conn, "backup_keep", "5")
+    settings.set_value(conn, "backup_keep", "12")
+    settings.set_value(conn, "backup_every", "monthly")
+    assert settings.get(conn, "backup_keep") == "12"
 
 
 def test_values_round_trip_with_types(conn):
@@ -147,3 +167,46 @@ def test_top_n_setting_limits_rows(conn, make_client):
     assert conn.execute("SELECT COUNT(*) FROM rpt_lastfm_top_artists_all_time").fetchone()[0] == 3
     settings.set_value(conn, "top_n_all_time", 1)
     assert conn.execute("SELECT COUNT(*) FROM rpt_lastfm_top_artists_all_time").fetchone()[0] == 1
+
+
+def store_raw(conn, key, text):
+    """A stored value that no longer validates: an older version's choice, a hand edit."""
+    conn.execute("UPDATE app_settings SET setting_value = ? WHERE setting_key = ?", (text, key))
+
+
+@pytest.mark.parametrize(
+    ("key", "text"),
+    [
+        ("lastfm_capture_scope", "tablet"),
+        ("rec_count", "many"),
+        ("rec_model_anime", "a_model_from_the_future"),
+        ("timezone", "Mars/Olympus_Mons"),
+        ("in_line_threshold", "nan"),
+        ("rec_media_types", "tvv"),
+    ],
+)
+def test_a_stored_value_that_no_longer_validates_reads_as_the_default(conn, key, text):
+    store_raw(conn, key, text)
+    assert settings.get(conn, key) == settings.BY_KEY[key].default
+
+
+def test_a_profile_with_an_unknown_capture_scope_still_opens(tmp_path):
+    from taste import db
+
+    path = tmp_path / "taste.db"
+    conn = db.connect(path)
+    store_raw(conn, "lastfm_capture_scope", "tablet")
+    conn.execute("PRAGMA user_version = 0")  # the next open sets up in full
+    conn.close()
+    conn = db.connect(path)
+    scope = conn.execute(
+        "SELECT default_capture_scope FROM core_sources WHERE source = 'lastfm'"
+    ).fetchone()[0]
+    assert scope == "unknown"
+    conn.close()
+
+
+@pytest.mark.parametrize("raw", ["nan", "inf", "-inf"])
+def test_a_number_must_be_finite(conn, raw):
+    with pytest.raises(SettingError, match="must be a number"):
+        settings.set_value(conn, "in_line_threshold", raw)

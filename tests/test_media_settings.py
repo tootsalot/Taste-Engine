@@ -1,5 +1,6 @@
 """Settings for books, films, and TV: connecting Hardcover and TMDB. Real widgets."""
 
+import contextlib
 import threading
 import urllib.parse
 import urllib.request
@@ -186,3 +187,78 @@ def test_about_credits_every_source_and_shows_the_tmdb_logo(window):
     for name in ("MyAnimeList", "Last.fm", "Deezer", "Hardcover", "TMDB"):
         assert name in CREDITS
     assert "not endorsed or certified by TMDB" in CREDITS
+
+
+# -- audit fixes, 2026-11-27 ---------------------------------------------------
+
+
+def quiet_browser(fake):
+    """Approves on Hardcover from a thread, and stays quiet if the app stopped listening."""
+
+    def browser(url):
+        query = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(url).query))
+        code = fake.issue(query["code_challenge"])
+        back = {"code": code, "state": query["state"], "iss": hardcover_auth.ISSUER}
+        target = f"{query['redirect_uri']}?{urllib.parse.urlencode(back)}"
+
+        def visit():
+            with contextlib.suppress(OSError):  # the sign-in was stopped first
+                urllib.request.urlopen(target, timeout=5).read()
+
+        threading.Thread(target=visit).start()
+
+    return browser
+
+
+def test_closing_during_a_hardcover_sign_in_stops_it_and_closes(window, qtbot, monkeypatch):
+    """The sign-in had no cancel: closing froze for 15 s, then hid for up to 5 minutes."""
+    card = window.settings.sources
+    worker = card.connect_hardcover(browser=lambda url: None)  # never comes back
+    window.close()
+    # Closing no longer blocks on the thread: the window hides and the close follows it.
+    qtbot.waitUntil(worker.isFinished, timeout=5000)
+    assert not window.isVisible()
+    assert not window.dashboard.is_syncing()
+
+
+def test_a_sign_in_finishing_after_a_switch_never_acts_on_the_new_profile(window, qtbot):
+    from taste import profiles
+
+    profiles.create("beta", "Beta")
+    card = window.settings.sources
+    approve = quiet_browser(window.hardcover)
+    started = []
+    window.dashboard.sync_started.connect(lambda: started.append(True))
+
+    def browser(url):
+        window.reload_profiles(select="beta")  # switched while the browser was open
+        approve(url)
+
+    worker = card.connect_hardcover(browser=browser)
+    qtbot.waitUntil(worker.isFinished, timeout=15000)
+    qtbot.wait(100)
+    assert window.current_profile() == "beta"
+    assert not credentials.hardcover_connected("beta", window.ctx.store)
+    assert started == []
+    assert "connected" not in card.message.text()
+    assert card.sign_in is None and card.rows["hardcover"].connect.isVisible() is not None
+
+
+def test_a_hardcover_sign_in_for_a_deleted_profile_saves_nothing(window, qtbot, monkeypatch):
+    from taste import profiles
+
+    card = window.settings.sources
+    saved = []
+    monkeypatch.setattr(credentials, "save_hardcover", lambda *a, **k: saved.append(a))
+    approve = quiet_browser(window.hardcover)
+
+    def browser(url):
+        approve(url)
+        window.ctx.forget("me")
+        profiles.db_path("me").unlink()  # the CLI deleted it meanwhile
+
+    worker = card.connect_hardcover(browser=browser)
+    qtbot.waitUntil(worker.isFinished, timeout=15000)
+    qtbot.wait(100)
+    assert saved == []
+    assert not window.dashboard.is_syncing()

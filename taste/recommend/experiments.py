@@ -8,13 +8,13 @@ from collections import Counter
 from datetime import date, datetime, timezone
 
 from taste import settings, themes
+from taste.recommend.hidden import own_dismissals
 from taste.recommend.model import (
     GENRE_SHRINK,
     MIN_RESIDUALS,
     SLOPE_MIN_SHOWS,
     STUDIO_SHRINK,
     TasteModel,
-    _dismissed,
     build_model,
 )
 
@@ -111,7 +111,8 @@ def apply(
         model = weighted_model(scored, facts, weights)
     if dismissal:
         genre, people = Counter(), Counter()
-        for key in _dismissed(conn, kind):
+        # Only what I dismissed myself, not the seasons and aliases that hides.
+        for key in own_dismissals(conn, kind):
             f = facts.get(int(key), {}) if key.isdigit() else {}
             genre.update(set(f.get("genres", [])))
             people.update(set(f.get("studios", [])))

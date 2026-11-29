@@ -232,7 +232,8 @@ def test_music_tabs_build_when_shown_and_carry_the_scope_note(window, qtbot):
     refreshed(window, qtbot)
     page = window.for_you
     discover = page.lists["music_discover"]
-    assert discover.dirty and discover.tiles == []  # not built until someone looks
+    # Made in the background (so switching to the list is instant); pictures wait for a look.
+    qtbot.waitUntil(lambda: len(discover.tiles) == len(discover.recs) > 0, timeout=3000)
     page.tabs.setCurrentWidget(discover)
     assert [t.rec.title for t in discover.tiles][:2] == ["Example New X", "Example Dismissed Z"]
     # The closest seed (80%), not the 0.95 sum over both seeds that ranks it.
@@ -275,6 +276,7 @@ def test_not_interested_hides_a_card_for_good(window, qtbot):
     tab.select(1)
     assert detail(window, "anime").rec.item_key == "203"
     qtbot.mouseClick(detail(window, "anime").dismiss_button, Qt.MouseButton.LeftButton)
+    qtbot.waitUntil(window.ctx.writes.idle, timeout=15000)
     assert [t.rec.item_key for t in tiles(window, "anime")] == ["201", "104", "206"]
     assert detail(window, "anime").rec.item_key == "104"  # the next one opens in its place
     assert page.tabs.tabText(0) == "Anime · 3"
@@ -615,7 +617,7 @@ def test_a_tile_laid_out_before_the_grid_has_a_width_asks_for_no_negative_size(q
     ctx.shutdown()
 
 
-def test_tv_tab_follows_films_and_dismisses_tv_only(window):
+def test_tv_tab_follows_films_and_dismisses_tv_only(window, qtbot):
     from taste.desktop import theme
     from taste.desktop.for_you import ACCENTS, PORTRAIT
 
@@ -642,6 +644,7 @@ def test_tv_tab_follows_films_and_dismisses_tv_only(window):
     assert "TMDB 7.8" in page.lists["tv"].detail.caption.text()
     assert "Not enough ratings to check yet" in page.lists["tv"].note.text()
     page.lists["tv"].detail.dismiss_button.click()
+    qtbot.waitUntil(window.ctx.writes.idle, timeout=15000)
     conn = window.ctx.connect("me")
     assert recommend.latest(conn, "tv")[0] == []
     assert len(recommend.latest(conn, "film")[0]) == 1
@@ -681,6 +684,7 @@ def test_drawing_a_list_again_keeps_the_tiles_that_did_not_change(window, qtbot)
     assert [t.index for t in after] == list(range(len(after)))
     # Hiding one removes its tile alone; the rest stay, in order, and one is outlined.
     qtbot.mouseClick(panel.dismiss_button, Qt.MouseButton.LeftButton)
+    qtbot.waitUntil(window.ctx.writes.idle, timeout=15000)
     after = tiles(window, "anime")
     assert "203" not in [t.rec.item_key for t in after]
     assert all(before[t.rec.item_key] is t for t in after)
@@ -706,3 +710,53 @@ def test_a_changed_pick_gets_a_new_tile(qtbot):
     assert tab.tiles[1] is two
     assert tab.detail.rec.score == 9.0  # the panel follows the new numbers too
     ctx.shutdown()
+
+
+# -- audit fixes, 2026-11-27 ---------------------------------------------------
+
+
+def test_a_late_result_never_waits_on_the_next_refresh(window, qtbot, monkeypatch):
+    """A refresh whose thread had ended let the next one start before its result came;
+    the old result then waited on the new refresh, freezing the window until it ended."""
+    import threading
+    import time
+
+    from taste import runner
+
+    window.new_profile(("me", "Me"))
+    page = window.for_you
+    release = threading.Event()
+    calls = []
+
+    def refresh(conn, profile_id, **kwargs):
+        calls.append(1)
+        if len(calls) == 2:
+            release.wait(10)
+        return {"anime": 0}
+
+    monkeypatch.setattr(runner, "refresh_recommendations", refresh)
+    first = page.start_refresh(fetch=False)
+    first.wait()  # ended, its result not yet delivered
+    second = page.start_refresh(fetch=False)
+    assert second is not None and second is not first
+    timer = threading.Timer(3, release.set)  # the old code waited this long
+    timer.start()
+    try:
+        started = time.monotonic()
+        qtbot.wait(50)  # the first result arrives now
+        assert time.monotonic() - started < 2
+        assert page.worker is second and page.is_refreshing()
+    finally:
+        release.set()
+        timer.cancel()
+        second.wait()
+        qtbot.wait(50)
+
+
+def test_a_saved_pick_of_an_unknown_medium_still_shows():
+    from taste.desktop.for_you import medium_label
+
+    assert medium_label("anime") == "Anime"
+    assert medium_label("music_discover") == "Music"
+    assert medium_label("podcast") == "Podcast"
+    assert medium_label(None) == "Pick"

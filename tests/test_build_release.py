@@ -67,6 +67,36 @@ def test_the_installer_keeps_its_identity_and_installs_per_user():
     assert "--delete-all-data" in script  # the uninstaller's data question uses the app
 
 
+def test_the_installer_asks_where_backups_go_and_leaves_a_chosen_folder_alone():
+    from taste import profiles
+
+    script = build_release.ISS.read_text(encoding="utf-8")
+    # A Backups page after the shortcut choices, starting at the default folder; skipped
+    # when the app already has an answer; and a silent install asks and records nothing.
+    assert "CreateInputDirPage(wpSelectTasks, 'Backups'" in script
+    assert "BackupPage.Values[0] := ExpandConstant('{#DataFolder}\\backups')" in script
+    assert "Result := BackupChoiceRecorded" in script
+    assert "or WizardSilent or BackupChoiceRecorded" in script
+    # The answer goes to the app by the flag the app handles, and the uninstaller reads the
+    # note the app writes, which the data deletion removes with the rest.
+    assert "'--set-backup-folder '" in script
+    assert "backup_folder.txt" in script and "backup_folder.txt" in profiles.OWNED_ENTRIES
+    # Backups have their own box, apart from the data one, and are deleted by the app
+    # (only the files it made). Neither box's fallback deletes a folder wholesale.
+    assert "Box.Caption := 'Also delete my profiles, settings, and saved API keys'" in script
+    assert "BackupBox.Caption := 'Also delete my backups'" in script
+    assert "'--delete-backups '" in script and "'--delete-all-data '" in script
+    assert "DelTree(Folder," not in script  # the data folder is never deleted wholesale
+    owned = script[script.index("procedure DeleteOwnedEntries") :]
+    owned = owned[: owned.index("end;")]
+    assert "backups" not in owned.lower()  # the fallback leaves the backups folder alone
+    assert "if WipeBackups then" in script and "not UninstallSilent" in script
+    app = (ROOT / "taste" / "desktop" / "__init__.py").read_text(encoding="utf-8")
+    assert '"--set-backup-folder"' in app and '"--delete-backups"' in app
+    installer_test = (ROOT / "scripts" / "test_installer.py").read_text(encoding="utf-8")
+    assert "--set-backup-folder" in installer_test
+
+
 def test_checksum_file_matches_sha256sum(tmp_path):
     setup = tmp_path / "taste-engine-0.2.0-windows-x64-setup.exe"
     setup.write_bytes(b"not really an installer")

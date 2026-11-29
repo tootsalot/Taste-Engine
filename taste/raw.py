@@ -143,7 +143,10 @@ def read_page(payload: str, encoding: str = "") -> Any:
             raise ValueError("The compressed raw page is damaged.") from exc
     elif encoding:
         raise ValueError("Unknown raw page encoding.")
-    return json.loads(payload)
+    try:
+        return json.loads(payload)
+    except RecursionError:  # deeply nested JSON exhausts the parser's stack
+        raise ValueError("The raw page is nested too deeply to read.") from None
 
 
 def compress_old_pages(

@@ -11,6 +11,7 @@ from PySide6.QtGui import QPixmapCache
 from taste import images
 from taste.config import data_dir
 from taste.desktop.art import ArtLoader, ArtTile, decode
+from tests.conftest import runs_without_requests
 from tests.fake_images import GIF_BYTES, FakeImageSession, image_bytes
 
 POSTER = "https://cdn.myanimelist.net/images/anime/1/101.jpg"
@@ -397,3 +398,65 @@ def test_a_scaled_display_gets_a_picture_with_enough_pixels(qtbot, tmp_path, mon
     tile.grab()  # a paint, the same on every platform
     qtbot.waitUntil(lambda: tile._pixmap.width() == 200, timeout=5000)
     loader.shutdown()
+
+
+def test_image_cache_with_a_fake_session_does_not_import_requests():
+    runs_without_requests(
+        "from taste import images\n"
+        "cache = images.ImageCache(session=object())\n"
+        "assert cache.session is not None\n"
+    )
+
+
+def test_a_requests_timeout_is_a_passing_failure(tmp_path):
+    import requests
+
+    class Slow:
+        def get(self, url, **kwargs):
+            raise requests.Timeout("slow")
+
+    cache = images.ImageCache(tmp_path / "images", session=Slow())
+    assert cache.get(POSTER) is None
+    assert not cache.failed_for_good(POSTER)  # a timeout is tried again later
+
+
+# ---------------------------------------------------------------------------
+# Audit fixes (2026-11-27): only the picture formats the app draws
+# ---------------------------------------------------------------------------
+
+SVG = b'<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>'
+
+
+@pytest.mark.parametrize(
+    "content_type, body",
+    [
+        ("image/svg+xml", SVG),
+        ("image/svg+xml; charset=utf-8", SVG),
+        ("image/x-icon", b"\x00\x00\x01\x00example"),
+        ("image/png", SVG),  # says PNG, but it's markup
+        ("image/jpeg", b"  \n<?xml version='1.0'?><svg/>"),
+        ("image/png", b"\xef\xbb\xbf<svg/>"),
+    ],
+)
+def test_only_raster_pictures_are_kept(tmp_path, content_type, body):
+    session = FakeImageSession()
+    session.add(POSTER, body, content_type)
+    cache = images.ImageCache(tmp_path / "images", session=session)
+    assert cache.get(POSTER) is None
+    assert cache.failed_for_good(POSTER)
+    assert not list((tmp_path / "images").glob("*")) if (tmp_path / "images").exists() else True
+
+
+def test_a_content_type_with_parameters_still_counts(tmp_path):
+    session = FakeImageSession()
+    session.add(POSTER, image_bytes(fmt="JPEG"), "image/jpeg; charset=binary")
+    cache = images.ImageCache(tmp_path / "images", session=session)
+    assert cache.get(POSTER) is not None
+
+
+@pytest.mark.parametrize("content_type, fmt", [("image/pjpeg", "JPEG"), ("image/x-png", "PNG")])
+def test_older_names_for_jpeg_and_png_still_count(tmp_path, content_type, fmt):
+    session = FakeImageSession()
+    session.add(POSTER, image_bytes(fmt=fmt), content_type)
+    cache = images.ImageCache(tmp_path / "images", session=session)
+    assert cache.get(POSTER) is not None

@@ -16,10 +16,11 @@ from datetime import datetime, timezone
 from statistics import mean
 from zoneinfo import ZoneInfo
 
-from taste import settings
+from taste import details, hottakes, settings
 from taste.bands import Band, score_bands
 from taste.bookstats import Share
 from taste.db import TIMESTAMP_FORMAT
+from taste.hottakes import HotTakes
 from taste.sources import tmdb
 
 TOP_GENRES = 8
@@ -72,6 +73,7 @@ class ScreenStats:
     film_bands: list[Band] = field(default_factory=list)  # my rating per band of TMDB's
     tv_bands: list[Band] = field(default_factory=list)
     people: list[Person] = field(default_factory=list)
+    hot: HotTakes = field(default_factory=HotTakes)  # furthest from TMDB, films and TV mixed
 
 
 def _local_day(utc_text: str | None, zone: ZoneInfo) -> str:
@@ -108,7 +110,11 @@ def _all(conn: sqlite3.Connection) -> list[Rated]:
                 day=_local_day(row[3], zone),
                 year=int(released[:4]) if released[:4].isdigit() else None,
                 minutes=row[8] if movie else None,
-                genres=tuple(json.loads((row[9] if movie else row[15]) or "[]")),
+                genres=tuple(
+                    g
+                    for g in json.loads((row[9] if movie else row[15]) or "[]")
+                    if g and isinstance(g, str)
+                ),  # a genre with no name is stored as null
                 people=tuple(p.get("name") for p in people if p.get("name")),
                 poster=tmdb.poster_url(row[11] if movie else row[17]),
             )
@@ -186,4 +192,60 @@ def load(conn: sqlite3.Connection, span: str = "all") -> ScreenStats:
         film_bands=score_bands([(r.average, r.rating) for r in films if r.average]),
         tv_bands=score_bands([(r.average, r.rating) for r in shows if r.average]),
         people=people[:PEOPLE_SHOWN],
+        hot=hottakes.load(conn, "screen", [(tmdb.ID_TYPES[r.kind], r.tmdb_id) for r in rated]),
     )
+
+
+# ---------------------------------------------------------------------------
+# What is behind a bar (taste.details): the films and shows a chart's click lists
+# ---------------------------------------------------------------------------
+
+
+def _span_rated(conn: sqlite3.Connection, span: str) -> list[Rated]:
+    """What load() counts for the span: my ratings on local days, newest first."""
+    every = _all(conn)
+    return every if span == "all" else [r for r in every if r.day[:4] == span]
+
+
+def _rated_details(title: str, found: list[Rated]) -> details.Details:
+    rows = []
+    for r in found:
+        kind = "Film" if r.kind == "movie" else "TV show"
+        about = f"{kind}{f', {r.year}' if r.year else ''}"
+        if r.people:
+            about += f" · {', '.join(r.people[:2])}"
+        value = f"You {r.rating:g}" + (f" · TMDB {r.average:.1f}" if r.average else "")
+        medium = "film" if r.kind == "movie" else "tv"
+        rows.append(details.Row(r.title, about, value, r.poster, medium=medium, key=r.tmdb_id))
+    return details.build(title, "screen", rows, noun="title")
+
+
+def _in_span(title: str, span: str) -> str:
+    return title if span == "all" else f"{title} in {span}"
+
+
+def rated_with(
+    conn: sqlite3.Connection, kind: str, rating: float, span: str = "all"
+) -> details.Details:
+    """The films ("movie") or shows ("tv") behind one bar of "Your ratings", bucketed as
+    _spread buckets them: half a point to 10 in halves."""
+    bar = min(max(int(round(rating * 2)) - 1, 0), 19)
+    found = [
+        r
+        for r in _span_rated(conn, span)
+        if r.kind == kind and min(max(int(round(r.rating * 2)) - 1, 0), 19) == bar
+    ]
+    words = "Films" if kind == "movie" else "TV shows"
+    return _rated_details(_in_span(f"{words} you rated {rating:g}", span), found)
+
+
+def rated_in_decade(conn: sqlite3.Connection, decade: str, span: str = "all") -> details.Details:
+    """The films and shows behind one bar of "Decades" (decade is "1990s"), by release year."""
+    found = [r for r in _span_rated(conn, span) if r.year and f"{r.year // 10 * 10}s" == decade]
+    return _rated_details(_in_span(f"Titles you rated from the {decade}", span), found)
+
+
+def rated_in_genre(conn: sqlite3.Connection, genre: str, span: str = "all") -> details.Details:
+    """The films and shows behind one genre row of "Genres you rate most"."""
+    found = [r for r in _span_rated(conn, span) if genre in r.genres]
+    return _rated_details(_in_span(f"{genre} titles you rated", span), found)

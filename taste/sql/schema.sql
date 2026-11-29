@@ -549,6 +549,10 @@ CREATE TABLE IF NOT EXISTS stg_mal_related_anime (
     PRIMARY KEY (mal_anime_id, related_id)
 );
 
+-- Hiding a season follows links from either side (taste/recommend/hidden.py).
+CREATE INDEX IF NOT EXISTS ix_stg_mal_related_anime_related
+    ON stg_mal_related_anime (related_id);
+
 -- Who a suggested artist is (artist.getinfo), for the For You panel: the bio's summary
 -- as plain text (Last.fm sends a little HTML) and how many people listen. Cached 30
 -- days; a miss is a row with every field NULL.
@@ -593,13 +597,18 @@ CREATE TABLE IF NOT EXISTS stg_lastfm_artist_top_album (
 
 -- Track lengths from Last.fm track.getinfo, for "about how many hours". Scrobbles
 -- carry no length. duration_ms NULL means Last.fm has none (it sends 0) or doesn't
--- know the track; a length doesn't change, so rows are kept for good.
+-- know the track; a length doesn't change, so rows are kept for good. wiki is Last.fm's
+-- short description of the track (plain text), looked up when its details sheet opens;
+-- wiki_checked_at is when that was asked, so a track with no description isn't asked
+-- again for 30 days (NULL: never asked).
 CREATE TABLE IF NOT EXISTS stg_lastfm_track_info (
-    track_key   TEXT NOT NULL PRIMARY KEY,
-    artist_name TEXT NOT NULL,
-    track_name  TEXT NOT NULL,
-    duration_ms INTEGER,
-    fetched_at  TEXT NOT NULL
+    track_key       TEXT NOT NULL PRIMARY KEY,
+    artist_name     TEXT NOT NULL,
+    track_name      TEXT NOT NULL,
+    duration_ms     INTEGER,
+    fetched_at      TEXT NOT NULL,
+    wiki            TEXT,
+    wiki_checked_at TEXT
 );
 
 -- Deezer artist search, only for photos. picture_url NULL means no exact match (or no
@@ -696,11 +705,14 @@ CREATE TABLE IF NOT EXISTS app_state (
     updated_at  TEXT NOT NULL
 );
 
--- "Not interested". App state, not a taste signal yet.
+-- "Not interested". A dismissal hides the title, its other seasons and the same title
+-- recorded under another source from every list; an experimental setting can also learn
+-- from it. The title column is the name as shown, for Settings' Hidden picks.
 CREATE TABLE IF NOT EXISTS rec_dismissed (
     kind         TEXT NOT NULL,
     item_key     TEXT NOT NULL,
     dismissed_at TEXT NOT NULL,
+    title        TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (kind, item_key)
 );
 

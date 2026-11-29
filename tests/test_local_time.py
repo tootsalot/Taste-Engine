@@ -60,3 +60,40 @@ def test_the_clock_reads_12_or_24_hour(monkeypatch):
     assert local_time.describe("2026-10-16 05:52:00", "America/Phoenix", now) == "today at 22:52"
     local_time.use_clock("nonsense")  # anything else reads as 12-hour
     assert local_time.time_text(22, 52) == "10:52 PM"
+
+
+def test_an_unknown_stored_time_zone_falls_back_without_losing_rows(conn, monkeypatch):
+    from zoneinfo import ZoneInfoNotFoundError
+
+    import pytest
+
+    from taste import local_time
+
+    add_play(conn, AFTER_DST)
+    conn.execute("UPDATE app_settings SET setting_value = 'Mars/Olympus_Mons' "
+                 "WHERE setting_key = 'timezone'")  # fmt: skip
+    local_time.refresh(conn)  # reads as the default zone
+    assert local_rows(conn) == [("2026-03-08 02:30:00", 2, "America/Phoenix")]
+
+    # Even a zone that can't be loaded never deletes the rows before failing.
+    monkeypatch.setattr(local_time.settings, "get", lambda conn, key: "Mars/Olympus_Mons")
+    with pytest.raises(ZoneInfoNotFoundError):
+        local_time.refresh(conn)
+    assert local_rows(conn) == [("2026-03-08 02:30:00", 2, "America/Phoenix")]
+
+
+def test_refresh_with_nothing_to_do_needs_no_write_lock(tmp_path):
+    from taste import db, local_time
+
+    path = tmp_path / "taste.db"
+    conn = db.connect(path)
+    add_play(conn, AFTER_DST)
+    holder = db.connect(path, setup=False)
+    holder.execute("BEGIN IMMEDIATE")
+    try:
+        conn.execute("PRAGMA busy_timeout = 0")
+        assert local_time.refresh(conn) == 0
+    finally:
+        holder.execute("ROLLBACK")
+        holder.close()
+        conn.close()

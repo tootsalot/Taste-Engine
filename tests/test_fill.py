@@ -10,13 +10,18 @@ charts, whose open plot area is part of reading them.
 
 import pytest
 from PySide6.QtCore import QEventLoop, Qt, QTimer
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QScrollBar
 
+from taste import activity
+from taste.desktop import theme
 from taste.desktop.books_view import CoverWall
-from taste.desktop.cards import RankList
+from taste.desktop.cards import BoldTile, RankList, StatTile
 from taste.desktop.dashboard_cards import SyncStrip
 from taste.desktop.main_window import PAGES
-from taste.desktop.plots import BandChart, BarChart, LeanBar
+from taste.desktop.plots import AreaChart, BandChart, BarChart, LeanBar
+from taste.desktop.settings_layout import CONTENT_MAX
+from taste.desktop.widgets import plain_tip
 from tests.fake_images import FakeImageSession
 from tests.fill_world import World, bare_share, empty_share
 from tests.test_desktop import set_up_profile
@@ -24,7 +29,18 @@ from tests.test_desktop import set_up_profile
 SIZES = ((2560, 1380), (1920, 1040))
 # 2.4 widened the gaps between cards from 12 to 18 px (approved from a mockup,
 # 2026-10-24), and gaps are bare background, so the Reports limit moved from 12% to 14%.
-LIMITS = {"For You": 0.10, "Anime": 0.14, "Music": 0.14, "Books": 0.14, "Films and TV": 0.14}
+# Settings: not limited (1.0). Its cards are only as tall as their tiles (the owner,
+# 2026-11-28: no card stretched over empty window), so a form on a tall window leaves the
+# rest bare by design. What is checked for Settings is that nothing scrolls sideways, no
+# text is cut, and the cards stay left-aligned under the tabs, never wider than 1800 px.
+LIMITS = {
+    "For You": 0.10,
+    "Anime": 0.14,
+    "Music": 0.14,
+    "Books": 0.14,
+    "Films and TV": 0.14,
+    "Settings": 1.0,
+}
 LIMIT = 0.15
 # Bare background or empty card surface, outside charts (2.1). Set just above what the
 # made-up library measures after the cleanup (2026-10-16), so no page quietly gets
@@ -33,9 +49,14 @@ LIMIT = 0.15
 # The 2.4 spacing (gaps, card padding) moved For You from 33% to 37% and the Dashboard
 # from 13% to 16% on Windows; Linux's font rendering measures the Dashboard about a point
 # higher (16.5% to 17% in CI), so its limit is 18%.
-EMPTY_LIMITS = {"For You": 0.37, "Rev": 0.30, "Settings": 0.55, "Dashboard": 0.18}
+# Settings shows one section at a time, its cards only as tall as their tiles. Empty card
+# surface inside them is what this limit watches (tiles with a lot of room around them).
+# The bare window below the cards counts here too, and Sources at 2560 x 1380 measures 74%
+# on Windows. Linux draws text about a point differently (see the Dashboard above), which
+# could tip a 75% limit, so it is 78%.
+EMPTY_LIMITS = {"For You": 0.37, "Rev": 0.30, "Settings": 0.78, "Dashboard": 0.18}
 EMPTY_LIMIT = 0.27  # the four Reports pages (0.25 before the 2.4 spacing)
-CHARTS = (BarChart, BandChart, LeanBar, RankList, CoverWall)
+CHARTS = (AreaChart, BarChart, BandChart, LeanBar, RankList, CoverWall)
 
 
 def pump(ms: int = 300) -> None:
@@ -183,42 +204,63 @@ def test_a_big_window_gets_bigger_art_and_more_genres(anime_and_music):
     assert not dash.wide
 
 
-def test_settings_flow_into_columns(library):
+def test_settings_tiles_flow_into_an_even_grid_under_the_tabs(library):
     win = library
     page = win.settings
     win.sidebar.setCurrentRow(PAGES.index("Settings"))
+    page.set_mode("advanced", remember=False)
+    page.show_section("recommendations")
     win.resize(1280, 860)
     pump()
-    assert page.layout_key == (1, 1)
-    # One column: the cards take the page's whole width (the empty right column had a share).
-    assert page.sources_card.width() >= page.scroll.viewport().width() - 2 * 28 - 2
+    assert page.cell_columns == 1
+    # The cards take the page's whole width: the tabs are a row above them.
+    assert page.sources_card.width() >= page.scroll.viewport().width() - 2
+    win.resize(1920, 1040)
+    pump()
+    assert page.cell_columns == 2
+    win.resize(3840, 2160)
+    pump()
+    assert page.cell_columns == 2  # never more than two, however wide the window
+    card = page.heading_widgets["Recommendations"]
+    assert card.columns == 2
+    assert card.width() <= 1800  # the content stops here; the window's rest is bare
+    field = page.inputs["rec_count"]
+    assert field.width() <= 160
+    # A section's cards are as tall as their tiles, so the window keeps bare background
+    # below them: a settings form is not meant to be stretched over a tall window. Only
+    # the width is checked here (a card never narrower than the page's content area).
+    for size in SIZES:
+        win.resize(*size)
+        pump()
+        for key in page.section_tabs.shown():
+            page.show_section(key)
+            pump(120)
+            assert page.scroll.horizontalScrollBar().maximum() == 0, (key, size)
+            assert page.section_widgets[key].width() >= min(CONTENT_MAX, size[0] // 2), (key, size)
+    page.set_mode("simple", remember=False)
     win.resize(2560, 1380)
     pump()
-    assert page.layout_key == (2, 1)  # sources and data left, settings right
-    # Appearance sits under the profile settings, so Simple mode's right side isn't bare.
-    assert page.right.indexOf(page.appearance_card) > page.right.indexOf(page.form_card) >= 0
-    page.set_mode("advanced")
-    pump()
-    assert page.layout_key == (2, 2)  # and Advanced splits the settings in two
-    assert page.group_split is not None
-    field = page.inputs["display_name"]
-    assert field.width() <= 600  # fields keep a readable width
-    page.set_mode("simple")
-    pump()
-    assert page.layout_key == (2, 1)
+    assert page.cell_columns == 2
 
 
-@pytest.mark.parametrize("size", [(1920, 1040), (1280, 860)])
+@pytest.mark.parametrize("size", [(1920, 1040), (1280, 860), (1180, 820)])
 def test_advanced_settings_never_scroll_sideways(library, size):
     # Dashboard cards' eleven long names, four to a row, once pushed the form wider than
-    # a 1920 window and the Simple | Advanced switch off the edge.
+    # a 1920 window and the Simple | Advanced switch off the edge. Now every section.
     win = library
     page = win.settings
     win.sidebar.setCurrentRow(PAGES.index("Settings"))
     win.resize(*size)
-    page.set_mode("advanced")
+    page.set_mode("advanced", remember=False)
+    for key in page.section_tabs.shown():
+        page.show_section(key)
+        pump(120)
+        assert page.scroll.horizontalScrollBar().maximum() == 0, key
+        for bar in page.findChildren(QScrollBar):
+            if bar.orientation() == Qt.Orientation.Horizontal and bar.isVisible():
+                assert bar.maximum() == 0, key
+    page.show_section("profile")
     pump()
-    assert page.scroll.horizontalScrollBar().maximum() == 0
     boxes = page.inputs["dashboard_cards"]
     assert boxes.width() <= 600
     edge = page.scroll.viewport().width()
@@ -244,6 +286,20 @@ def test_each_medium_has_its_own_report_page(library):
     assert not vs_mal.trend.isHidden()  # points vs MAL by year
     assert page.books.tiles[0].caption.text() == "books read"
     assert page.screen.tiles[0].caption.text() == "films rated"
+    # The first three numbers sit on a bold hero tile in the page's medium color.
+    for view, color in (
+        (page.anime, theme.LILAC),
+        (page.music, theme.CORAL),
+        (page.books, theme.AMBER),
+        (page.screen, theme.TEAL),
+    ):
+        hero = view.stat_row.hero
+        assert hero.color == QColor(color)
+        assert hero.figures == view.tiles[:3]
+        assert view.tiles[0].value.text() in hero.accessibleName()
+        assert all(isinstance(t, StatTile) for t in view.tiles[3:])
+    assert page.music.tiles[0].caption.text() == "Last.fm plays"
+    assert page.music.tiles[2].caption.text() == "artists"
 
 
 def test_books_films_and_tv_show_up_everywhere(library):
@@ -258,8 +314,21 @@ def test_books_films_and_tv_show_up_everywhere(library):
     assert all(any(c.isdigit() for c in evidence) for _, evidence in dash.taste.traits)
     assert dash.taste.based_on.text().startswith("From ")
     assert dash.books.items and "Hardcover" in dash.books.items[0].caption.text()
-    assert int(dash.month.numbers["books"][0].text()) >= 3  # at least three read this month
-    assert not dash.month.numbers["films"][0].isHidden()
+    month = dash.month.tiles
+    assert int(month["books"].head.value.text()) >= 3  # at least three read this month
+    assert not month["films"].isHidden()
+    # The bold month tiles show the month's own numbers, as the plain numbers did before.
+    conn = win.ctx.connect(win.current_profile())
+    try:
+        glance = activity.glance(conn, activity.current(conn, "month", win.ctx.now()))
+    finally:
+        conn.close()
+    counts = {"shows": glance.shows_finished, "books": glance.books, "films": glance.films}
+    expected = {"plays": f"{glance.plays:,}"} | {k: f"{n}" for k, n in counts.items() if n}
+    assert {k: t.head.value.text() for k, t in month.items() if not t.isHidden()} == expected
+    # One line of words per tile (the owner, 2026-11-28): the hours share the plays line.
+    assert month["plays"].head.caption.text().startswith("plays · ~")
+    assert all(isinstance(t, BoldTile) for t in month.values())
     # One Sync everything: the four sources are named once, and each on hover.
     assert dash.strip.text.text().startswith("Everything synced ")
     assert "TMDB synced" in dash.strip.text.toolTip()
@@ -294,7 +363,7 @@ def test_books_films_and_tv_show_up_everywhere(library):
         conn.close()
     assert {"books", "films"} <= set(october.cards)
     assert dict((c, n) for n, c in october.cover_numbers)["books read"] == (
-        dash.month.numbers["books"][0].text()
+        dash.month.tiles["books"].head.value.text()
     )
 
 
@@ -377,6 +446,47 @@ def test_airing_card_fits_beside_this_month_without_moving_the_page(library):
         assert dash.scroll.horizontalScrollBar().maximum() == 0
         if width == 2560:
             assert dash.scroll.verticalScrollBar().maximum() == 0
+
+
+def test_the_notices_wrap_under_the_status_in_a_small_window(library):
+    """Piece 4: during a sync, both notices on one line at 1180 x 820 squeezed the status
+    to a few letters and pushed Show log (and the page) past the right edge. They move to
+    a line of their own there, and come back beside the status in a wide window."""
+    win = library
+    win.sidebar.setCurrentRow(PAGES.index("Dashboard"))
+    dash = win.dashboard
+    strip = dash.strip
+    win.resize(1180, 820)
+    strip.start()
+    strip.message("Last.fm: recent plays, page 3 of 40 (new and changed since the last sync)")
+    dash.banner.show_text("Your October recap is ready.")
+    offer = "Make recaps for your past months? 31 months and 3 years, about a minute."
+    dash.past.offer(offer)
+    pump()
+    assert strip.wrapped and not strip.stacked
+    assert dash.scroll.horizontalScrollBar().maximum() == 0
+    edge = dash.scroll.viewport().width()
+    for widget in (strip.toggle, strip.progress, dash.past.later_button, dash.banner):
+        assert widget.isVisible()
+        assert widget.mapTo(dash.scroll.viewport(), widget.rect().topRight()).x() < edge
+    assert strip.text.width() >= SyncStrip.STATUS_ROOM  # the status reads in full or nearly
+    # Under the status line, lined up with its text.
+    assert dash.banner.mapTo(strip, dash.banner.rect().topLeft()).y() >= strip.text.height()
+    if dash.past.text.width() < dash.past.text.sizeHint().width():  # shortened: all on hover
+        assert dash.past.text.toolTip() == plain_tip(offer)
+    # A wide window has room again: one line, so nothing moves the cards (2.3).
+    win.resize(2560, 1380)
+    pump()
+    assert not strip.wrapped
+    assert dash.scroll.verticalScrollBar().maximum() == 0
+    # The notices gone, nothing is left under the status.
+    win.resize(1180, 820)
+    pump()
+    dash.banner.hide_banner()
+    dash.past.hide_notice()
+    pump()
+    assert not strip.wrapped and strip.notices.isHidden()
+    assert strip.height() == strip.row.sizeHint().height()
 
 
 def test_a_small_window_never_scrolls_sideways(library):

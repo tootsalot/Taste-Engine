@@ -502,3 +502,33 @@ def test_past_recaps_are_drawn_in_one_go_and_can_stop_and_go_on(world, qapp, tmp
     assert recap.unannounced(conn) == []  # no banner for each of them
     assert (recap.folder("me", Period("month", "2026-08")) / "01-cover.png").is_file()
     assert recap.past_periods(conn, OCT_14) == []
+
+
+def test_the_so_far_sticker_clears_the_headline(world, qapp, monkeypatch):
+    """It used to sit on the lower half of the headline's letters, and repeated the month."""
+    from PySide6.QtCore import QRectF
+
+    from taste.desktop import recap_cards
+
+    heights, stickers = [], []
+    real_gradient = recap_cards.gradient_text
+
+    def gradient(*args, **kwargs):
+        height = real_gradient(*args, **kwargs)
+        heights.append(height)
+        return height
+
+    monkeypatch.setattr(recap_cards, "gradient_text", gradient)
+    monkeypatch.setattr(recap_cards, "sticker", lambda p, c, value, *a: stickers.append((c, value)))
+    data = recap.build(world["conn"], Period("month", "2026-10"), OCT_14)
+    assert data.so_far
+    recap_cards.render(data)
+    center, value = stickers[0]
+    assert value == "so far"  # the month is the headline already
+    sticker = QRectF(
+        center.x() - recap_cards.sticker_width(value) / 2, center.y() - 26,
+        recap_cards.sticker_width(value), 52,
+    )  # fmt: skip
+    headline = QRectF(0, 200, recap_cards.W, heights[0])
+    assert not sticker.intersects(headline)
+    assert sticker.right() <= recap_cards.W - recap_cards.M  # inside the margin

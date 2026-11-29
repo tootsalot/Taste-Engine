@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
@@ -18,6 +19,13 @@ FORMAT = 1
 MAX_UNPACKED_BYTES = 1 << 30
 MAX_MEMBERS = 10_000
 MAX_MANIFEST_BYTES = 64 << 10
+# How SQLite itself starts the text of each kind of schema row. Anything else (a virtual
+# table, or text put there by hand with writable_schema) isn't a schema this app made.
+SCHEMA_PREFIXES = {
+    "table": ("CREATE TABLE ",),
+    "index": ("CREATE INDEX ", "CREATE UNIQUE INDEX "),
+    "view": ("CREATE VIEW ",),
+}
 
 
 class BackupError(ValueError):
@@ -70,18 +78,36 @@ def create(
             with zipfile.ZipFile(pending, "w", compression=zipfile.ZIP_DEFLATED) as archive:
                 archive.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False))
                 archive.write(snapshot, "profile.db")
-                if picture.is_file() and not picture.is_symlink():
+                if picture.is_file() and not _is_link(picture):
                     archive.write(picture, "picture.png")
-                if recaps.is_dir() and not recaps.is_symlink():
-                    for item in sorted(recaps.rglob("*")):
-                        if item.is_symlink():
-                            raise BackupError("Recap links cannot be backed up.")
-                        if item.is_file():
-                            archive.write(item, "recaps/" + item.relative_to(recaps).as_posix())
+                if recaps.is_dir() and not _is_link(recaps):
+                    for item in _recap_files(recaps):
+                        archive.write(item, "recaps/" + item.relative_to(recaps).as_posix())
             os.replace(pending, target)
         finally:
             pending.unlink(missing_ok=True)
     return target
+
+
+def _is_link(path: Path) -> bool:
+    return path.is_symlink() or path.is_junction()
+
+
+def _recap_files(folder: Path) -> list[Path]:
+    """Every file under the recap folder, sorted. A symbolic link stops the backup, as
+    before; a junction (a Windows folder link, which rglob would walk into) is left out
+    with everything behind it, so nothing from outside the folder is packed."""
+    found: list[Path] = []
+    for item in sorted(folder.iterdir()):
+        if item.is_symlink():
+            raise BackupError("Recap links cannot be backed up.")
+        if item.is_junction():
+            continue
+        if item.is_dir():
+            found += _recap_files(item)
+        elif item.is_file():
+            found.append(item)
+    return sorted(found)
 
 
 def _members(archive: zipfile.ZipFile) -> dict[str, zipfile.ZipInfo]:
@@ -124,7 +150,7 @@ def _members(archive: zipfile.ZipFile) -> dict[str, zipfile.ZipInfo]:
 def _version(text: object) -> tuple[int, ...] | None:
     try:
         return tuple(int(part) for part in str(text).split("."))
-    except ValueError:
+    except (ValueError, TypeError):  # also digits past int()'s limit
         return None
 
 
@@ -139,8 +165,9 @@ def _manifest(archive: zipfile.ZipFile) -> dict:
         or manifest["format"] != FORMAT
     ):
         raise BackupError("This backup format is not supported.")
-    made_by = _version(manifest.get("app_version"))
-    if made_by and made_by > _version(__version__):
+    made_by, running = _version(manifest.get("app_version")), _version(__version__)
+    # Only two versions that both read as numbers can be compared (a dev build's can't).
+    if made_by and running and made_by > running:
         raise BackupError(
             "This backup is from a newer version of Taste Engine. Update the app, then restore it."
         )
@@ -174,17 +201,37 @@ def id_in_use(profile_id: str, root: Path | None = None, recap_root: Path | None
 def _check_database(path: Path) -> None:
     conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
     try:
+        with contextlib.suppress(AttributeError, sqlite3.Error):  # no setconfig before 3.12
+            conn.setconfig(sqlite3.SQLITE_DBCONFIG_DEFENSIVE, True)
         conn.execute("PRAGMA trusted_schema = OFF")
         if conn.execute("PRAGMA quick_check").fetchone()[0] != "ok":
             raise BackupError("The backup database is damaged.")
-        unsafe = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type = 'trigger' "
-            "OR lower(sql) LIKE '%create virtual table%'"
-        ).fetchone()
-        if unsafe or conn.execute("SELECT 1 FROM app_settings LIMIT 1").description is None:
+        if not _schema_is_plain(conn) or (
+            conn.execute("SELECT 1 FROM app_settings LIMIT 1").description is None
+        ):
             raise BackupError("The backup database has an unsupported schema.")
     finally:
         conn.close()
+
+
+def _schema_is_plain(conn: sqlite3.Connection) -> bool:
+    """Only tables, indexes, and views, each written the way SQLite writes them. No
+    triggers, no virtual tables (or their shadow tables), and no text edited by hand,
+    however it's spelled: SQLite's own table list says what each table really is."""
+    with contextlib.suppress(sqlite3.Error):  # pragma_table_list arrived in SQLite 3.37
+        kinds = conn.execute("SELECT type FROM pragma_table_list WHERE schema = 'main'").fetchall()
+        if any(kind not in ("table", "view") for (kind,) in kinds):
+            return False
+    for kind, sql in conn.execute("SELECT type, sql FROM sqlite_master"):
+        if kind not in SCHEMA_PREFIXES:
+            return False
+        if sql is None:
+            if kind != "index":  # only an automatic index has no text
+                return False
+            continue
+        if not isinstance(sql, str) or not sql.startswith(SCHEMA_PREFIXES[kind]):
+            return False
+    return True
 
 
 def restore(
@@ -229,6 +276,11 @@ def restore(
                                 raise BackupError("The archive's unpacked size is too large.")
                             out.write(chunk)
                 _check_database(stage / "profile.db")
+                # Forget the archive's setup stamp, so the restored copy always gets the
+                # full setup: its stamp could match this build while its views don't.
+                conn = db.connect(stage / "profile.db", setup=False)
+                conn.execute("PRAGMA user_version = 0")
+                conn.close()
                 conn = db.connect(stage / "profile.db")
                 conn.close()
                 # Each destination is created exclusively. Retained recaps always survive.
@@ -242,8 +294,17 @@ def restore(
                         installed.append(picture)
                         out.write((stage / "picture.png").read_bytes())
                 # A hard link installs the completed database atomically without overwriting.
-                os.link(stage / "profile.db", database)
-                installed.append(database)
+                try:
+                    os.link(stage / "profile.db", database)
+                    installed.append(database)
+                except FileExistsError:
+                    raise
+                except OSError:
+                    # No hard links here (a FAT drive, some network folders): copy into a
+                    # file created exclusively, so nothing is overwritten either way.
+                    with database.open("xb") as out, (stage / "profile.db").open("rb") as source:
+                        installed.append(database)
+                        shutil.copyfileobj(source, out, 1 << 20)
             result = profiles.Profile(pid, profiles.display_name(pid, root), database)
             completed = True
             return result

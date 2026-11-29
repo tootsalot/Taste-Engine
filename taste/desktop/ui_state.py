@@ -34,6 +34,16 @@ def set_mix_filter(profile_id: str | None, choice: str) -> None:
     save(for_you_mix_filter=values)
 
 
+def settings_section() -> str:
+    """The Settings section last shown ("" when never chosen)."""
+    value = load().get("settings_section", "")
+    return value if isinstance(value, str) else ""
+
+
+def set_settings_section(key: str) -> None:
+    save(settings_section=key)
+
+
 # The file as last read or written, and where it was. Every animation asks for the
 # motion level, so reading the file each time cost two disk reads per picture that
 # arrived and one per tile that faded in. Only this app writes the file.
@@ -46,7 +56,7 @@ def load() -> dict[str, Any]:
     if _cached is None or _cached[0] != path:
         try:
             value = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):  # a deeply nested file stopped startup
             value = {}
         _cached = (path, value if isinstance(value, dict) else {})
     return dict(_cached[1])

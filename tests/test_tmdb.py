@@ -1,10 +1,12 @@
 """TMDB: connecting an account, reading my ratings and lists, and details. Fake API."""
 
 import json
+import re
 
-from taste import runner
+from taste import db, runner
 from taste.sources import tmdb
 from taste.sources.tmdb import TmdbSettings
+from tests import fake_tmdb
 from tests.fake_tmdb import ACCOUNT, READ_TOKEN, USER_TOKEN, FakeTmdb
 
 CFG = TmdbSettings(READ_TOKEN, USER_TOKEN, ACCOUNT)
@@ -297,3 +299,277 @@ def test_a_removal_between_pages_doesnt_drop_the_entry_that_moved_up(conn, make_
     assert removed() == set()
     assert tmdb.sync(conn, client, CFG, out=lambda m: None).removed == 1
     assert removed() == {11}
+
+
+def test_tmdb_sync_sets_a_short_interval(conn, make_client):
+    client, _ = client_for(make_client, FakeTmdb())
+    assert client.min_interval == 0.3  # the client's default, which was the bottleneck
+    tmdb.sync(conn, client, CFG, out=lambda m: None)
+    assert client.min_interval == tmdb.MIN_INTERVAL == 0.05
+    quick, _ = make_client(FakeTmdb(), min_interval=0.01)
+    quick.secrets += [READ_TOKEN, USER_TOKEN]
+    tmdb.sync(conn, quick, CFG, out=lambda m: None)
+    assert quick.min_interval == 0.01  # a client already faster stays faster
+
+
+def test_tmdb_enrichment_sets_a_short_interval(conn, make_client):
+    client, _ = client_for(make_client, FakeTmdb())
+    tmdb.enrich_recommendations(conn, client, CFG, out=lambda m: None)
+    assert client.min_interval == tmdb.MIN_INTERVAL
+
+
+def test_a_429_still_waits_after_the_interval_is_shortened(conn, make_client, sleeper):
+    from tests.conftest import FakeResponse
+
+    fake = FakeTmdb()
+    calls = []
+
+    def handler(url, params):
+        calls.append(url)
+        if len(calls) == 1:
+            return FakeResponse(429, {}, headers={"Retry-After": "10"})
+        return fake(url, params)
+
+    client, _ = client_for(make_client, handler)
+    result = tmdb.sync(conn, client, CFG, out=lambda m: None)
+    assert result.status == "success"
+    assert client.min_interval == tmdb.MIN_INTERVAL
+    assert 10.0 in sleeper.delays  # Retry-After still wins over the short spacing
+
+
+def _many_films(count, first_id=1000):
+    catalog = {
+        ("movie", first_id + i): fake_tmdb.movie(
+            first_id + i, f"Example Film {i}", 7.0, ["Drama"], "Ida Director"
+        )
+        for i in range(count)
+    }
+    ratings = [("movie", i, 7.0, "2026-01-01T00:00:00.000Z") for _, i in catalog]
+    return catalog, ratings
+
+
+def _detail_calls(fake):
+    return [int(p.rsplit("/", 1)[1]) for m, p in fake.calls if re.fullmatch(r"/3/movie/\d+", p)]
+
+
+def test_a_full_sync_refreshes_at_most_a_batch_of_stale_titles(conn, make_client):
+    catalog, ratings = _many_films(150)
+    fake = FakeTmdb(ratings=ratings, catalog=catalog, watchlist=[], favorites=[])
+    client, _ = client_for(make_client, fake)
+    tmdb.sync(conn, client, CFG, out=lambda m: None)
+    # All 150 are stale; the highest ids are the oldest.
+    for i in range(150):
+        conn.execute(
+            "UPDATE stg_tmdb_movies SET fetched_at = ? WHERE tmdb_id = ?",
+            (f"2020-01-01 00:{i // 60:02d}:{i % 60:02d}", 1149 - i),
+        )
+    fake.calls.clear()
+    tmdb.sync(conn, client, CFG, out=lambda m: None)
+    assert sorted(_detail_calls(fake)) == list(range(1149 - 59, 1150))
+    fake.calls.clear()
+    tmdb.sync(conn, client, CFG, out=lambda m: None)
+    assert sorted(_detail_calls(fake)) == list(range(1149 - 119, 1149 - 59))
+
+
+def test_new_and_keywordless_titles_are_always_fetched(conn, make_client):
+    catalog, ratings = _many_films(80)
+    fake = FakeTmdb(ratings=ratings[:70], catalog=catalog, watchlist=[], favorites=[])
+    client, _ = client_for(make_client, fake)
+    tmdb.sync(conn, client, CFG, out=lambda m: None)
+    conn.execute("UPDATE stg_tmdb_movies SET fetched_at = '2020-01-01 00:00:00'")
+    conn.execute(
+        "UPDATE stg_tmdb_movies SET fetched_at = '2026-01-01 00:00:00', keywords_json = NULL "
+        "WHERE tmdb_id IN (1000, 1001, 1002)"
+    )
+    fake.ratings = ratings  # ten titles I rate after the first sync
+    fake.calls.clear()
+    tmdb.sync(conn, client, CFG, out=lambda m: None)
+    fetched = set(_detail_calls(fake))
+    assert set(range(1070, 1080)) <= fetched and {1000, 1001, 1002} <= fetched
+    assert len(fetched) == 60 + 10 + 3
+
+
+# ---------------------------------------------------------------------------
+# Audit fixes (2026-11-27): ids, odd values, and tokens
+# ---------------------------------------------------------------------------
+
+
+def test_the_account_id_is_one_path_segment(conn, make_client):
+    fake = FakeTmdb()
+    client, transport = client_for(make_client, fake)
+    tmdb.sync(conn, client, TmdbSettings(READ_TOKEN, USER_TOKEN, "a/../b?c"), out=lambda m: None)
+    account_urls = [c["url"] for c in transport.calls if "/4/account/" in c["url"]]
+    assert account_urls and all("/4/account/a%2F..%2Fb%3Fc/" in u for u in account_urls)
+
+
+class OddTmdb(FakeTmdb):
+    """FakeTmdb, with `change(kind, path, results)` editing each account list page."""
+
+    def __init__(self, change, **kwargs):
+        super().__init__(**kwargs)
+        self.change = change
+
+    def __call__(self, url, params):
+        response = super().__call__(url, params)
+        body = response._body
+        if "/4/account/" in url and isinstance(body, dict) and "results" in body:
+            body["results"] = self.change(url, [dict(r) for r in body["results"]])
+        return response
+
+
+def edit_movie(tmdb_id, **fields):
+    def change(url, results):
+        if not url.endswith("/movie/rated"):
+            return results
+        for result in results:
+            if result["id"] == tmdb_id:
+                result.update(fields)
+                if "account_rating" in fields:
+                    result["account_rating"] = fields["account_rating"]
+        return results
+
+    return change
+
+
+def test_an_unreadable_rating_is_skipped_and_never_counts_as_removed(conn, make_client):
+    client, _ = client_for(make_client, FakeTmdb())
+    assert tmdb.sync(conn, client, CFG, out=lambda m: None).status == "success"
+    for odd in (
+        {"account_rating": {"value": "six", "created_at": "2026-09-25T18:00:00.000Z"}},
+        {"account_rating": {"value": float("inf"), "created_at": "2026-09-25T18:00:00.000Z"}},
+        {"id": "12"},
+        {"id": "../12"},
+        {"id": 2**70},
+    ):
+        messages = []
+        client, _ = client_for(make_client, OddTmdb(edit_movie(12, **odd)))
+        result = tmdb.sync(conn, client, CFG, out=messages.append)
+        assert result.status == "success", odd
+        assert result.removed == 0, odd
+        assert any("skipped 1" in m for m in messages), (odd, messages)
+        assert (
+            conn.execute(
+                "SELECT rating FROM stg_tmdb_account_ratings WHERE media_type = 'movie' "
+                "AND tmdb_id = 12 AND removed_at IS NULL"
+            ).fetchone()[0]
+            == 6.5
+        )
+
+
+def test_a_rating_with_an_unreadable_date_is_kept_and_removals_still_count(
+    conn, make_client, tmp_path
+):
+    """Skipping the row marked the whole rated list incomplete, so a title I'd unrated
+    was never removed. The rating stays, with its earlier date (or none at first)."""
+    client, _ = client_for(make_client, FakeTmdb())
+    assert tmdb.sync(conn, client, CFG, out=lambda m: None).status == "success"
+
+    def change(url, results):
+        results = edit_movie(12, account_rating={"value": 7.0, "created_at": "not a date"})(
+            url, results
+        )
+        return [r for r in results if not (url.endswith("/movie/rated") and r["id"] == 13)]
+
+    messages = []
+    client, _ = client_for(make_client, OddTmdb(change))
+    result = tmdb.sync(conn, client, CFG, out=messages.append)
+    assert result.status == "success" and result.removed == 1
+    assert not any("skipped" in m for m in messages), messages
+    row = conn.execute(
+        "SELECT rating, rated_at FROM stg_tmdb_account_ratings WHERE media_type = 'movie' "
+        "AND tmdb_id = 12 AND removed_at IS NULL"
+    ).fetchone()
+    assert tuple(row) == (7.0, "2026-09-25 18:00:00")
+
+    fresh = db.connect(tmp_path / "fresh.db")
+    try:
+        client, _ = client_for(make_client, OddTmdb(change))
+        assert tmdb.sync(fresh, client, CFG, out=lambda m: None).status == "success"
+        row = fresh.execute(
+            "SELECT rating, rated_at FROM stg_tmdb_account_ratings WHERE media_type = 'movie' "
+            "AND tmdb_id = 12"
+        ).fetchone()
+        assert tuple(row) == (7.0, None)
+    finally:
+        fresh.close()
+
+
+def test_ids_that_are_not_numbers_never_reach_staging(conn, make_client):
+    def change(url, results):
+        if url.endswith("/movie/watchlist"):
+            results.append({"id": "../../3/movie/1", "title": "Example Odd Entry"})
+        return results
+
+    client, transport = client_for(make_client, OddTmdb(change))
+    assert tmdb.sync(conn, client, CFG, out=lambda m: None).status == "success"
+    stored = conn.execute(
+        "SELECT tmdb_id FROM stg_tmdb_account_lists UNION ALL SELECT tmdb_id FROM stg_tmdb_movies"
+    ).fetchall()
+    assert all(type(r[0]) is int for r in stored)
+    assert not any(".." in c["url"] for c in transport.calls)
+
+
+def test_a_poster_path_that_is_not_text_is_no_poster():
+    assert tmdb.poster_url(5) is None
+    assert tmdb.poster_url(["/x.jpg"]) is None
+    assert tmdb.poster_url("/x.jpg") == f"{tmdb.IMAGE_BASE}/x.jpg"
+
+
+def test_recommendations_with_odd_ids_never_stop_the_refresh(conn, make_client):
+    class OddRecs(FakeTmdb):
+        def __call__(self, url, params):
+            response = super().__call__(url, params)
+            if url.endswith("/recommendations"):
+                response._body["results"] += [
+                    {"id": "22", "title": "Example Text Id"},
+                    {"id": None, "title": "Example No Id"},
+                    {"id": True, "title": "Example True Id"},
+                ]
+            return response
+
+    client, _ = client_for(make_client, OddRecs())
+    tmdb.sync(conn, client, CFG, out=lambda m: None)
+    tmdb.enrich_recommendations(conn, client, CFG, out=lambda m: None)
+    ids = conn.execute("SELECT recommended_id FROM stg_tmdb_movie_recommendations").fetchall()
+    assert ids and all(type(r[0]) is int for r in ids)
+    assert (
+        conn.execute(
+            "SELECT status FROM sync_runs WHERE source = 'tmdb' AND mode = 'enrich'"
+        ).fetchone()[0]
+        == "success"
+    )
+
+
+def test_a_request_token_that_is_not_text_is_refused(make_client):
+    class OddToken(FakeTmdb):
+        def __call__(self, url, params):
+            if url.endswith("/4/auth/request_token"):
+                return fake_tmdb.FakeResponse(200, {"success": True, "request_token": 12345})
+            return super().__call__(url, params)
+
+    client, _ = client_for(make_client, OddToken())
+    try:
+        tmdb.request_token(client, READ_TOKEN)
+    except tmdb.ApiError as exc:
+        assert "request token" in str(exc)
+    else:
+        raise AssertionError("a request token that isn't text must be refused")
+    assert tmdb.approve_url(12345).endswith("request_token=12345")
+
+
+def test_details_for_a_different_or_odd_id_are_skipped(conn, make_client):
+    class OddDetails(FakeTmdb):
+        def __call__(self, url, params):
+            response = super().__call__(url, params)
+            if re.search(r"/3/movie/13$", url):
+                response._body["id"] = "13"
+            return response
+
+    messages = []
+    client, _ = client_for(make_client, OddDetails())
+    assert tmdb.sync(conn, client, CFG, out=messages.append).status == "success"
+    assert (
+        conn.execute("SELECT fetched_at FROM stg_tmdb_movies WHERE tmdb_id = 13").fetchone()[0]
+        == ""
+    )
+    assert any("skipped" in m for m in messages)

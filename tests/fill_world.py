@@ -380,6 +380,10 @@ def empty_share(
     width, height = image.width(), image.height()
     if not width or not height:
         return 0.0
+    # On a scaled display the grab has more pixels: the squares and the painted-over chart
+    # areas grow with it, so the share means the same thing at 150% as at 100%.
+    ratio = widget.devicePixelRatioF()
+    square = round(SQUARE * ratio)
     if ignore:
         # A chart's own open space (above short bars, between points) is part of reading
         # it, not empty layout: its area is painted over so it never counts.
@@ -389,21 +393,30 @@ def empty_share(
                 for child in widget.findChildren(kind):
                     if child.isVisible() and child.window() is widget.window():
                         top_left = child.mapTo(widget, QPoint(0, 0))
-                        painter.fillRect(QRect(top_left, child.size()), QColor(CHART_MARK))
+                        area = QRect(top_left, child.size())
+                        painter.fillRect(
+                            QRect(
+                                round(area.x() * ratio),
+                                round(area.y() * ratio),
+                                round(area.width() * ratio),
+                                round(area.height() * ratio),
+                            ),
+                            QColor(CHART_MARK),
+                        )
         finally:
             painter.end()
     solids = []
     for color in colors:
-        solid = QImage(SQUARE, SQUARE, QImage.Format.Format_RGB32)
+        solid = QImage(square, square, QImage.Format.Format_RGB32)
         solid.fill(QColor(color))
         solids.append(solid)
     empty = 0
-    for top in range(0, height, SQUARE):
-        for left in range(0, width, SQUARE):
-            piece = image.copy(left, top, SQUARE, SQUARE)
-            w, h = min(SQUARE, width - left), min(SQUARE, height - top)
+    for top in range(0, height, square):
+        for left in range(0, width, square):
+            piece = image.copy(left, top, square, square)
+            w, h = min(square, width - left), min(square, height - top)
             for solid in solids:
-                if w == SQUARE and h == SQUARE:
+                if w == square and h == square:
                     same = piece == solid
                 else:
                     same = piece.copy(0, 0, w, h) == solid.copy(0, 0, w, h)

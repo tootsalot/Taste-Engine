@@ -97,3 +97,112 @@ def test_credentials_use_settings_and_store(tmp_path):
     rows = conn.execute("SELECT setting_value FROM app_settings").fetchall()
     assert all(KEY not in r[0] for r in rows)
     assert isinstance(conn, sqlite3.Connection)
+
+
+def test_key_file_reads_and_writes_from_many_threads_never_raise():
+    """Without a keyring, a read must not hold the file open while another thread's
+    os.replace swaps it (a PermissionError on Windows)."""
+    import threading
+
+    store = SecretStore(backend=None)
+    store.set("me", "MAL_CLIENT_ID", "start")
+    errors: list[BaseException] = []
+    for _round in range(10):
+
+        def writer(n):
+            try:
+                for i in range(20):
+                    store.set("me", "MAL_CLIENT_ID", f"w{n}-{i}")
+            except BaseException as exc:
+                errors.append(exc)
+
+        def reader():
+            try:
+                for _ in range(40):
+                    assert store.get_with_source("me", "MAL_CLIENT_ID")[0]
+            except BaseException as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=writer, args=(n,)) for n in range(2)]
+        threads += [threading.Thread(target=reader) for _ in range(3)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert errors == []
+        store.set("me", "MAL_CLIENT_ID", "last")
+        assert store.get_with_source("me", "MAL_CLIENT_ID") == ("last", "file")
+
+
+# ---------------------------------------------------------------------------
+# Audit fixes (2026-11-27): the key file across processes
+# ---------------------------------------------------------------------------
+
+
+def test_a_failed_write_leaves_no_temporary_file(monkeypatch):
+    store = SecretStore(backend=None)
+    store.set("me", "MAL_CLIENT_ID", "fake-mal-id")
+
+    root = profiles.profiles_dir()
+
+    def refuse(*args, **kwargs):
+        raise OSError("disk full")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(os, "replace", refuse)
+        with pytest.raises(OSError):
+            store.set("me", "LASTFM_API_KEY", KEY)
+    leftovers = [p.name for p in root.iterdir() if p.name.endswith(".tmp")]
+    assert leftovers == []
+    assert store.get("me", "MAL_CLIENT_ID") == "fake-mal-id"
+
+
+def test_the_temporary_file_name_is_never_shared():
+    """Two writers (the app and the CLI) both wrote me.keys.tmp: one could replace the key
+    file with the other's half-written copy, or fail because the name was in use."""
+    root = profiles.profiles_dir()
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "me.keys.tmp").mkdir()  # in the way of the old fixed name
+    store = SecretStore(backend=None)
+    store.set("me", "MAL_CLIENT_ID", "fake-mal-id")
+    assert store.get("me", "MAL_CLIENT_ID") == "fake-mal-id"
+
+
+def test_another_process_waits_for_the_key_file_lock():
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    root = profiles.profiles_dir()
+    store = SecretStore(root=root, backend=None)
+    store.set("me", "MAL_CLIENT_ID", "fake-mal-id")
+    repo = str(Path(__file__).resolve().parent.parent)
+    script = (
+        f"import sys\nsys.path.insert(0, {repo!r})\nfrom pathlib import Path\n"
+        "from taste.secrets_store import SecretStore\n"
+        "print('ready', flush=True)\n"
+        f"SecretStore(root=Path({str(root)!r}), backend=None)"
+        ".set('me', 'LASTFM_API_KEY', 'fake-from-the-other-process')\n"
+    )
+    with store._locked("me"):
+        child = subprocess.Popen(
+            [sys.executable, "-I", "-c", script], stdout=subprocess.PIPE, text=True
+        )
+        # Imports done (a slow start no longer passes for waiting on the lock), then a
+        # second to reach the write, which must still be waiting.
+        assert child.stdout.readline().strip() == "ready"
+        with pytest.raises(subprocess.TimeoutExpired):
+            child.wait(timeout=1)
+        store.set("me", "TMDB_READ_TOKEN", "fake-tmdb-token")  # the holder can still write
+    assert child.wait(timeout=60) == 0
+    child.stdout.close()
+    assert store.get("me", "MAL_CLIENT_ID") == "fake-mal-id"
+    assert store.get("me", "TMDB_READ_TOKEN") == "fake-tmdb-token"
+    assert store.get("me", "LASTFM_API_KEY") == "fake-from-the-other-process"
+
+
+def test_deleting_a_profile_removes_its_lock_file():
+    store = SecretStore(backend=None)
+    store.set("me", "MAL_CLIENT_ID", "fake-mal-id")
+    store.delete_all("me")
+    assert not [p for p in profiles.profiles_dir().iterdir() if p.name.startswith("me.")]

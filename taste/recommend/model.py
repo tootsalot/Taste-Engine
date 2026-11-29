@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import bisect
 import math
-import sqlite3
 from dataclasses import dataclass, field
 from statistics import mean
 from typing import Any
+
+from taste.recommend.hidden import hidden_keys
 
 GENRE_SHRINK = 5  # a genre's bias counts fully only after several shows
 
@@ -141,10 +142,8 @@ def whole_score(predicted: float) -> int:
     return math.floor(round(predicted, 1) + 0.5)
 
 
-def _dismissed(conn: sqlite3.Connection, kind: str) -> set[str]:
-    return {
-        r[0] for r in conn.execute("SELECT item_key FROM rec_dismissed WHERE kind = ?", (kind,))
-    }
+# Every builder and `latest` leave out what this returns (see taste/recommend/hidden.py).
+_dismissed = hidden_keys
 
 
 def _a(score: int) -> str:

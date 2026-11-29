@@ -2,17 +2,24 @@
 
 from __future__ import annotations
 
+import contextlib
+import functools
 import sqlite3
+import sys
 import threading
-from collections.abc import Callable
+import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Any
+from pathlib import Path
+from typing import Any, TypeVar
 from urllib.parse import quote
 
-from taste import activity, credentials, enrich, raw, recommend, settings
+from taste import activity, credentials, db, enrich, raw, recommend, settings
 from taste.config import ConfigError
-from taste.db import optimize, transaction
+from taste.db import optimize, transaction, utc_now
 from taste.http_client import ApiError, HttpClient
+from taste.recommend import selection
 from taste.secrets_store import SecretStore, SecretStoreError
 from taste.sources import hardcover, hardcover_auth, lastfm, mal, tmdb
 
@@ -31,6 +38,28 @@ def _default_client(secrets: list[str]) -> HttpClient:
     return HttpClient(secrets=secrets)
 
 
+Result = TypeVar("Result")
+
+
+def _patient(run: Callable[..., Result]) -> Callable[..., Result]:
+    """Give the caller's connection a sync's busy timeout while a sync or refresh runs,
+    and the old one back after. The app's workers open an ordinary connection (10 s),
+    and a write that had to wait longer for another process's sync failed the run."""
+
+    @functools.wraps(run)
+    def patient(conn: sqlite3.Connection, *args: Any, **kwargs: Any) -> Result:
+        before = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+        conn.execute(f"PRAGMA busy_timeout = {int(db.SYNC_BUSY_TIMEOUT_MS)}")
+        try:
+            return run(conn, *args, **kwargs)
+        finally:
+            with contextlib.suppress(sqlite3.Error):
+                conn.execute(f"PRAGMA busy_timeout = {int(before)}")
+
+    return patient
+
+
+@_patient
 def sync_sources(
     conn: sqlite3.Connection,
     profile_id: str,
@@ -44,7 +73,8 @@ def sync_sources(
 ) -> dict[str, bool]:
     """Sync one source or 'all'. Returns {source: succeeded}.
 
-    In 'all', a missing key or a failure in one source doesn't stop the other. `quick`
+    In 'all', a missing key or a failure in one source doesn't stop the others, and the
+    sources run at the same time when the database is a file (see `_sync_parallel`). `quick`
     reads new and changed ratings, plays, and lists, but skips refreshing TMDB details
     already fetched and Last.fm track lengths.
     """
@@ -54,46 +84,31 @@ def sync_sources(
         targets.remove("tmdb")  # never set up: not a failure, just not part of "all" yet
     if source == "all" and not _connected(credentials.hardcover_connected, profile_id, store):
         targets.remove("hardcover")
-    results: dict[str, bool] = {}
-    for name in targets:
-        try:
-            if name == "hardcover":
-                tokens = hardcover_tokens(profile_id, store, client_factory, sync_kwargs.get("now"))
-                client = client_factory([tokens.access, tokens.refresh])
-                results[name] = hardcover.sync(conn, client, tokens.access, out).status == "success"
-            elif name == "tmdb":
-                cfg = credentials.tmdb(conn, profile_id, store)
-                if not cfg.user_token or not cfg.account_id:
-                    raise ConfigError("connect your TMDB account on the Settings page first.")
-                client = client_factory([cfg.read_token, cfg.user_token])
-                result = tmdb.sync(conn, client, cfg, out=out, quick=quick)
-                results[name] = result.status == "success"
-            elif name == "mal":
-                cfg = credentials.mal(conn, profile_id, store)
-                client = client_factory([cfg.client_id])
-                results[name] = mal.sync(conn, client, cfg, out=out).status == "success"
-            else:
-                cfg = credentials.lastfm(conn, profile_id, store)
-                client = client_factory([cfg.api_key])
-                result = lastfm.sync(conn, client, cfg, out=out, **sync_kwargs)
-                results[name] = result.status == "success"
-                if results[name] and not quick:
-                    # Lengths for "about how many hours": the recaps still open first,
-                    # then all time until enough plays have one.
-                    clock = sync_kwargs.get("now")
-                    now = datetime.fromtimestamp(clock(), timezone.utc) if clock else None
-                    enrich.fetch_track_lengths(
-                        conn, client, cfg, activity.length_spans(conn, now), out, now=now
-                    )
-        except ConfigError as exc:
-            out(f"{SOURCE_LABELS[name]}: {exc}")
-            results[name] = False
-        except ApiError as exc:  # only Hardcover's sign-in refresh gets here
-            out(f"{SOURCE_LABELS[name]}: {exc}")
-            results[name] = False
-        except SecretStoreError as exc:  # the credential store failed: the others still run
-            out(f"{SOURCE_LABELS[name]}: {exc}")
-            results[name] = False
+    path = _database_file(conn)
+    if source == "all" and path is not None and len(targets) > 1:
+        results = _sync_parallel(
+            path,
+            profile_id,
+            targets,
+            store=store,
+            out=out,
+            client_factory=client_factory,
+            quick=quick,
+            sync_kwargs=sync_kwargs,
+        )
+    else:
+        results = {}
+        for name in targets:
+            results[name] = _sync_one(
+                conn,
+                profile_id,
+                name,
+                store=store,
+                out=out,
+                client_factory=client_factory,
+                quick=quick,
+                sync_kwargs=sync_kwargs,
+            )
     pruned = raw.prune(conn, settings.get(conn, "raw_retention_days"))
     if pruned:
         out(f"Cleaned up {pruned} old raw API pages.")
@@ -102,6 +117,178 @@ def sync_sources(
         out("Compacted the database file.")
     optimize(conn)  # a first sync takes tables from empty to full: plan for what's there now
     return results
+
+
+class _Stopped(Exception):
+    """Raised by a source thread's `out` once another source stopped the run. An
+    Exception, not a BaseException, so the source sync marks its run row failed."""
+
+
+def _sync_parallel(
+    path: Path,
+    profile_id: str,
+    targets: list[str],
+    *,
+    store: SecretStore,
+    out: Callable[[str], None],
+    client_factory: ClientFactory,
+    quick: bool,
+    sync_kwargs: dict[str, Any],
+) -> dict[str, bool]:
+    """Every source at once, each in its own thread with its own connection. The sources
+    spend most of their time waiting on the network, and their writes queue on the
+    lock (BEGIN IMMEDIATE and a long busy timeout), so Sync everything takes about as
+    long as the slowest source instead of all of them added up.
+
+    When anything goes wrong in one thread (a bug, or `out` raising because the desktop
+    worker was cancelled), the others stop at their next message. Every thread is
+    joined before the first error is raised again, so no connection is left open."""
+    stop = threading.Event()
+    errors: list[BaseException] = []
+    done: dict[str, bool] = {}
+    ended = {name: threading.Event() for name in targets}
+    # A thread whose start() raised may or may not come up later (Ctrl+C can land after
+    # the OS thread was asked for). Under `gate`, it either says it began, so I wait for
+    # it, or finds I gave up on it, and leaves before touching the database.
+    gate = threading.Lock()
+    began: set[str] = set()
+    abandoned: set[str] = set()
+
+    def thread_out(message: str) -> None:
+        if stop.is_set():
+            raise _Stopped("stopped because another source stopped the sync")
+        out(message)
+
+    def work(name: str) -> None:
+        try:
+            with gate:
+                if name in abandoned:
+                    return
+                began.add(name)
+            # Opened here, not on the caller's thread: a connection stays in its thread.
+            thread_conn = db.connect(path, setup=False, busy_timeout_ms=db.SYNC_BUSY_TIMEOUT_MS)
+            try:
+                done[name] = _sync_one(
+                    thread_conn,
+                    profile_id,
+                    name,
+                    store=store,
+                    out=thread_out,
+                    client_factory=client_factory,
+                    quick=quick,
+                    sync_kwargs=sync_kwargs,
+                )
+            finally:
+                thread_conn.close()
+        except _Stopped:
+            done[name] = False
+        except BaseException as exc:  # raised again on the caller's thread after the join
+            errors.append(exc)
+            stop.set()
+            done[name] = False
+        finally:
+            ended[name].set()
+
+    threads = {n: threading.Thread(target=work, args=(n,), name=f"sync-{n}") for n in targets}
+    starting: set[str] = set()  # start() was called
+    launched: set[str] = set()  # start() returned, or the thread said it began
+    interrupted: BaseException | None = None
+    # Ctrl+C reaches only this thread, at any line here, and start() itself can fail
+    # ("can't start new thread"). After either this goes round again, starting nothing
+    # more, until every source that started has stopped at its next message, so no thread
+    # writes after this returns. It waits on each thread's own Event, not on
+    # join(timeout): on Python 3.12 a join interrupted by Ctrl+C can mark a thread that
+    # is still running as finished.
+    while True:
+        try:
+            for name, thread in threads.items():
+                if name in starting or ended[name].is_set():
+                    continue
+                if stop.is_set():
+                    ended[name].set()  # never started: nothing to wait for
+                    continue
+                starting.add(name)
+                thread.start()
+                launched.add(name)
+            for name in starting - launched:  # start() raised
+                with gate:
+                    if name in began:
+                        launched.add(name)
+                    else:
+                        abandoned.add(name)
+                        ended[name].set()
+            for name, thread in threads.items():
+                while not ended[name].wait(0.2):
+                    pass
+                if name in launched:
+                    thread.join()  # only returning from work() is left
+            break
+        except BaseException as exc:
+            interrupted = interrupted or exc
+            stop.set()
+    if interrupted is not None:
+        raise interrupted
+    if errors:
+        raise errors[0]
+    return {name: done.get(name, False) for name in targets}
+
+
+def _database_file(conn: sqlite3.Connection) -> Path | None:
+    """The file behind a connection's main database, or None when it has no file (an
+    in-memory or temporary database, which other connections can't open)."""
+    for row in conn.execute("PRAGMA database_list"):
+        if row[1] == "main":
+            return Path(row[2]) if row[2] else None
+    return None
+
+
+def _sync_one(
+    conn: sqlite3.Connection,
+    profile_id: str,
+    name: str,
+    *,
+    store: SecretStore,
+    out: Callable[[str], None],
+    client_factory: ClientFactory,
+    quick: bool,
+    sync_kwargs: dict[str, Any],
+) -> bool:
+    """Sync one source. A missing key, a failed sign-in refresh, or a credential store
+    that can't be read gives a line and False instead of stopping the others."""
+    try:
+        if name == "hardcover":
+            tokens = hardcover_tokens(profile_id, store, client_factory, sync_kwargs.get("now"))
+            client = client_factory([tokens.access, tokens.refresh])
+            return hardcover.sync(conn, client, tokens.access, out).status == "success"
+        if name == "tmdb":
+            cfg = credentials.tmdb(conn, profile_id, store)
+            if not cfg.user_token or not cfg.account_id:
+                raise ConfigError("connect your TMDB account on the Settings page first.")
+            client = client_factory([cfg.read_token, cfg.user_token])
+            return tmdb.sync(conn, client, cfg, out=out, quick=quick).status == "success"
+        if name == "mal":
+            cfg = credentials.mal(conn, profile_id, store)
+            client = client_factory([cfg.client_id])
+            return mal.sync(conn, client, cfg, out=out).status == "success"
+        cfg = credentials.lastfm(conn, profile_id, store)
+        client = client_factory([cfg.api_key])
+        ok = lastfm.sync(conn, client, cfg, out=out, **sync_kwargs).status == "success"
+        if ok and not quick:
+            # Lengths for "about how many hours": the recaps still open first,
+            # then all time until enough plays have one.
+            clock = sync_kwargs.get("now")
+            now = datetime.fromtimestamp(clock(), timezone.utc) if clock else None
+            enrich.fetch_track_lengths(
+                conn, client, cfg, activity.length_spans(conn, now), out, now=now
+            )
+        return ok
+    except ConfigError as exc:
+        out(f"{SOURCE_LABELS[name]}: {exc}")
+    except ApiError as exc:  # only Hardcover's sign-in refresh gets here
+        out(f"{SOURCE_LABELS[name]}: {exc}")
+    except SecretStoreError as exc:  # the credential store failed: the others still run
+        out(f"{SOURCE_LABELS[name]}: {exc}")
+    return False
 
 
 def _connected(check: Callable[[str, SecretStore], bool], profile_id: str, store) -> bool:
@@ -143,7 +330,7 @@ def check_connection(
             client = client_factory([cfg.client_id])
             client.max_retries = 1
             client.get_json(
-                f"{mal.API_BASE}/users/{quote(cfg.username)}/animelist",
+                f"{mal.API_BASE}/users/{quote(cfg.username, safe='')}/animelist",
                 params={"limit": 1},
                 headers={"X-MAL-CLIENT-ID": cfg.client_id},
                 checker=mal.check_response,
@@ -167,6 +354,7 @@ def check_connection(
     return True, f"{label}: connected as {cfg.username}."
 
 
+@_patient
 def refresh_recommendations(
     conn: sqlite3.Connection,
     profile_id: str,
@@ -188,11 +376,31 @@ def refresh_recommendations(
     pool_cache = {}
 
     def compute(*kinds: str) -> dict[str, int]:
+        # Every list is built first, with no write lock held: fitting the models takes
+        # seconds on a large library, and a sync in another process would wait (or, with
+        # an ordinary open's short timeout, fail) on all of it. The calibrations found
+        # meanwhile wait in memory and are saved with the lists in one short write.
+        began = utc_now()
+        with selection.deferred_calibrations() as calibrations:
+            built = recommend.build_runs(conn, now, kinds, pool_cache=pool_cache)
         with transaction(conn):
-            result = recommend.compute_all(conn, now, kinds, pool_cache=pool_cache)
+            selection.write_calibrations(conn, calibrations)
+            # A recompute in another process (the CLI beside the app) may have saved a
+            # list after this build began, from newer data: saving this one would make
+            # the older list the latest.
+            fresh = []
+            for entry in built:
+                newer = conn.execute(
+                    "SELECT 1 FROM rec_runs WHERE kind = ? AND created_at > ?", (entry[0], began)
+                ).fetchone()
+                if newer is None:
+                    fresh.append(entry)
+                else:
+                    out(f"Recommendations: kept the newer {entry[0]} list saved meanwhile.")
+            recommend.save_runs(conn, fresh)
         if on_update is not None:
             on_update()
-        return result
+        return recommend.list_counts(conn)
 
     store = store or SecretStore()
     lastfm_cfg = None
@@ -202,6 +410,8 @@ def refresh_recommendations(
             mal_cfg = credentials.mal(conn, profile_id, store)
         except ConfigError:
             out("Recommendations: skipping MyAnimeList (no key or username).")
+        except SecretStoreError as exc:
+            out(f"Recommendations: skipping MyAnimeList ({exc}).")
         else:
             mal_client = client_factory([mal_cfg.client_id])
             enrich.enrich_mal(conn, mal_client, mal_cfg, out, now=now)
@@ -216,6 +426,11 @@ def refresh_recommendations(
                 compute("anime")
         try:
             lastfm_cfg = credentials.lastfm(conn, profile_id, store)
+        except ConfigError:
+            out("Recommendations: skipping Last.fm (no key or username).")
+        except SecretStoreError as exc:
+            out(f"Recommendations: skipping Last.fm ({exc}).")
+        else:
             enrich.enrich_lastfm(
                 conn,
                 client_factory([lastfm_cfg.api_key]),
@@ -224,21 +439,28 @@ def refresh_recommendations(
                 now=now,
                 seed_count=settings.get(conn, "rec_seed_artists"),
             )
-        except ConfigError:
-            out("Recommendations: skipping Last.fm (no key or username).")
-    if fetch and credentials.tmdb_connected(profile_id, store):
-        tmdb_cfg = credentials.tmdb(conn, profile_id, store)
-        tmdb.enrich_recommendations(
-            conn, client_factory([tmdb_cfg.read_token]), tmdb_cfg, out, now=now
-        )
-    if fetch and credentials.hardcover_connected(profile_id, store):
+        # A store that can't be read, or an account token left without its read token,
+        # skips that source: the other lists are still built from what's cached.
         try:
-            clock = (lambda: now.timestamp()) if now else None
-            tokens = hardcover_tokens(profile_id, store, client_factory, clock)
-            hardcover.enrich_recommendations(
-                conn, client_factory([tokens.access, tokens.refresh]), tokens.access, out, now=now
-            )
-        except (ConfigError, ApiError) as exc:
+            if credentials.tmdb_connected(profile_id, store):
+                tmdb_cfg = credentials.tmdb(conn, profile_id, store)
+                tmdb.enrich_recommendations(
+                    conn, client_factory([tmdb_cfg.read_token]), tmdb_cfg, out, now=now
+                )
+        except (ConfigError, SecretStoreError) as exc:
+            out(f"Recommendations: skipping TMDB ({exc}).")
+        try:
+            if credentials.hardcover_connected(profile_id, store):
+                clock = (lambda: now.timestamp()) if now else None
+                tokens = hardcover_tokens(profile_id, store, client_factory, clock)
+                hardcover.enrich_recommendations(
+                    conn,
+                    client_factory([tokens.access, tokens.refresh]),
+                    tokens.access,
+                    out,
+                    now=now,
+                )
+        except (ConfigError, ApiError, SecretStoreError) as exc:
             out(f"Recommendations: skipping Hardcover ({exc}).")
     counts = compute(*pending)
     if lastfm_cfg is not None:
@@ -278,6 +500,72 @@ def refresh_recommendations(
 
 _HARDCOVER_LOCKS: dict[str, threading.Lock] = {}
 _HARDCOVER_LOCKS_GUARD = threading.Lock()
+# How long a refresh waits for another process's refresh of the same profile. Longer
+# than a refresh takes (one request, with the client's retries).
+HARDCOVER_LOCK_WAIT_SECONDS = 120.0
+_LOCK_POLL_SECONDS = 0.05
+
+
+def hardcover_lock_path(profile_id: str, store: SecretStore) -> Path:
+    """The lock file beside the profile (profile ids are slugs, so safe as file names)."""
+    return Path(store.root) / f"{profile_id}.hardcover.lock"
+
+
+@contextmanager
+def _file_lock(path: Path, wait_seconds: float = HARDCOVER_LOCK_WAIT_SECONDS) -> Iterator[None]:
+    """Hold an OS lock on a file: msvcrt on Windows, flock elsewhere. Another process,
+    or another handle in this one, waits until it's released. The OS lets go of it
+    when the process ends, so a crash never leaves it held."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = open(path, "a+b")  # noqa: SIM115 (closed in the finally below)
+    try:
+        deadline = time.monotonic() + wait_seconds
+        while not _try_lock(handle):
+            if time.monotonic() >= deadline:
+                raise ConfigError(
+                    "another sign-in refresh is still running for this profile; "
+                    "try again in a minute."
+                )
+            time.sleep(_LOCK_POLL_SECONDS)
+        try:
+            yield
+        finally:
+            _unlock(handle)
+    finally:
+        handle.close()
+
+
+def _try_lock(handle) -> bool:
+    if sys.platform == "win32":
+        import msvcrt
+
+        handle.seek(0)
+        try:
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError:
+            return False
+        return True
+    import fcntl
+
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return False
+    return True
+
+
+def _unlock(handle) -> None:
+    if sys.platform == "win32":
+        import msvcrt
+
+        handle.seek(0)
+        with contextlib.suppress(OSError):
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        return
+    import fcntl
+
+    with contextlib.suppress(OSError):
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
 def hardcover_tokens(
@@ -291,12 +579,18 @@ def hardcover_tokens(
     now = datetime.fromtimestamp(clock(), timezone.utc) if clock else datetime.now(timezone.utc)
     # One refresh at a time per profile, reading the tokens inside the lock: a second
     # caller then gets the pair the first one saved instead of using the dead token again.
+    # The thread lock covers this process (the app syncs and refreshes on several
+    # threads); the lock file covers another process, the CLI next to the app.
     with _HARDCOVER_LOCKS_GUARD:
         lock = _HARDCOVER_LOCKS.setdefault(profile_id, threading.Lock())
     with lock:
         tokens = credentials.hardcover(profile_id, store)
-        if tokens.due(now):
-            client = client_factory([tokens.access, tokens.refresh])
-            tokens = hardcover_auth.refresh(client, tokens.refresh, now)
-            credentials.save_hardcover(profile_id, store, tokens)
+        if not tokens.due(now):
+            return tokens
+        with _file_lock(hardcover_lock_path(profile_id, store)):
+            tokens = credentials.hardcover(profile_id, store)  # another process may have
+            if tokens.due(now):
+                client = client_factory([tokens.access, tokens.refresh])
+                tokens = hardcover_auth.refresh(client, tokens.refresh, now)
+                credentials.save_hardcover(profile_id, store, tokens)
     return tokens

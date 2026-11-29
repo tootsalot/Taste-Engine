@@ -2,7 +2,7 @@
 
 import pytest
 
-from taste import credentials, settings
+from taste import credentials, db, profiles, settings
 from taste.desktop.context import AppContext
 from taste.desktop.main_window import PAGES, MainWindow
 from taste.http_client import HttpClient
@@ -91,6 +91,7 @@ def test_saving_a_row_keeps_the_username_and_the_key(window, qtbot):
     card.usernames["mal"].setText("example_user")
     card.key_inputs["MAL_CLIENT_ID"].setText(MAL_KEY)
     card.save_source("mal")
+    qtbot.waitUntil(window.ctx.writes.idle, timeout=15000)
     conn = window.ctx.connect("me")
     assert settings.get(conn, "mal_username") == "example_user"
     conn.close()
@@ -104,6 +105,29 @@ def test_saving_a_row_keeps_the_username_and_the_key(window, qtbot):
     assert row.save.isHidden()  # everything typed is saved
     # The Dashboard's menu follows at once.
     assert [a.text() for a in window.dashboard.sync_menu.actions()][3:] == ["MyAnimeList"]
+
+
+def test_a_failed_username_write_still_says_the_key_was_saved(window, qtbot):
+    window.new_profile(("me", "Me"))
+    shown(window, qtbot)
+    card = window.settings.sources
+    card.usernames["mal"].setText("example_user")
+    card.key_inputs["MAL_CLIENT_ID"].setText(MAL_KEY)
+    window.ctx.writes.busy_timeout_ms = 100
+    holder = db.connect(profiles.db_path("me"), setup=False)
+    holder.execute("BEGIN IMMEDIATE")  # a sync holding the database
+    try:
+        card.save_source("mal")
+        qtbot.waitUntil(window.ctx.writes.idle, timeout=15000)
+    finally:
+        holder.execute("COMMIT")
+        holder.close()
+    assert window.ctx.store.get("me", "MAL_CLIENT_ID") == MAL_KEY
+    text = card.message.text()
+    assert text.startswith("Saved your MyAnimeList client ID. Your username wasn't saved.")
+    assert "busy" in text  # and why
+    assert card.message.property("role") == "error"
+    assert card.usernames["mal"].text() == "example_user"  # still typed, to save again
 
 
 def test_every_row_lines_up(window, qtbot):
@@ -196,3 +220,58 @@ def test_a_tmdb_sign_in_saves_to_the_profile_that_started_it(window, qtbot):
     store = window.ctx.store
     assert not credentials.tmdb_connected("beta", store)
     assert store.get("beta", "TMDB_USER_TOKEN") is None
+
+
+# -- audit fixes, 2026-11-27 ---------------------------------------------------
+
+
+def test_a_tmdb_sign_in_for_a_deleted_profile_saves_nothing(window, qtbot):
+    window.new_profile(("alpha", "Alpha"))
+    shown(window, qtbot)
+    card = window.settings.sources
+    card.key_inputs["TMDB_READ_TOKEN"].setText(READ_TOKEN)
+    card.save_source("tmdb")
+
+    def approve(url):
+        window.ctx.forget("alpha")
+        profiles.db_path("alpha").unlink()  # the CLI deleted it while TMDB was open
+        return True
+
+    card.connect_tmdb(approve=approve)
+    qtbot.waitUntil(lambda: card.tmdb_worker is not None and card.tmdb_worker.isFinished())
+    qtbot.wait(100)
+    assert window.ctx.store.get("alpha", "TMDB_USER_TOKEN") is None
+
+
+def test_a_key_store_failure_while_connecting_tmdb_says_so(window, qtbot, monkeypatch):
+    from taste.secrets_store import SecretStoreError
+
+    window.new_profile(("me", "Me"))
+    shown(window, qtbot)
+    card = window.settings.sources
+    card.key_inputs["TMDB_READ_TOKEN"].setText(READ_TOKEN)
+    card.save_source("tmdb")
+
+    def refuse(*args, **kwargs):
+        raise SecretStoreError("Couldn't save the key in Windows Credential Manager.")
+
+    card.connect_tmdb(
+        approve=lambda url: monkeypatch.setattr(window.ctx.store, "set", refuse) or True
+    )
+    qtbot.waitUntil(lambda: "Credential Manager" in card.message.text(), timeout=15000)
+    assert card.message.property("role") == "error"
+    monkeypatch.setattr(window.ctx.store, "get", refuse)
+    assert card.disconnect_tmdb() is None
+    assert "Credential Manager" in card.message.text()
+    assert card.disconnect_hardcover() is None
+
+
+def test_a_connection_test_reports_only_on_its_own_profile(window, qtbot):
+    set_up_profile(window)
+    card = window.settings.sources
+    worker = card.test_connection("mal")
+    card.profile_id = "someone-else"  # switched before the answer came
+    with qtbot.waitSignal(worker.done, timeout=5000):
+        pass
+    qtbot.wait(50)
+    assert "connected as" not in card.message.text()

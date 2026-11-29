@@ -123,6 +123,42 @@ def check_delete_all_data() -> None:
             fail(f"--delete-all-data exited with {result.returncode} and {left}")
 
 
+def check_backup_folder_flag() -> None:
+    """The flag the installer runs after its Backups page: --set-backup-folder records the
+    folder, a later --delete-all-data leaves every backup alone, and --delete-backups (the
+    uninstaller's separate box) removes only the backup files the app made."""
+    with tempfile.TemporaryDirectory() as tmp:
+        data = Path(tmp) / "data"
+        mine = Path(tmp) / "my backups"
+        mine.mkdir()
+        (mine / "keep.txt").write_text("a backup would be here", encoding="utf-8")
+        env = {**os.environ, "TASTE_DATA_DIR": str(data)}
+        result = subprocess.run([str(EXE), "--set-backup-folder", str(mine)], env=env, timeout=120)
+        state = data / "ui_state.json"
+        text = state.read_text(encoding="utf-8") if state.is_file() else ""
+        if result.returncode != 0 or '"backup_folder_chosen": true' not in text:
+            fail(f"--set-backup-folder exited with {result.returncode} and wrote {text!r}")
+        if not (data / "backup_folder.txt").is_file():
+            fail("--set-backup-folder didn't leave the note the uninstaller reads")
+        subprocess.run([str(EXE), "--delete-all-data"], env=env, timeout=120)
+        if (data / "ui_state.json").exists() or (data / "backup_folder.txt").exists():
+            fail("--delete-all-data left the app's own files")
+        if not (mine / "keep.txt").is_file():
+            fail("--delete-all-data deleted a backup folder the person chose")
+        # The uninstaller's "Also delete my backups": only the files the app made.
+        (mine / "me").mkdir()
+        made = mine / "me" / "backup-20261128-120000.tasteprofile"
+        made.write_bytes(b"a backup")
+        result = subprocess.run([str(EXE), "--delete-backups", str(mine)], env=env, timeout=120)
+        if result.returncode != 0 or made.exists() or not (mine / "keep.txt").is_file():
+            fail("--delete-backups left a backup or deleted a file that isn't one")
+        inside = subprocess.run(
+            [str(EXE), "--set-backup-folder", str(data / "elsewhere")], env=env, timeout=120
+        )
+        if inside.returncode == 0:
+            fail("--set-backup-folder accepted a folder inside the data folder")
+
+
 def app_is_open() -> bool:
     """Whether the mutex the app holds while open exists (what the uninstaller checks)."""
     import ctypes
@@ -174,7 +210,11 @@ def main() -> None:
     check_installed(version)
     build_release.smoke_test(EXE, version)
     check_delete_all_data()
-    step("installed, smoke test passed, --delete-all-data works")
+    check_backup_folder_flag()
+    state = DATA_DIR / "ui_state.json"
+    if state.is_file() and "backup_folder_chosen" in state.read_text(encoding="utf-8"):
+        fail("a silent install recorded a backup folder answer")
+    step("installed, smoke test passed, --delete-all-data and --set-backup-folder work")
 
     stale = INSTALL_DIR / "_internal" / "left-by-an-older-version.txt"
     stale.write_text("stale", encoding="utf-8")

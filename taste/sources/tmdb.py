@@ -27,9 +27,19 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from taste import core, local_time, raw
-from taste.db import TIMESTAMP_FORMAT, iso_to_utc, transaction, utc_now, utc_to_unix
+from taste.db import TIMESTAMP_FORMAT, transaction, utc_now, utc_to_unix
 from taste.http_client import RETRYABLE_HTTP_STATUSES, ApiError, HttpClient
 from taste.raw import store_page
+from taste.sources.coerce import (
+    RowGuard,
+    as_float,
+    opt_float,
+    opt_id,
+    opt_int,
+    opt_str,
+    opt_utc,
+    say_skipped,
+)
 from taste.sync_log import SyncRun
 
 SOURCE = "tmdb"
@@ -47,8 +57,17 @@ MEDIA = {"movie": "film", "tv": "tv_show"}
 ID_TYPES = {"movie": "tmdb_movie_id", "tv": "tmdb_tv_id"}
 LISTS = {"watchlist": "watchlist", "favorites": "favorite"}
 REFRESH_DAYS = 30
+# My details were all fetched on the same day, so they all went stale on the same day and one
+# sync asked for hundreds of them. A full sync refreshes at most this many stale titles, oldest
+# first, so the refresh spreads over several syncs. New titles and ones never asked for
+# keywords are always fetched and don't count against it.
+REFRESH_BATCH = 60
 MAX_PAGES = 200  # a safety stop; 20 results a page
 MAX_KEYWORDS = 64
+# The client's default spacing of 0.3 s between requests was the bottleneck of a TMDB
+# sync, and TMDB's own limit is far above that, so I space them 0.05 s apart. A 429
+# still backs off: Retry-After and the retry delays don't depend on this spacing.
+MIN_INTERVAL = 0.05
 
 
 @dataclass(frozen=True)
@@ -83,8 +102,8 @@ def bearer(token: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}", "Accept": "application/json"}
 
 
-def poster_url(path: str | None) -> str | None:
-    return f"{IMAGE_BASE}{path}" if path and path.startswith("/") else None
+def poster_url(path: Any) -> str | None:
+    return f"{IMAGE_BASE}{path}" if isinstance(path, str) and path.startswith("/") else None
 
 
 # ---------------------------------------------------------------------------
@@ -100,7 +119,7 @@ def check_token(client: HttpClient, read_token: str) -> None:
 def approve_url(token: str) -> str:
     """The page where I approve a request token. The token is TMDB's own text, so it's
     encoded: whatever it holds stays one query value on TMDB's site (2.5)."""
-    return APPROVE_URL.format(urllib.parse.quote(token, safe=""))
+    return APPROVE_URL.format(urllib.parse.quote(str(token), safe=""))
 
 
 def request_token(client: HttpClient, read_token: str) -> str:
@@ -109,8 +128,8 @@ def request_token(client: HttpClient, read_token: str) -> str:
         "POST", f"{API}/4/auth/request_token", body={}, headers=bearer(read_token),
         checker=check_response,
     )  # fmt: skip
-    token = response.data.get("request_token")
-    if not token:
+    token = response.data.get("request_token") if isinstance(response.data, dict) else None
+    if not token or not isinstance(token, str):
         raise ApiError("TMDB sent no request token", retryable=False)
     return token
 
@@ -155,15 +174,18 @@ def _pages(
     run: SyncRun,
     path: str,
     out: Callable[[str], None],
+    skipped: list[str] | None = None,
 ) -> tuple[list[tuple[int, dict[str, Any]]], int]:
     """Every page of one account list, each stored raw: ([(raw page id, result)], the
-    list's total_pages). Pages past MAX_PAGES aren't read."""
+    list's total_pages). Pages past MAX_PAGES aren't read. A result whose id isn't a
+    number is left out and noted in `skipped`."""
     found: list[tuple[int, dict[str, Any]]] = []
     page, total = 1, 1
+    account = urllib.parse.quote(str(cfg.account_id), safe="")
     while page <= min(total, MAX_PAGES):
         params = {"page": page}
         response = client.get_json(
-            f"{API}/4/account/{cfg.account_id}/{path}",
+            f"{API}/4/account/{account}/{path}",
             params=params,
             headers=bearer(cfg.user_token),
             checker=check_response,
@@ -187,7 +209,14 @@ def _pages(
             )
             run.pages_fetched += 1
             run.save()
-        found += [(raw_id, r) for r in results if isinstance(r, dict) and "id" in r]
+        for result in results:
+            if not isinstance(result, dict) or "id" not in result:
+                continue
+            if opt_id(result["id"]) is None:
+                if skipped is not None:
+                    skipped.append("id")
+                continue
+            found.append((raw_id, result))
         out(f"TMDB: {path.replace('/', ' ')}, page {page} of {max(total, 1)}")
         page += 1
     return found, total
@@ -224,15 +253,18 @@ def _read_list(
     TMDB pages by offset, like MAL (see mal._confirm_missing): a removal between two page
     requests shifts the list and can leave an entry on neither page. When a read of
     several pages misses entries that were on the list, the list is read again, and the
-    missing entries it does find are kept."""
-    found, total = _pages(conn, client, cfg, run, path, out)
+    missing entries it does find are kept. A list with an entry that couldn't be read
+    isn't whole either: that entry is still on it."""
+    skipped: list[str] = []
+    found, total = _pages(conn, client, cfg, run, path, out, skipped)
     if 1 < total <= MAX_PAGES:
         missing = _listed(conn, path) - {item["id"] for _, item in found}
         if missing:
             out(f"TMDB: {len(missing)} entries weren't in that read; reading it again")
-            again, total = _pages(conn, client, cfg, run, path, out)
+            again, total = _pages(conn, client, cfg, run, path, out, skipped)
             found += [(raw_id, item) for raw_id, item in again if item["id"] in missing]
-    return found, total <= MAX_PAGES
+    say_skipped("TMDB", f"entries of {path.replace('/', ' ')}", skipped, out)
+    return found, total <= MAX_PAGES and not skipped
 
 
 def sync(
@@ -245,6 +277,7 @@ def sync(
     quick: bool = False,
 ) -> SyncResult:
     """Ratings and lists, then details: all that are due, or only new titles when `quick`."""
+    client.min_interval = min(client.min_interval, MIN_INTERVAL)
     run = SyncRun(conn, SOURCE, "full")
     stamp = utc_now()
     try:
@@ -257,20 +290,32 @@ def sync(
         rated = {kind: reads[f"{kind}/rated"][0] for kind in MEDIA}
         lists = {(kind, name): reads[f"{kind}/{name}"][0] for kind in MEDIA for name in LISTS}
         with transaction(conn):
+            # A rating or entry that can't be read is skipped, and its list then loses
+            # nothing this time: the skipped one is still on it.
+            loaded: list[tuple[str, int]] = []
             for kind, rows in rated.items():
+                guard = RowGuard(conn)
                 for raw_id, item in rows:
-                    run.rows_fetched += 1
-                    run.rows_inserted += _upsert_rating(conn, kind, item, run.run_id, raw_id, stamp)
+                    with guard.row():
+                        new = _upsert_rating(conn, kind, item, run.run_id, raw_id, stamp)
+                        run.rows_fetched += 1
+                        run.rows_inserted += new
+                        loaded.append((kind, item["id"]))
+                guard.report("TMDB", f"{kind} ratings", out)
+                if guard.skipped:
+                    complete.discard(f"{kind}/rated")
             for (kind, name), rows in lists.items():
+                guard = RowGuard(conn)
                 for _, item in rows:
-                    _upsert_list(conn, kind, name, item, run.run_id)
+                    with guard.row():
+                        _upsert_list(conn, kind, name, item, run.run_id)
+                        loaded.append((kind, item["id"]))
+                guard.report("TMDB", f"entries of {kind} {name}", out)
+                if guard.skipped:
+                    complete.discard(f"{kind}/{name}")
             removed = _apply_removals(conn, run.run_id, stamp, complete)
-            for kind, rows in rated.items():
-                for _, item in rows:
-                    _load_core(conn, kind, int(item["id"]))
-            for (kind, _), rows in lists.items():
-                for _, item in rows:
-                    _load_core(conn, kind, int(item["id"]))
+            for kind, tmdb_id in loaded:
+                _load_core(conn, kind, tmdb_id)
             local_time.refresh(conn)
             run.save()
         ids = _detail_ids(conn, now or datetime.now(timezone.utc), new_only=True) if quick else None
@@ -290,24 +335,30 @@ def sync(
 
 
 def _title(item: dict[str, Any]) -> str:
-    return item.get("title") or item.get("name") or f"TMDB #{item.get('id')}"
+    return opt_str(item.get("title")) or opt_str(item.get("name")) or f"TMDB #{item.get('id')}"
 
 
 def _upsert_rating(
     conn: sqlite3.Connection, kind: str, item: dict, run_id: int, raw_id: int, now: str
 ) -> int:
     """Returns 1 for a rating seen for the first time."""
-    account = item.get("account_rating") or {}
+    account = item.get("account_rating")
+    account = account if isinstance(account, dict) else {}
     value = account.get("value", item.get("rating"))
     if value is None:
         return 0
+    rating = as_float(value, "rating")
     created = account.get("created_at")
-    rated_at = iso_to_utc(created) if created else None
+    # A date that can't be read still keeps the rating (skipping it held back every
+    # removal from the list): with the date it had before, or none.
+    rated_at = opt_utc(created) if created else None
     existing = conn.execute(
-        "SELECT 1 FROM stg_tmdb_account_ratings WHERE media_type = ? AND tmdb_id = ? "
+        "SELECT rated_at FROM stg_tmdb_account_ratings WHERE media_type = ? AND tmdb_id = ? "
         "AND season = 0 AND episode = 0",
         (kind, item["id"]),
     ).fetchone()
+    if created and rated_at is None and existing:
+        rated_at = existing[0]
     conn.execute(
         "INSERT INTO stg_tmdb_account_ratings (media_type, tmdb_id, season, episode, title, "
         "rating, rated_at, first_seen_at, last_seen_run_id, last_raw_page_id) "
@@ -316,7 +367,7 @@ def _upsert_rating(
         "title = excluded.title, rating = excluded.rating, rated_at = excluded.rated_at, "
         "last_seen_run_id = excluded.last_seen_run_id, "
         "last_raw_page_id = excluded.last_raw_page_id, removed_at = NULL",
-        (kind, item["id"], _title(item), float(value), rated_at, now, run_id, raw_id),
+        (kind, item["id"], _title(item), rating, rated_at, now, run_id, raw_id),
     )
     # Until details arrive, what the list said about the title is enough for core.
     _seed_details(conn, kind, item, raw_id)
@@ -344,12 +395,12 @@ def _seed_details(conn: sqlite3.Connection, kind: str, item: dict, raw_id: int |
             (
                 item["id"],
                 _title(item),
-                item.get("original_title"),
-                item.get("release_date") or None,
-                item.get("vote_average"),
-                item.get("vote_count"),
-                item.get("poster_path"),
-                item.get("original_language"),
+                opt_str(item.get("original_title")),
+                opt_str(item.get("release_date")) or None,
+                opt_float(item.get("vote_average")),
+                opt_int(item.get("vote_count")),
+                opt_str(item.get("poster_path")),
+                opt_str(item.get("original_language")),
                 raw_id,
             ),
         )
@@ -362,11 +413,11 @@ def _seed_details(conn: sqlite3.Connection, kind: str, item: dict, raw_id: int |
             (
                 item["id"],
                 _title(item),
-                item.get("original_name"),
-                item.get("first_air_date") or None,
-                item.get("vote_average"),
-                item.get("vote_count"),
-                item.get("poster_path"),
+                opt_str(item.get("original_name")),
+                opt_str(item.get("first_air_date")) or None,
+                opt_float(item.get("vote_average")),
+                opt_int(item.get("vote_count")),
+                opt_str(item.get("poster_path")),
                 *_origin(item),
                 raw_id,
             ),
@@ -427,14 +478,19 @@ def _apply_removals(conn: sqlite3.Connection, run_id: int, now: str, complete: s
 
 
 def _detail_ids(
-    conn: sqlite3.Connection, now: datetime, account_only: bool = True, new_only: bool = False
+    conn: sqlite3.Connection,
+    now: datetime,
+    account_only: bool = True,
+    new_only: bool = False,
+    batch: bool = False,
 ) -> list[tuple[str, int]]:
     """Titles with missing keywords, missing details, or details older than REFRESH_DAYS.
 
     `account_only`: just what's on my account (rated, watchlist, favorites). Suggestion
     candidates are known from lists too, and a sync must not fetch them all; the
     recommendations refresh fetches the strongest ones. `new_only` (a quick sync): only
-    titles whose details were never fetched.
+    titles whose details were never fetched. `batch` (a full sync): of the titles that are only
+    stale, the REFRESH_BATCH oldest; never-fetched and keywordless ones are all included.
     """
     due = "fetched_at = ?" if new_only else "(fetched_at < ? OR keywords_json IS NULL)"
     cutoff = (now - timedelta(days=REFRESH_DAYS)).strftime(TIMESTAMP_FORMAT)
@@ -446,6 +502,7 @@ def _detail_ids(
         else ""
     )
     found = []
+    stale: list[tuple[str, str, int]] = []  # (fetched_at, kind, tmdb_id)
     for kind, table in (("movie", "stg_tmdb_movies"), ("tv", "stg_tmdb_tv")):
         first = "" if new_only else cutoff  # list-seeded rows have fetched_at ''
         params = (first, kind, kind) if account_only else (first,)
@@ -454,14 +511,19 @@ def _detail_ids(
             " AND tmdb_id NOT IN (SELECT tmdb_id FROM stg_tmdb_fetches WHERE method = ? "
             "AND fetched_at >= ?)"
         )
-        found += [
-            (kind, r[0])
-            for r in conn.execute(
-                f"SELECT tmdb_id FROM {table} WHERE {due}{mine}{gone} ORDER BY tmdb_id",
-                (*params, f"gone_{kind}", cutoff),
-            )
-        ]
-    return found
+        for r in conn.execute(
+            f"SELECT tmdb_id, fetched_at, keywords_json IS NULL FROM {table} "
+            f"WHERE {due}{mine}{gone} ORDER BY tmdb_id",
+            (*params, f"gone_{kind}", cutoff),
+        ):
+            if type(r[0]) is not int:
+                continue  # never put in a URL: stored before ids were checked
+            if batch and r[1] != "" and not r[2]:
+                stale.append((r[1], kind, r[0]))
+            else:
+                found.append((kind, r[0]))
+    stale.sort(key=lambda t: (t[0], t[2]))
+    return found + [(kind, tmdb_id) for _, kind, tmdb_id in stale[:REFRESH_BATCH]]
 
 
 def fetch_details(
@@ -475,8 +537,12 @@ def fetch_details(
     ids: list[tuple[str, int]] | None = None,
 ) -> int:
     now = now or datetime.now(timezone.utc)
-    todo = ids if ids is not None else _detail_ids(conn, now)
+    todo = ids if ids is not None else _detail_ids(conn, now, batch=True)
+    skipped: list[str] = []
     for i, (kind, tmdb_id) in enumerate(todo, 1):
+        if opt_id(tmdb_id) is None or kind not in MEDIA:
+            skipped.append("id")
+            continue
         params = {"append_to_response": "credits,keywords" if kind == "movie" else "keywords"}
         try:
             response = client.get_json(
@@ -494,6 +560,10 @@ def fetch_details(
                 )
                 continue
             raise
+        data = response.data
+        if not isinstance(data, dict) or opt_id(data.get("id")) != tmdb_id:
+            skipped.append("id")  # an answer about some other title, or none
+            continue
         with transaction(conn):
             raw_id = store_page(
                 conn,
@@ -516,11 +586,12 @@ def fetch_details(
             run.save()
         if i % 10 == 0 or i == len(todo):
             out(f"TMDB: details, {i} of {len(todo)}")
+    say_skipped("TMDB", "details", skipped, out)
     return len(todo)
 
 
 def _keyword_names(data: dict[str, Any], kind: str) -> list[str] | None:
-    """Bound untrusted keyword names; missing data stays distinct from an empty answer.
+    """Bound untrusted keyword names; None when the answer has no keyword data at all.
 
     TMDB's published response examples use keywords.keywords for films and
     keywords.results for TV. Appending keeps that subrequest's response shape.
@@ -549,15 +620,23 @@ def _keyword_names(data: dict[str, Any], kind: str) -> list[str] | None:
 def save_details(
     conn: sqlite3.Connection, kind: str, data: dict[str, Any], raw_id: int | None, fetched_at: str
 ) -> None:
-    genres = json.dumps([g.get("name") for g in data.get("genres") or []], ensure_ascii=False)
+    genres = json.dumps(
+        [name for g in _dicts(data.get("genres")) if (name := opt_str(g.get("name")))],
+        ensure_ascii=False,
+    )  # a genre with no name is left out, not stored as null
     names = _keyword_names(data, kind)
-    keywords = json.dumps(names, ensure_ascii=False) if names is not None else None
+    # Every details request appends keywords. An answer without them is recorded as none
+    # ("[]"), keeping keywords already stored: left NULL, the title was fetched again on
+    # every sync. NULL now only means never asked (rows from before keywords were read).
+    missing = names is None
+    keywords = "[]" if missing else json.dumps(names, ensure_ascii=False)
     if kind == "movie":
-        crew = (data.get("credits") or {}).get("crew") or []
+        credits = data.get("credits")
+        crew = _dicts(credits.get("crew")) if isinstance(credits, dict) else []
         directors = [
-            {"id": c.get("id"), "name": c.get("name")}
+            {"id": opt_id(c.get("id")), "name": c.get("name")}
             for c in crew
-            if c.get("job") == "Director" and c.get("name")
+            if c.get("job") == "Director" and opt_str(c.get("name"))
         ]
         conn.execute(
             "INSERT INTO stg_tmdb_movies (tmdb_id, title, original_title, release_date, runtime, "
@@ -572,30 +651,36 @@ def save_details(
             "genres_json = excluded.genres_json, directors_json = excluded.directors_json, "
             "raw_page_id = excluded.raw_page_id, fetched_at = excluded.fetched_at, "
             "overview = excluded.overview, popularity = excluded.popularity, "
-            "keywords_json = COALESCE(excluded.keywords_json, stg_tmdb_movies.keywords_json)",
+            "keywords_json = CASE WHEN ? = 1 THEN COALESCE(stg_tmdb_movies.keywords_json, '[]') "
+            "ELSE excluded.keywords_json END",
             (
                 data["id"],
                 _title(data),
-                data.get("original_title"),
-                data.get("release_date") or None,
-                data.get("runtime") or None,
-                data.get("vote_average"),
-                data.get("vote_count"),
-                data.get("poster_path"),
-                data.get("original_language"),
-                data.get("imdb_id") or None,
+                opt_str(data.get("original_title")),
+                opt_str(data.get("release_date")) or None,
+                opt_int(data.get("runtime")) or None,
+                opt_float(data.get("vote_average")),
+                opt_int(data.get("vote_count")),
+                opt_str(data.get("poster_path")),
+                opt_str(data.get("original_language")),
+                opt_str(data.get("imdb_id")) or None,
                 genres,
                 json.dumps(directors, ensure_ascii=False),
                 raw_id,
                 fetched_at,
-                (data.get("overview") or "").strip() or None,
-                data.get("popularity"),
+                (opt_str(data.get("overview")) or "").strip() or None,
+                opt_float(data.get("popularity")),
                 keywords,
+                int(missing),
             ),
         )
         return
-    run_time = data.get("episode_run_time") or []
-    creators = [{"id": c.get("id"), "name": c.get("name")} for c in data.get("created_by") or []]
+    run_time = data.get("episode_run_time")
+    run_time = run_time if isinstance(run_time, list) else []
+    creators = [
+        {"id": opt_id(c.get("id")), "name": opt_str(c.get("name"))}
+        for c in _dicts(data.get("created_by"))
+    ]
     conn.execute(
         "INSERT INTO stg_tmdb_tv (tmdb_id, name, original_name, first_air_date, last_air_date, "
         "status, seasons, episodes, episode_run_time, vote_average, vote_count, poster_path, "
@@ -614,28 +699,32 @@ def save_details(
         "origin_country_json = excluded.origin_country_json, "
         "raw_page_id = excluded.raw_page_id, "
         "fetched_at = excluded.fetched_at, "
-        "keywords_json = COALESCE(excluded.keywords_json, stg_tmdb_tv.keywords_json)",
+        "keywords_json = CASE WHEN ? = 1 THEN COALESCE(stg_tmdb_tv.keywords_json, '[]') "
+        "ELSE excluded.keywords_json END",
         (
             data["id"],
             _title(data),
-            data.get("original_name"),
-            data.get("first_air_date") or None,
-            data.get("last_air_date") or None,
-            data.get("status"),
-            data.get("number_of_seasons"),
-            data.get("number_of_episodes"),
-            run_time[0] if run_time else None,
-            data.get("vote_average"),
-            data.get("vote_count"),
-            data.get("poster_path"),
-            json.dumps([n.get("name") for n in data.get("networks") or []], ensure_ascii=False),
+            opt_str(data.get("original_name")),
+            opt_str(data.get("first_air_date")) or None,
+            opt_str(data.get("last_air_date")) or None,
+            opt_str(data.get("status")),
+            opt_int(data.get("number_of_seasons")),
+            opt_int(data.get("number_of_episodes")),
+            opt_int(run_time[0]) if run_time else None,
+            opt_float(data.get("vote_average")),
+            opt_int(data.get("vote_count")),
+            opt_str(data.get("poster_path")),
+            json.dumps(
+                [opt_str(n.get("name")) for n in _dicts(data.get("networks"))], ensure_ascii=False
+            ),  # fmt: skip
             genres,
             json.dumps(creators, ensure_ascii=False),
             raw_id,
             fetched_at,
-            (data.get("overview") or "").strip() or None,
+            (opt_str(data.get("overview")) or "").strip() or None,
             *_origin(data),
             keywords,
+            int(missing),
         ),
     )
 
@@ -645,11 +734,17 @@ def save_details(
 # ---------------------------------------------------------------------------
 
 
+def _dicts(value: Any) -> list[dict[str, Any]]:
+    """The objects in a list TMDB sent; anything else in it (or no list) is left out."""
+    return [v for v in value if isinstance(v, dict)] if isinstance(value, list) else []
+
+
 def _origin(data: dict[str, Any]) -> tuple[str, str]:
     """A show's original language and countries of origin, '' and '[]' when TMDB has
     none (so a stored row reads as checked, not as unknown)."""
-    countries = [c for c in data.get("origin_country") or [] if isinstance(c, str)]
-    return data.get("original_language") or "", json.dumps(countries)
+    listed = data.get("origin_country")
+    countries = [c for c in listed if isinstance(c, str)] if isinstance(listed, list) else []
+    return opt_str(data.get("original_language")) or "", json.dumps(countries)
 
 
 def backfill_origins(conn: sqlite3.Connection) -> int:
@@ -857,6 +952,7 @@ def recommendation_seeds(conn: sqlite3.Connection, kind: str = "movie") -> list[
             "AND removed_at IS NULL AND rating > ? ORDER BY rating DESC, tmdb_id",
             (kind, mean),
         )
+        if type(r[0]) is int  # never put in a URL: stored before ids were checked
     ]
 
 
@@ -882,7 +978,7 @@ def candidate_support(conn: sqlite3.Connection, kind: str = "movie") -> dict[int
         "WHERE a.removed_at IS NULL AND a.rating > ?",
         (kind, mean),
     ):
-        if rec_id not in rated:
+        if type(rec_id) is int and rec_id not in rated:
             support[rec_id] = support.get(rec_id, 0.0) + (rating - mean) / (1 + position / 10)
     return support
 
@@ -896,6 +992,7 @@ def enrich_recommendations(
     now: datetime | None = None,
 ) -> int:
     """Cache film and TV recommendation lists and fetch the strongest 120 of each."""
+    client.min_interval = min(client.min_interval, MIN_INTERVAL)
     with transaction(conn):
         backfill_overviews(conn)
     return sum(
@@ -950,8 +1047,9 @@ def _enrich_recommendations(
                     payload=response.data,
                 )
                 conn.execute(f"DELETE FROM {table} WHERE tmdb_id = ?", (tmdb_id,))
-                for position, item in enumerate(response.data.get("results") or []):
-                    if not isinstance(item, dict) or "id" not in item:
+                results = response.data.get("results") if isinstance(response.data, dict) else []
+                for position, item in enumerate(results if isinstance(results, list) else []):
+                    if not isinstance(item, dict) or opt_id(item.get("id")) is None:
                         continue
                     columns = "tmdb_id, recommended_id, recommended_title, position"
                     values = (tmdb_id, item["id"], _title(item), position)

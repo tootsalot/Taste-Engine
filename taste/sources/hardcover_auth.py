@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import http.server
 import secrets
+import socket
 import threading
 import time
 import urllib.parse
@@ -15,6 +17,7 @@ from typing import Any
 
 from taste.db import TIMESTAMP_FORMAT
 from taste.http_client import ApiError, HttpClient
+from taste.sources.coerce import opt_float, opt_str
 from taste.sources.hardcover import USER_AGENT
 
 CLIENT_ID = "6123fb51-3e7a-43c1-8e4d-4655b97cde2e"  # public: a desktop app can't keep a secret
@@ -25,6 +28,8 @@ ISSUER = "https://api.hardcover.app"
 SCOPES = "read:me:content read:library read:catalog:data"  # read only; nothing is ever changed
 REFRESH_EARLY = timedelta(hours=12)  # refresh a token this long before it runs out
 SIGN_IN_SECONDS = 300  # how long the app waits for the browser to come back
+DEFAULT_EXPIRES = timedelta(days=7)  # when a token answer doesn't say
+MAX_EXPIRES = timedelta(days=365)  # a longer one is read as this, so the date always holds
 
 
 class SignInError(RuntimeError):
@@ -69,6 +74,9 @@ REFUSED_PAGE = "Not signed in. You can close this tab; Taste Engine didn't get a
 
 
 CALLBACK_READ_SECONDS = 3  # how long the listener waits for a request's first bytes
+# How long one connection may take in all. A request sent a byte at a time never waited
+# 3 s for any one read, so it held the listener (and Stop) for as long as it went on.
+CALLBACK_REQUEST_SECONDS = 10
 
 
 class _Handler(http.server.BaseHTTPRequestHandler):
@@ -77,6 +85,22 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     # nothing (a browser's spare preconnect socket, or any local program) used to hold it
     # for good, so the real redirect never got an answer and Stop couldn't end the wait.
     timeout = CALLBACK_READ_SECONDS
+
+    def setup(self) -> None:
+        super().setup()
+        self._deadline = threading.Timer(CALLBACK_REQUEST_SECONDS, self._cut_off)
+        self._deadline.daemon = True
+        self._deadline.start()
+
+    def _cut_off(self) -> None:
+        """Past the deadline: end the connection, so the read waiting on it returns."""
+        with contextlib.suppress(OSError):  # already closed
+            self.connection.shutdown(socket.SHUT_RDWR)
+
+    def finish(self) -> None:
+        self._deadline.cancel()
+        with contextlib.suppress(OSError):  # cut off at the deadline: nothing more to write
+            super().finish()
 
     def do_GET(self) -> None:  # noqa: N802 (http.server naming)
         parsed = urllib.parse.urlparse(self.path)
@@ -183,31 +207,49 @@ def check_token_response(status: int, data: Any) -> None:
                    status=status)  # fmt: skip
 
 
-def _tokens(data: dict[str, Any], now: datetime) -> Tokens:
-    seconds = int(data.get("expires_in") or 0) or 7 * 24 * 3600
+def _tokens(data: dict[str, Any], now: datetime, old_refresh: str = "") -> Tokens:
+    """Tokens from an answer. Never raises: after a refresh the old refresh token is
+    already used, so the new pair has to reach the store whatever else the answer holds.
+    No new refresh token keeps the old one; an odd expires_in reads as the default."""
+    seconds = opt_float(data.get("expires_in"))
+    lifetime = DEFAULT_EXPIRES
+    if seconds is not None and seconds > 0:
+        lifetime = min(timedelta(seconds=min(seconds, MAX_EXPIRES.total_seconds())), MAX_EXPIRES)
     return Tokens(
         str(data["access_token"]),
-        str(data.get("refresh_token") or ""),
-        (now + timedelta(seconds=seconds)).strftime(TIMESTAMP_FORMAT),
+        (opt_str(data.get("refresh_token")) or "").strip() or old_refresh,
+        (now + lifetime).strftime(TIMESTAMP_FORMAT),
     )
 
 
 def exchange(client: HttpClient, sign_in: SignIn, code: str, now: datetime | None = None) -> Tokens:
     """Swap the one-time code (and the PKCE verifier) for tokens."""
-    response = client.request_json(
-        "POST",
-        TOKEN_URL,
-        form={
-            "grant_type": "authorization_code",
-            "code": code,
-            "redirect_uri": sign_in.redirect_uri,
-            "code_verifier": sign_in.verifier,
-            "client_id": CLIENT_ID,
-        },
-        headers={"User-Agent": USER_AGENT},
-        checker=check_token_response,
-    )
-    return _tokens(response.data, now or datetime.now(timezone.utc))
+    # The code works once: a retry after a timeout would only get "invalid grant" and hide
+    # what went wrong. Only for this request: the caller goes on to use the same client.
+    retries = client.max_retries
+    client.max_retries = 0
+    try:
+        response = client.request_json(
+            "POST",
+            TOKEN_URL,
+            form={
+                "grant_type": "authorization_code",
+                "code": code,
+                "redirect_uri": sign_in.redirect_uri,
+                "code_verifier": sign_in.verifier,
+                "client_id": CLIENT_ID,
+            },
+            headers={"User-Agent": USER_AGENT},
+            checker=check_token_response,
+        )
+    finally:
+        client.max_retries = retries
+    tokens = _tokens(response.data, now or datetime.now(timezone.utc))
+    if not tokens.refresh:
+        # Without one the sign-in would run out in a week with no way to renew it, and
+        # an empty value can't be stored.
+        raise SignInError("Hardcover sent no refresh token, so the sign-in can't last. Try again.")
+    return tokens
 
 
 def refresh(client: HttpClient, refresh_token: str, now: datetime | None = None) -> Tokens:
@@ -236,7 +278,7 @@ def refresh(client: HttpClient, refresh_token: str, now: datetime | None = None)
                 status=exc.status,
             ) from None
         raise
-    return _tokens(response.data, now or datetime.now(timezone.utc))
+    return _tokens(response.data, now or datetime.now(timezone.utc), refresh_token)
 
 
 def revoke(client: HttpClient, token: str) -> None:

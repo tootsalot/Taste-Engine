@@ -13,7 +13,8 @@ from typing import Any
 
 from PySide6.QtCore import QSize, QThread, Signal
 
-from taste import backup, db, profiles, recap, recommend, runner
+from taste import auto_backup, backup, db, profiles, recap, recommend, runner
+from taste.activity import Period
 from taste.desktop import recap_cards
 from taste.desktop.art import decode
 from taste.recommend import comparison
@@ -249,8 +250,68 @@ class CallWorker(QThread):
         try:
             self.done.emit(self.call(), "")
         except Exception as exc:  # ApiError messages are already redacted
-            message = str(exc) if hasattr(exc, "retryable") else type(exc).__name__
+            plain = hasattr(exc, "retryable") or isinstance(exc, profiles.ProfileError)
+            message = str(exc) if plain else type(exc).__name__
             self.done.emit(None, message)
+
+
+def tag_saves() -> bool:
+    """Whether Rev's saved cards carry the profile's id: once there's more than one
+    profile, two of them can save the same month to the same folder."""
+    return len(profiles.list_profiles()) > 1
+
+
+def save_name(data: Any, index: int, profile_id: str, tagged: bool) -> str:
+    """What Save calls a card: "Taste Engine recap October 2026 (2 of 6).png", and with
+    `tagged` "... (2 of 6) - me.png" (profile ids are slugs, safe in a file name)."""
+    name = data.save_name(index)
+    return f"{name.removesuffix('.png')} - {profile_id}.png" if tagged else name
+
+
+def save_cards(jobs: list[tuple[Path, Any]], names: tuple[Path, list[str]] | None = None) -> list:
+    """Write each (path, QImage) as a PNG; returns the paths that were written, in order.
+    Encoding a 1080 x 1920 card takes about 90 ms, so this never runs on the UI thread in
+    the app (SaveWorker); tests may call it directly. `names` is (the recap's own folder,
+    its card names), noted once something was written so a later Rebuild can match them."""
+    saved = [path for path, image in jobs if image.save(str(path))]
+    if saved and names is not None:
+        recap.remember_saved_names(*names)
+    return saved
+
+
+class SaveWorker(QThread):
+    """Rev's Save: encode and write cards off the UI thread. A QImage is shared copy-on-write,
+    so the page's cards are only read here. Everything it needs (paths, the recap's folder)
+    is worked out before it starts, on the UI thread."""
+
+    done = Signal(list, int)  # the paths written, and how many were asked for
+
+    def __init__(self, jobs: list[tuple[Path, Any]], names: tuple[Path, list[str]]) -> None:
+        super().__init__()
+        self.jobs = jobs
+        self.names = names
+
+    def run(self) -> None:
+        saved: list[Path] = []
+        try:
+            saved = save_cards(self.jobs, self.names)
+        except Exception:  # a full disk or a folder that vanished: reported as not saved
+            traceback.print_exc()
+        self.done.emit(saved, len(self.jobs))
+
+
+def owns_untagged_saves(profile_id: str, period: Any) -> bool:
+    """Whether saved cards without a profile in their name (from before names carried
+    one) are this profile's: when it's the only profile, or the only one that noted a
+    Save of this period. Otherwise nobody can tell, and a Rebuild leaves them alone."""
+    others = [p.profile_id for p in profiles.list_profiles() if p.profile_id != profile_id]
+
+    def noted(pid: str) -> bool:
+        return (recap.folder(pid, period) / recap.SAVED_NAMES).is_file()
+
+    if any(noted(other) for other in others):
+        return False
+    return not others or noted(profile_id)
 
 
 class RecapWorker(QThread):
@@ -296,6 +357,18 @@ class RecapWorker(QThread):
         self.batch = batch  # past recaps to make in one go, oldest first (2.3)
         self.made_count = 0  # of the batch, the ones with something to recap
         self._cancelled = False
+        # Resolved now, on the UI thread, like self.path: recap.folder reads the data
+        # folder, which must not change under a running thread.
+        self.recap_root = recap.folder(profile_id, Period("year", "0000")).parent
+        # Rebuild: whose saved cards these are, worked out here (it reads every profile).
+        self.tagged = self.legacy = False
+        if replace_in is not None and period is not None:
+            self.tagged = tag_saves()
+            self.legacy = owns_untagged_saves(profile_id, period)
+
+    def folder(self, period: Any) -> Path:
+        """The recap's own folder (recap.folder), under the root resolved at the start."""
+        return self.recap_root / period.key
 
     def cancel(self) -> None:
         """Stop a batch before its next period (the app is closing); what's made stays."""
@@ -330,7 +403,7 @@ class RecapWorker(QThread):
                     # New numbers, or the same ones last drawn with placeholders.
                     self.missing = 0
                     cards = recap_cards.render(data, self.pictures)
-                    self._write(data, cards, recap.folder(self.profile_id, period))
+                    self._write(data, cards, self.folder(period))
                     if recap.record(conn, data, self.now, missing=self.missing):
                         made.append((period.kind, period.key))
                 self.made.emit(made)
@@ -347,7 +420,13 @@ class RecapWorker(QThread):
                     recap.record(conn, data, self.now, announced=True, missing=self.missing)
             if self.replace_in is not None and recap.has_data(data):
                 self.replaced = self._replace_saved(
-                    data, cards, Path(self.replace_in), self.old_names
+                    data,
+                    cards,
+                    Path(self.replace_in),
+                    self.old_names,
+                    profile_id=self.profile_id,
+                    tagged=self.tagged,
+                    legacy=self.legacy,
                 )
                 if self.replaced and self.save_to is not None:
                     recap.remember_saved_names(Path(self.save_to), [n for n, _ in cards])
@@ -374,7 +453,7 @@ class RecapWorker(QThread):
                 if recap.has_data(data):
                     self.missing = 0
                     cards = recap_cards.render(data, self.pictures)
-                    self._write(data, cards, recap.folder(self.profile_id, period))
+                    self._write(data, cards, self.folder(period))
                     missing = self.missing
                     self.made_count += 1
                 recap.record(conn, data, self.now, announced=True, missing=missing)
@@ -396,21 +475,47 @@ class RecapWorker(QThread):
         return folder
 
     @staticmethod
-    def _replace_saved(data, cards, folder: Path, old_names: list[str] | None) -> int:
+    def _replace_saved(
+        data,
+        cards,
+        folder: Path,
+        old_names: list[str] | None,
+        profile_id: str | None = None,
+        tagged: bool = False,
+        legacy: bool = True,
+    ) -> int:
         """The cards of this recap already saved in `folder` (by Save this card or Save
         all), replaced with the ones just drawn; cards never saved stay unsaved (the
         user's call, 2026-10-19). A saved "(2 of 5)" is found by which card it was:
         `old_names` are the card names when it was made (from its recap.json), so after a
         new card arrives it's replaced and renamed "(3 of 6)". Without them, only a deck
         of the same size can be matched, by position; otherwise saved cards are left as
-        they are. Returns how many files were written."""
+        they are. Returns how many files were written.
+
+        With `profile_id`, only that profile's cards ("... - me.png") are matched, plus
+        cards with no profile in their name when `legacy` says they're its own, and new
+        files are named as Save names them now (`tagged`). Another profile's cards in the
+        same folder are never touched."""
         label = re.escape(data.period.label)
-        pattern = re.compile(rf"Taste Engine recap {label} \((\d+) of (\d+)\)\.png")
+        patterns = []
+        if profile_id is not None:
+            own = re.escape(profile_id)
+            patterns.append(
+                re.compile(rf"Taste Engine recap {label} \((\d+) of (\d+)\) - {own}\.png")
+            )
+        if legacy:
+            patterns.append(re.compile(rf"Taste Engine recap {label} \((\d+) of (\d+)\)\.png"))
+
+        def named(i: int) -> str:
+            return (
+                data.save_name(i) if profile_id is None else save_name(data, i, profile_id, tagged)
+            )
+
         new_names = [name for name, _ in cards]
         targets: dict[Path, int] = {}  # saved file -> the new card that replaces it
         if folder.is_dir():
             for path in folder.glob("Taste Engine recap *.png"):
-                match = pattern.fullmatch(path.name)
+                match = next((m for p in patterns if (m := p.fullmatch(path.name))), None)
                 if not match:
                     continue
                 number, total = int(match[1]), int(match[2])
@@ -421,13 +526,13 @@ class RecapWorker(QThread):
                     continue  # can't tell which card it was, or that card is gone
                 targets[path] = new_names.index(names[number - 1])
         # Old names first, then the new files, so a rename never removes a new card.
-        new_paths = {folder / data.save_name(i) for i in targets.values()}
+        new_paths = {folder / named(i) for i in targets.values()}
         for path in targets:
             if path not in new_paths:
                 path.unlink(missing_ok=True)
         written = 0
         for i in sorted(set(targets.values())):
-            written += bool(cards[i][1].save(str(folder / data.save_name(i))))
+            written += bool(cards[i][1].save(str(folder / named(i))))
         return written
 
 
@@ -462,6 +567,57 @@ class ConnectionTestWorker(QThread):
             if conn is not None:
                 conn.close()
         self.done.emit(ok, message)
+
+
+class AutoBackupWorker(QThread):
+    """The weekly backup, or Back up now: one archive in the backup folder (the data
+    folder's backups folder unless the person chose another), then only the newest few
+    kept. Every path is read here, on the UI thread."""
+
+    done = Signal(str, str)  # the profile id and "" or a plain message
+
+    def __init__(self, profile_id: str, now: Any, keep: int = auto_backup.KEEP) -> None:
+        super().__init__()
+        self.profile_id = profile_id  # deleting the profile waits for this job
+        self.now = now
+        self.keep = keep  # how many of the newest backups stay (the profile's setting)
+        self.root = auto_backup.root_folder()
+        self.custom = auto_backup.is_custom()  # a folder the person chose: never replaced
+        self.database = profiles.db_path(profile_id)
+        self.picture = profiles.picture_path(profile_id)
+        self.recaps = backup.data_dir() / "recaps" / profile_id
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        self._cancelled = True  # only stops one that hasn't started writing
+
+    def run(self) -> None:
+        if self._cancelled:
+            self.done.emit(self.profile_id, "")
+            return
+        try:
+            if not self.database.is_file():
+                raise profiles.ProfileError("The profile was deleted.")
+            auto_backup.require_root(self.root, self.custom)
+            auto_backup.run(
+                self.profile_id,
+                self.now,
+                root=self.root,
+                database=self.database,
+                recap_root=self.recaps,
+                picture=self.picture,
+                keep=self.keep,
+            )
+            self.done.emit(self.profile_id, "")
+        except (backup.BackupError, profiles.ProfileError, auto_backup.FolderError) as exc:
+            self.done.emit(self.profile_id, str(exc))
+        except OSError as exc:  # a full disk, a folder that can't be written
+            reason = exc.strerror or type(exc).__name__
+            if self.custom:  # say which folder: it may be a drive that went away
+                reason += f", in the backup folder {self.root}"
+            self.done.emit(self.profile_id, reason)
+        except Exception as exc:
+            self.done.emit(self.profile_id, f"{type(exc).__name__}")
 
 
 class BackupWorker(QThread):

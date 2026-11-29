@@ -2,6 +2,75 @@
 
 Each release's notes on GitHub come from its section here.
 
+## [5.0.0]
+
+A new look, search across everything I've logged, charts I can click into, backups that go where I choose, and a window that opens, switches pages and syncs without freezing. The same ratings still give the same predicted scores, but hidden seasons and titles recorded under another source now drop out of the lists.
+
+Look
+- A navy look with borderless cards, bold tiles in each medium's color, a sidebar pill in the page's medium color, new line icons, pill bars, and smooth area charts for plays over time with the period in progress marked "so far"
+- A picture that never arrived shows a tinted tile with the title's first letter. Profile pictures and icons are drawn at the screen's sharpest scale
+- Pop-ups and questions are sheets: a panel that slides up over the dimmed page inside the window, with an x at its top right. Esc or a click on the dimmed page closes one, and keyboard focus moves into it, stays there, and goes back where it was when it closes (Reduced Motion only fades, Off is instant). The chart lists, search details, the new-profile form, the delete-profile and quit-during-a-sync questions, the rating-model question, the replace-an-earlier-export question, the restore-profile name prompt and the TMDB approval question are all sheets. The file pickers stay the system's own
+- Settings has a row of tabs under its title (Sources, the setting groups, Backups, Display, Hidden picks, About; they wrap onto a second line in a narrow window) and shows one section at a time. Every setting is a tile with its name and sentence on the left and its control on the right, two tiles across on a wide window. It remembers the last section I opened
+- This month so far centers each tile's number and caption, puts the hours of music on the plays caption, and shows the top artist under the plays tile and the top show under the shows tile, each with its picture. Clicking one opens its details
+- The sidebar's last-sync line wraps to two lines and ends in "…" with the whole text on hover, instead of being cut off at the edge. In a narrow window the Dashboard's recap notices move to a line of their own under the sync status, and a notice too long for its room ends in "…" with the whole text on hover
+
+Search
+- A search field sits under the profile in the sidebar, and Ctrl+K puts the cursor in it from any page. As I type, a list drops down with anime, films, TV, books, artists and tracks in groups, each with a small poster or cover. It ignores case, accents and punctuation, looks at English and original titles, a book's author and an artist's name, and ranks exact matches first. Up and Down move through it, Enter opens one, Esc clears it. Each group shows its best five, and "Show more" reveals 15 more at a time (up to the best 60). With the sidebar collapsed to icons it is a search icon that opens the sidebar for the search and folds it back after
+- Pressing Enter opens a Search results page inside the window: the search box at its top (editable, searching as I type), tabs for All, Anime, Films, TV, Books, Artists and Tracks with a count on each, and the matches as cards shaped like their pictures, 15 to a page. Back (the button, Alt+Left or the mouse's back button) returns to the page I came from. It searches again when a sync rebuilds the index
+- Picking a result opens its details: a title shows its poster, my score against the crowd's, status, dates and a link to MyAnimeList or TMDB; a book its author, stars, pages, read dates and a Hardcover link; an artist a cover, my plays, first and last played, top tracks and albums and a Last.fm link. The About text (a synopsis, a book's description, an artist's bio, or for a track Last.fm's description of it) is fetched when the sheet opens if the app hasn't stored it yet, once per title, with a quiet "Couldn't get ... just now" line when it can't be reached
+- Adult anime are never listed or opened while Include NSFW anime is off
+
+Charts
+- Clicking a bar, a point, a day or a genre row on a Dashboard or Reports chart opens a list of what is behind it, each row with a small poster or cover, the name and its number. The list adds up to the number I clicked, follows the year I picked, counts days in my time zone, and starts weeks on the day I chose. It is sized to the window, 15 rows to a page with page numbers (the left and right arrow keys too), so a year of plays can be paged through in full. Adult anime count but are never named while Include NSFW anime is off, and the list says how many are not shown
+- Clicking a title, book, or track in a chart's list (or Enter on it) opens its details, the same sheet a search result opens, over the list; closing it brings the list back on the same page. An artist's top tracks open their own details the same way
+- Anime, Books, and Films and TV have a Hot takes card: the five titles I rate furthest above the crowd (MAL, Hardcover, or TMDB) and the five furthest below, with my score, the crowd's and the gap. It follows the span I picked and counts only titles enough people have rated there (100 MAL scorers, 20 Hardcover ratings and 100 TMDB votes by default, set in Advanced). Films and TV mixes both, each marked Film or TV. Clicking one, or Enter on it, opens its details. Adult anime are left out while Include NSFW anime is off
+- Charts take the keyboard: Tab to a chart, the arrow keys, Home and End choose a bar, and Enter or Space opens it
+- The Music report has a listening calendar: a year of days, each colored by its plays (in quartiles of my busy days, so a few huge days don't flatten the rest). Hovering a day gives its date and plays, and clicking one opens that day's tracks
+- The Dashboard has a "Taste over time" card: my average score by year, one line each for anime, films and TV, and books (stars doubled), on one 1 to 10 scale. Anime and books go by the year I finished them, films and TV by the year I rated them, since TMDB keeps no watch date. A year needs at least 5 ratings to be a point. Clicking a point lists the titles behind it. It can be hidden in Settings
+
+Backups
+- The open profile is backed up while the app is open, whenever one is due (a few seconds after it opens, after each sync, and when switching profiles): history, recaps and picture, never keys. Settings > Backups sets how often (Daily, Weekly or Monthly; Weekly by default) and how many to keep (2, 4, 8 or 12, in Advanced; 4 by default), shows when the last one ran, and has Back up now, Back up this profile and Restore. A backup that fails says so without holding anything up
+- I choose where backups go. The first time one is due, a sheet asks "Where should backups go?" with the default folder shown; closing it keeps the default, so it asks once. The installer asks the same on a fresh install (a silent install skips it). Settings > Backups shows the folder with Change…, Open and Use default, and checks a new folder in the background. One folder holds every profile, with a subfolder each. A folder that has gone missing or can't be written (an unplugged drive) fails with a plain message naming it, and the backup never falls back to another folder. A folder inside the app's data folder is refused, since it goes with the data. Changing the folder moves nothing and says where the earlier backups are
+- Uninstalling asks about backups in a box of their own, "Also delete my backups" (unticked, with the folder shown), apart from "Also delete my profiles, settings, and saved API keys", which never deletes backups. Ticking it deletes only the backup files the app made and the subfolders that leaves empty, so other files in a folder I chose stay. A silent uninstall deletes nothing
+
+Syncing
+- Sync everything runs the sources side by side instead of one after another
+- A sync's connection waits up to five minutes for another writer to finish; every other connection still waits ten seconds. No network request is made while the database is locked for writing, and if one source's sync thread can't start, the sync waits for the ones already running instead of leaving them behind
+- TMDB requests are spaced 0.05 s apart instead of 0.3 s, and a sync refreshes at most 60 older titles at a time. A title that answers without keywords is fetched once, not again on every sync
+- Last.fm's older artists (similar artists and tags) refresh a slice per run, so they don't all come due on the same day. A Last.fm outage gives up after about six seconds with a plain message ("Last.fm is having trouble on its side"), and the sync carries on from its saved place next time
+- Settings has "Sync while the app is open": Off (the default), every 3 hours or every 6 hours. A tick starts Sync everything only if nothing else is running and the app isn't closing, and otherwise waits for the next one
+
+Speed
+- While a sync, the search index or another background job was busy, the window took seconds to open a pop-up or show search results, because every call Qt makes waited for the interpreter. The window and its workers now trade it every 0.2 ms instead of every 5 ms (on the test library with a busy worker, a pop-up took 14 s before and 0.35 s after)
+- The Reports pages are built, and their numbers read, the first time I open each one instead of at launch. On the test library the window is up and painted in 0.75 s instead of 0.96 s (median of five launches)
+- The first Music view is prepared in the background shortly after launch and after a sync, so opening it the first time went from 0.36 s to 0.05 s on the test library. The Music report reads my plays twice instead of nine times and the Dashboard's "Your taste" card once instead of three, with the same numbers
+- Startup imports about a quarter of a second less (`requests` loads on first use), and the rating model check fits the More details model once per set of rows, about 1.7 times faster with identical predictions
+- Switching pages shows the page as it was drawn last, at once; a page with new numbers then reads them on a background thread and fades them in. On the test library going back to the Dashboard after a sync took 178 ms with an empty first frame, and now takes 3 ms
+- The page in front when a sync ends (the Dashboard, or For You) reads its new numbers on a background thread and keeps what it shows until they arrive. On the test library with a busy worker the longest freeze went from 722 ms to 163 ms, which is now only the drawing
+- Changing the year on Anime, Music, Books and Films and TV reads it on a background thread and keeps the old numbers up until the new ones fade in, instead of a blank, half-built page
+- For You keeps the cards of a list that hasn't changed and builds the lists not in front in the background, so switching lists shows the whole grid at once (63 ms with blank frames before, 13 ms after). Pictures still download only once a card is shown
+- Rev's Save all and Save this card write the cards on a background thread: the window used to freeze for about 0.6 to 0.9 s while the cards were encoded. On the test library with a busy worker the longest freeze went from 839 ms to 31 ms
+- Collapsing or opening the sidebar lays the pages out once at their final width instead of reflowing them a dozen times during the slide, and Show log opens over the page instead of pushing the cards down
+- Opening a profile no longer sets its database up again: a stamp in the file (`PRAGMA user_version`) says this version already did, so an ordinary open does no writes and can't fail while another process is syncing
+
+Recommendations
+- Settings has a Hidden picks tab listing what I hid, with Undo on each. Hiding an anime also hides its other seasons (MAL's sequels and prequels, followed both ways), and a hide also covers the same title recorded under another source, in every list
+- Only the newest 20 saved runs of each list are kept. A hidden pick keeps its name for the Hidden picks list
+
+Reliability
+- Not interested, Undo, Save settings and saving a username write on a background thread, one after another in the order I clicked, so the window stays responsive while a sync holds the database. If one can't be saved, the app says so and puts the change back
+- Closing the app never shows "Not responding": the window hides at once and finishes closing when the running threads end
+- Settings' Clear pictures runs in the background, and so does saving a new profile picture
+- A saved setting that can't be used (not a number, a choice this version doesn't know) is read as its default instead of stopping the profile from opening. A sync or enrichment stopped by Ctrl+C or a closing app is marked failed instead of staying "running" for six hours
+
+Fixes
+- On Books, the year marked "so far" follows my time zone's calendar, not UTC, so it is right in the hours around New Year
+- A month recap still in progress says "so far" in a label on the year line, clear of the month's name
+
+Repo
+- Everything under `data/` is ignored by git apart from `.gitkeep`, and the README screenshots are the real app on my own profile
+- `urllib3` is pinned in `requirements.txt` next to `requests`, so a fresh install can't pick up an untested release. The installer test checks the Backups page's and the uninstaller's commands (`--set-backup-folder`, `--delete-backups`)
+
 ## [4.0.2]
 
 A faster, lighter app and a tidier installer, from an audit of 4.0.0. 4.0.1 was tagged with these changes but never released: one of its tests failed on Linux, where an older SQLite plans a query differently.
@@ -133,7 +202,8 @@ Rev
 
 Storage and speed
 - Old raw pages are compressed after a sync, in small background batches, with one reader for plain and compressed JSON
-- When that leaves a quarter of the database file empty, the sync compacts the file so it gets smaller on disk- I can time launch, page switches, sync, settings, and picks against the invented library with scripts/time_app.py
+- When that leaves a quarter of the database file empty, the sync compacts the file so it gets smaller on disk
+- I can time launch, page switches, sync, settings, and picks against the invented library with scripts/time_app.py
 
 Under the hood
 - Charts, report and Dashboard cards, recommendation lists, and Hardcover sign-in live in smaller modules

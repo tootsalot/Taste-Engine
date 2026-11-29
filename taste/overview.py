@@ -7,10 +7,10 @@ layer and the report views, except the NSFW rating, which only staging keeps.
 from __future__ import annotations
 
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 
-from taste import activity, bookstats, screenstats
+from taste import activity, bookstats, details, screenstats
 
 ON_REPEAT_DAYS = 30
 
@@ -108,6 +108,36 @@ def score_distribution(conn: sqlite3.Connection) -> list[int]:
     return counts
 
 
+def shows_scored(conn: sqlite3.Connection, score: int) -> details.Details:
+    """The shows behind one bar of the Dashboard's "Your scores": the same rows
+    score_distribution counts (a score's whole part), adult ones counted but not named
+    while they're hidden."""
+    scored = [
+        item
+        for (item,) in conn.execute(
+            "SELECT item_id FROM core_ratings "
+            "WHERE source = 'mal' AND CAST(raw_score AS INTEGER) = ?",
+            (score,),
+        )
+    ]
+    info = details.anime_info(conn, scored)
+    shown = sorted(
+        (about for about in (info.get(i) for i in scored) if about and not about.hidden),
+        key=lambda a: a.title,
+    )
+    rows = [
+        details.Row(
+            a.title, "", f"MAL {a.mean:.2f}" if a.mean else "", a.poster,
+            medium="anime" if a.mal_id else "", key=a.mal_id,
+        )
+        for a in shown
+    ]  # fmt: skip
+    return details.build(
+        f"Shows you scored {score}", "anime", rows, noun="show", total=len(scored),
+        hidden=len(scored) - len(rows),
+    )  # fmt: skip
+
+
 def on_repeat(
     conn: sqlite3.Connection, now: datetime, days: int = ON_REPEAT_DAYS, limit: int = 4
 ) -> list[Album]:
@@ -122,13 +152,32 @@ def on_repeat(
     return [Album(title=r[0], artist=r[1], plays=r[2], cover_url=r[3]) for r in rows]
 
 
+def _named_genres(conn: sqlite3.Connection) -> set[str] | None:
+    """The genres that may be named: those a scored show that isn't hidden carries. None
+    while adult shows are shown, when every genre may be."""
+    hidden = activity.hidden_items(conn)
+    if not hidden:
+        return None
+    return {
+        name
+        for item, name in conn.execute(
+            "SELECT sc.item_id, t.name FROM rpt_mal_score_vs_community sc "
+            "JOIN core_item_tags it ON it.item_id = sc.item_id AND it.source = 'mal' "
+            "JOIN core_tags t ON t.tag_id = it.tag_id AND t.tag_kind = 'genre'"
+        )
+        if item not in hidden
+    }
+
+
 def genre_lean(conn: sqlite3.Connection, n: int = 10) -> tuple[list[GenreLean], list[GenreLean]]:
     """(most generous, harshest) genres against the MAL community, n of each.
 
     Same numbers as the Reports page, so only genres with at least the minimum
     sample are in it. A genre never appears in both lists: with fewer than 2n
-    genres, the generous list takes the larger half.
+    genres, the generous list takes the larger half. A genre only adult shows carry is
+    never named while they're hidden (their scores still count in the genres they share).
     """
+    named = _named_genres(conn)
     rows = [
         GenreLean(
             genre=r[0],
@@ -141,6 +190,7 @@ def genre_lean(conn: sqlite3.Connection, n: int = 10) -> tuple[list[GenreLean], 
             "SELECT genre, shows_scored, my_avg_score, community_avg_score, avg_diff "
             "FROM rpt_mal_genre_vs_community ORDER BY avg_diff DESC, genre"
         )
+        if named is None or r[0] in named
     ]
     split = min(n, (len(rows) + 1) // 2)
     return rows[:split], list(reversed(rows[split:]))[:n]
@@ -228,3 +278,120 @@ def vs_crowd(
             )
         )
     return found
+
+
+# ---------------------------------------------------------------------------
+# Taste over time: my average score by year, for each medium
+# ---------------------------------------------------------------------------
+
+MIN_RATINGS_PER_YEAR = 5  # a year with fewer ratings than this isn't a point on the line
+
+TREND_LABELS = {"anime": "Anime", "screen": "Films and TV", "books": "Books"}
+TREND_NOUNS = {"anime": "show", "screen": "title", "books": "book"}
+
+
+@dataclass(frozen=True)
+class TrendPoint:
+    year: str
+    average: float  # on the 1 to 10 scale, two decimals
+    count: int  # ratings in the year, adult shows included
+
+
+@dataclass(frozen=True)
+class TrendLine:
+    kind: str  # anime, screen, books: the color it's drawn in
+    label: str
+    points: list[TrendPoint]  # oldest first, only years with enough ratings
+
+
+@dataclass(frozen=True)
+class _Scored:
+    item_id: int
+    title: str
+    subtitle: str
+    year: str
+    day: str
+    score: float  # 1 to 10: books' stars are doubled
+    shown: str  # what the row's number says: "8", "4.5★"
+    art: str | None
+    hidden: bool  # an adult show while "Include NSFW anime" is off: counted, not named
+
+
+def _latest_per_year(found: list[_Scored]) -> list[_Scored]:
+    """One entry per title and year (its latest): a rating belongs to the title, so a show
+    finished twice, or a book read twice, in a year counts once."""
+    latest: dict[tuple[str, int], _Scored] = {}
+    for item in sorted(found, key=lambda s: (s.day, s.item_id)):
+        latest[(item.year, item.item_id)] = item
+    return list(latest.values())
+
+
+def _scored(conn: sqlite3.Connection, kind: str) -> list[_Scored]:
+    """Every title I rated with a year to put it in, by the same dates the other pages use:
+    when I finished a show or a book, when I rated a film or a show on TMDB."""
+    found: list[_Scored] = []
+    if kind == "anime":
+        for f in activity.finished_shows(conn, *activity.ALL_TIME):
+            if f.my_score is None:
+                continue
+            found.append(
+                _Scored(f.item_id, f.title, f"Finished {f.day}", f.day[:4], f.day, f.my_score,
+                        f"{f.my_score:g}", f.poster_url, f.hidden)
+            )  # fmt: skip
+    elif kind == "screen":
+        for media, noun in (("movie", "Film"), ("tv", "TV")):
+            for r in activity.rated(conn, media, *activity.ALL_TIME):
+                found.append(
+                    _Scored(r.item_id, r.title, noun, r.day[:4], r.day, r.my_rating,
+                            f"{r.my_rating:g}", r.poster_url, False)
+                )  # fmt: skip
+    else:
+        for b in activity.books_read(conn, *activity.ALL_TIME):
+            if b.my_rating:
+                found.append(
+                    _Scored(b.item_id, b.title, b.author, b.day[:4], b.day, b.my_rating * 2,
+                            f"{b.my_rating:g}★", b.cover_url, False)
+                )  # fmt: skip
+    return _latest_per_year(found)
+
+
+def taste_over_time(conn: sqlite3.Connection) -> list[TrendLine]:
+    """My average score per year for anime (MAL's 1 to 10), films and TV together (TMDB's
+    1 to 10), and books (Hardcover stars doubled). A year with fewer than
+    MIN_RATINGS_PER_YEAR ratings is left out of its medium's line, and a medium with no
+    such year has no line."""
+    lines = []
+    for kind, label in TREND_LABELS.items():
+        per_year: dict[str, list[float]] = {}
+        for item in _scored(conn, kind):
+            per_year.setdefault(item.year, []).append(item.score)
+        points = [
+            TrendPoint(year, round(sum(scores) / len(scores), 2), len(scores))
+            for year, scores in sorted(per_year.items())
+            if len(scores) >= MIN_RATINGS_PER_YEAR
+        ]
+        if points:
+            lines.append(TrendLine(kind, label, points))
+    return lines
+
+
+def rated_in_year(conn: sqlite3.Connection, kind: str, year: str) -> details.Details:
+    """The titles behind one point of Taste over time: the same entries taste_over_time
+    averages, best scores first, adult shows counted but not named while they're hidden."""
+    found = [s for s in _scored(conn, kind) if s.year == year]
+    shown = sorted((s for s in found if not s.hidden), key=lambda s: (-s.score, s.title, s.item_id))
+    keys = details.sheet_keys(conn, [s.item_id for s in shown])
+    rows = [
+        details.Row(s.title, s.subtitle, s.shown, s.art, medium=medium, key=key)
+        for s in shown
+        for medium, key in [keys.get(s.item_id, ("", None))]
+    ]
+    title = {
+        "anime": f"Shows you finished and scored in {year}",
+        "screen": f"Films and TV you rated in {year}",
+        "books": f"Books you finished and rated in {year}",
+    }[kind]
+    built = details.build(
+        title, kind, rows, noun=TREND_NOUNS[kind], total=len(found), hidden=len(found) - len(shown)
+    )
+    return replace(built, extras={"scores": [s.score for s in found]})

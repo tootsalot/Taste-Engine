@@ -15,7 +15,10 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import tempfile
 import threading
+import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -44,7 +47,11 @@ STORED_NAMES = KEY_NAMES + ACCOUNT_NAMES
 # Key file changes read the whole file, change one name, and write it back. Two at once
 # (a token refresh on a sync thread, a save on the UI thread) would each write back
 # the other's old value, so each change holds this lock from the read to the write.
+# The CLI next to the app is another process, so the lock is also taken on a lock file
+# beside the key file (`_locked`).
 _FILE_LOCK = threading.RLock()
+_HELD: dict[Path, list[Any]] = {}  # lock file -> [open handle, depth], under _FILE_LOCK
+LOCK_WAIT_SECONDS = 30.0  # how long a change waits for another process to finish its own
 
 
 class SecretStoreError(RuntimeError):
@@ -112,7 +119,7 @@ class SecretStore:
                     f"Couldn't save to the credential store ({type(exc).__name__})."
                 ) from None
         else:
-            with _FILE_LOCK:
+            with self._locked(profile_id):
                 data = self._read_file(profile_id)
                 data[name] = value
                 self._write_file(profile_id, data)
@@ -123,7 +130,9 @@ class SecretStore:
             # Raises when nothing is stored, which is fine.
             with contextlib.suppress(Exception):
                 self.backend.delete_password(SERVICE, _entry(profile_id, name))
-        with _FILE_LOCK:
+        if not self._file(profile_id).is_file():
+            return
+        with self._locked(profile_id):
             data = self._read_file(profile_id)
             if name in data:
                 del data[name]
@@ -135,7 +144,10 @@ class SecretStore:
             # A damaged key file goes below anyway; it must not stop deleting a profile.
             with contextlib.suppress(SecretStoreError):
                 self.delete(profile_id, name)
-        self._file(profile_id).unlink(missing_ok=True)
+        with self._locked(profile_id):
+            self._file(profile_id).unlink(missing_ok=True)
+        with contextlib.suppress(OSError):  # held by another process: it goes next time
+            self._lock_file(profile_id).unlink(missing_ok=True)
 
     # -- internals ----------------------------------------------------------
 
@@ -153,10 +165,44 @@ class SecretStore:
                 raise SecretStoreError(
                     f"Couldn't read the credential store ({type(exc).__name__})."
                 ) from None
-        return self._read_file(profile_id).get(name)
+        if not self._file(profile_id).is_file():
+            return None
+        with self._locked(profile_id):  # os.replace fails on Windows while a read has it open
+            return self._read_file(profile_id).get(name)
 
     def _file(self, profile_id: str) -> Path:
         return self.root / f"{profile_id}.keys.json"
+
+    def _lock_file(self, profile_id: str) -> Path:
+        return self.root / f"{profile_id}.keys.lock"
+
+    @contextlib.contextmanager
+    def _locked(self, profile_id: str) -> Iterator[None]:
+        """Hold the key file for one read, or one read-change-write, against other threads
+        and other processes. Taken again by the same thread, it just counts."""
+        path = self._lock_file(profile_id)
+        with _FILE_LOCK:
+            held = _HELD.get(path)
+            if held is None:
+                self.root.mkdir(parents=True, exist_ok=True)
+                handle = open(path, "a+b")  # noqa: SIM115 (closed in the finally below)
+                try:
+                    _lock_handle(handle)
+                except BaseException:
+                    handle.close()
+                    raise
+                held = _HELD[path] = [handle, 0]
+            held[1] += 1
+            try:
+                yield
+            finally:
+                held[1] -= 1
+                if held[1] == 0:
+                    del _HELD[path]
+                    try:
+                        _unlock_handle(held[0])
+                    finally:
+                        held[0].close()
 
     def _read_file(self, profile_id: str) -> dict[str, str]:
         path = self._file(profile_id)
@@ -176,13 +222,53 @@ class SecretStore:
             path.unlink(missing_ok=True)
             return
         self.root.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".tmp")
-        # Create with owner-only permissions where the OS supports it.
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(data, handle)
-        os.replace(tmp, path)
+        # A name of its own (owner-only, from mkstemp), so two writers never share one,
+        # and removed if anything fails before it replaces the key file.
+        fd, name = tempfile.mkstemp(prefix=f".{profile_id}.keys.", suffix=".tmp", dir=self.root)
+        tmp = Path(name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(data, handle)
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
 
 
 def _entry(profile_id: str, name: str) -> str:
     return f"{profile_id}:{name}"
+
+
+def _lock_handle(handle: Any) -> None:
+    """Take an exclusive lock on an open lock file, waiting up to LOCK_WAIT_SECONDS."""
+    give_up = time.monotonic() + LOCK_WAIT_SECONDS
+    while True:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except OSError:
+            if time.monotonic() > give_up:
+                raise SecretStoreError(
+                    "The key file is busy in another window. Try again."
+                ) from None
+            time.sleep(0.05)
+
+
+def _unlock_handle(handle: Any) -> None:
+    with contextlib.suppress(OSError):
+        if os.name == "nt":
+            import msvcrt
+
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)

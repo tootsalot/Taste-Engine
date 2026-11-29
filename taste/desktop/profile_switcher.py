@@ -12,6 +12,8 @@ stylesheet.
 
 from __future__ import annotations
 
+import contextlib
+import os
 from pathlib import Path
 from typing import Any
 
@@ -80,11 +82,32 @@ def save_picture(source: str | Path, target: Path) -> str | None:
     return None
 
 
+def reencode_picture(path: Path) -> bool:
+    """Read a picture that came from outside the app (a restored backup's) through
+    save_picture's checks and save it again in its place; one that fails them is deleted.
+    Returns whether a picture is left."""
+    if not path.is_file():
+        return False
+    staged = path.with_name(path.name + ".restored")
+    try:
+        os.replace(path, staged)
+    except OSError:
+        return False  # in use: the old one stays until the next restore
+    problem = save_picture(staged, path)
+    with contextlib.suppress(OSError):
+        staged.unlink()
+    if problem:
+        with contextlib.suppress(OSError):
+            path.unlink(missing_ok=True)
+    return problem is None
+
+
 def avatar(
-    name: str, picture: Path | None = None, size: QSize = AVATAR, ratio: float = 2.0
+    name: str, picture: Path | None = None, size: QSize = AVATAR, ratio: float | None = None
 ) -> QIcon:
     """The profile's picture in a circle, or its first letter on the logo's
-    lilac-to-coral disc."""
+    lilac-to-coral disc. Drawn at the sharpest display scale there is (theme.pixel_ratio)."""
+    ratio = ratio or theme.pixel_ratio()
     pixmap = QPixmap(round(size.width() * ratio), round(size.height() * ratio))
     pixmap.setDevicePixelRatio(ratio)
     pixmap.fill(Qt.GlobalColor.transparent)
@@ -140,7 +163,7 @@ class ProfileSwitcher(QPushButton):
         self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         # Painted, not a label in a layout: a layout inside the button overrode its
         # fixed height (it drew 32 px tall, not 48).
-        self.chevron = QIcon(theme.CHEVRON_DOWN).pixmap(QSize(10, 10))
+        self.chevron = QIcon(theme.CHEVRON_DOWN).pixmap(QSize(10, 10), theme.pixel_ratio())
         self.menu_ = QMenu(self)
         self.menu_.setObjectName("ProfileMenu")
         # Rounded corners need the menu's window to be see-through outside them.

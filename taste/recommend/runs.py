@@ -12,9 +12,12 @@ from taste.db import utc_now
 from taste.recommend.anime import anime_recommendations
 from taste.recommend.books import book_recommendations
 from taste.recommend.everything import dismissed_keys, everything_recommendations
+from taste.recommend.hidden import UNNAMED, _fallback_name
 from taste.recommend.model import Rec, _dismissed
 from taste.recommend.music import music_recommendations
 from taste.recommend.screen import film_recommendations, tv_recommendations
+
+KEEP_RUNS = 20  # saved runs kept for each list; older ones are pruned after a save
 
 
 def save_run(
@@ -49,7 +52,47 @@ def save_run(
                 json.dumps(r.facts, ensure_ascii=False),
             ),
         )
+    prune_runs(conn, kind)
     return run_id
+
+
+def prune_runs(conn: sqlite3.Connection, kind: str) -> int:
+    """Keep the newest KEEP_RUNS runs of a list and delete the rest with their items, so
+    the database doesn't grow with every refresh. Only the newest run is ever shown.
+
+    A dismissal saved without a title borrows its name from a saved run (hidden's
+    fallback lookup), so those names are copied onto the dismissals before any run goes.
+    Returns how many runs were deleted."""
+    ids = [
+        r[0]
+        for r in conn.execute(
+            "SELECT rec_run_id FROM rec_runs WHERE kind = ? ORDER BY rec_run_id DESC", (kind,)
+        )
+    ]
+    old = ids[KEEP_RUNS:]
+    if not old:
+        return 0
+    _name_old_dismissals(conn)
+    for start in range(0, len(old), 400):
+        chunk = old[start : start + 400]
+        marks = ", ".join("?" for _ in chunk)
+        conn.execute(f"DELETE FROM rec_items WHERE rec_run_id IN ({marks})", chunk)
+        conn.execute(f"DELETE FROM rec_runs WHERE rec_run_id IN ({marks})", chunk)
+    return len(old)
+
+
+def _name_old_dismissals(conn: sqlite3.Connection) -> None:
+    """Give every dismissal without a stored title the name the Hidden picks list would
+    show for it, while the runs that may hold that name still exist."""
+    for kind, key in conn.execute(
+        "SELECT kind, item_key FROM rec_dismissed WHERE title = ''"
+    ).fetchall():
+        name = _fallback_name(conn, kind, key)
+        if name != UNNAMED:
+            conn.execute(
+                "UPDATE rec_dismissed SET title = ? WHERE kind = ? AND item_key = ?",
+                (name, kind, key),
+            )
 
 
 def _newest_run(conn: sqlite3.Connection, kind: str) -> sqlite3.Row | None:
@@ -114,15 +157,16 @@ def latest(conn: sqlite3.Connection, kind: str) -> tuple[list[Rec], dict[str, An
     return recs, metrics, run["created_at"]
 
 
-def dismiss(conn: sqlite3.Connection, kind: str, item_key: str) -> None:
+def dismiss(conn: sqlite3.Connection, kind: str, item_key: str, title: str = "") -> None:
+    """Not interested. The title is kept so the hidden list can name it later."""
     if kind == "everything":
         # Not interested in a mixed pick means the item itself: it's stored under its own
         # list ("anime", "artist", ...), so that list hides it too.
         kind, item_key = item_key.split(":", 1)
     conn.execute(
-        "INSERT INTO rec_dismissed (kind, item_key, dismissed_at) VALUES (?, ?, ?) "
+        "INSERT INTO rec_dismissed (kind, item_key, dismissed_at, title) VALUES (?, ?, ?, ?) "
         "ON CONFLICT (kind, item_key) DO NOTHING",
-        (kind, item_key, utc_now()),
+        (kind, item_key, utc_now(), title),
     )
 
 
@@ -145,6 +189,55 @@ REC_SETTINGS = [
 ]
 
 
+Built = list[tuple[str, list[Rec], dict[str, Any] | None]]  # (kind, picks, metrics)
+
+
+def build_runs(
+    conn: sqlite3.Connection,
+    now: datetime | None = None,
+    kinds: tuple[str, ...] = ("anime", "music"),
+    *,
+    pool_cache: dict | None = None,
+) -> Built:
+    """Build the requested lists without saving them (save_runs does that). Reads only,
+    apart from the calibrations selection.calibration saves, which wait in memory under
+    selection.deferred_calibrations."""
+    pools = {} if pool_cache is None else pool_cache
+    cross = "everything" in kinds
+    count = settings.get(conn, "rec_count")
+    built: Built = []
+    for kind, build, clock in (
+        ("anime", anime_recommendations, now),
+        ("film", film_recommendations, now.date() if now else None),
+        ("tv", tv_recommendations, now.date() if now else None),
+        ("book", book_recommendations, now),
+    ):
+        if kind in kinds or cross:
+            if kind not in pools:
+                pools[kind] = build(conn, clock, full_pool=cross or pool_cache is not None)
+            recs, metrics = pools[kind]
+            if kind in kinds:
+                built.append((kind, recs[:count], metrics))
+    if "music" in kinds:
+        discover, rediscover = music_recommendations(conn, now)
+        built.append(("music_discover", discover, None))
+        built.append(("music_rediscover", rediscover, None))
+    if cross:
+        picks, metrics = everything_recommendations(conn, pools)
+        built.append(("everything", picks, metrics))
+    return built
+
+
+def save_runs(conn: sqlite3.Connection, built: Built) -> None:
+    for kind, recs, metrics in built:
+        save_run(conn, kind, recs, metrics)
+
+
+def list_counts(conn: sqlite3.Connection) -> dict[str, int]:
+    """How many picks each list shows now, from its latest saved run."""
+    return {kind: len(latest(conn, kind)[0]) for kind in LIST_KINDS}
+
+
 def compute_all(
     conn: sqlite3.Connection,
     now: datetime | None = None,
@@ -157,29 +250,8 @@ def compute_all(
     Returns counts per list. Lists that weren't recomputed are counted from
     their latest saved run.
     """
-    pools = {} if pool_cache is None else pool_cache
-    cross = "everything" in kinds
-    count = settings.get(conn, "rec_count")
-    for kind, build, clock in (
-        ("anime", anime_recommendations, now),
-        ("film", film_recommendations, now.date() if now else None),
-        ("tv", tv_recommendations, now.date() if now else None),
-        ("book", book_recommendations, now),
-    ):
-        if kind in kinds or cross:
-            if kind not in pools:
-                pools[kind] = build(conn, clock, full_pool=cross or pool_cache is not None)
-            recs, metrics = pools[kind]
-            if kind in kinds:
-                save_run(conn, kind, recs[:count], metrics)
-    if "music" in kinds:
-        discover, rediscover = music_recommendations(conn, now)
-        save_run(conn, "music_discover", discover)
-        save_run(conn, "music_rediscover", rediscover)
-    if cross:
-        picks, metrics = everything_recommendations(conn, pools)
-        save_run(conn, "everything", picks, metrics)
-    return {kind: len(latest(conn, kind)[0]) for kind in LIST_KINDS}
+    save_runs(conn, build_runs(conn, now, kinds, pool_cache=pool_cache))
+    return list_counts(conn)
 
 
 LIST_KINDS = ("anime", "music_discover", "music_rediscover", "film", "tv", "book", "everything")

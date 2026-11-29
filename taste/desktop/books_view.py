@@ -10,9 +10,10 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from functools import partial
 
 from PySide6.QtCore import QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QPainter
+from PySide6.QtGui import QColor, QPainter, QPainterPath
 from PySide6.QtWidgets import (
     QComboBox,
     QGridLayout,
@@ -24,12 +25,15 @@ from PySide6.QtWidgets import (
 
 from taste import bookstats, charts, settings
 from taste.bookstats import BookStats, Cover, Share
-from taste.desktop import motion, theme
+from taste.desktop import theme
 from taste.desktop.art import ArtTile
-from taste.desktop.cards import StatTile, chart_card, tile_row
-from taste.desktop.context import AppContext
+from taste.desktop.cards import StatRow, chart_card
+from taste.desktop.context import AppContext, profile_guard
+from taste.desktop.details_dialog import open_details
+from taste.desktop.hot_takes import HotTakesCard, open_take
 from taste.desktop.plots import BandChart, BarChart, LeanBar, Sparkline
-from taste.desktop.widgets import Card, Segmented, elided, label, plain_tip
+from taste.desktop.span_load import SpanLoading
+from taste.desktop.widgets import Card, ClickLabel, Segmented, elided, label, plain_tip
 
 YEARS_ON_SWITCH = 5  # the newest years get a button; older ones are in a list beside it
 COVER = QSize(84, 126)
@@ -126,6 +130,8 @@ class CoverWall(QWidget):
     """As many pictures as fit, newest first, spread to fill each row. A wider or taller
     window shows more. Books mark rereads ("2×"); films and TV show my rating."""
 
+    WIDE_GAP = 3 * COVER_GAP
+
     def __init__(
         self, ctx: AppContext, size: QSize = COVER, accent: str = theme.AMBER, badge: str = "books"
     ) -> None:
@@ -165,10 +171,25 @@ class CoverWall(QWidget):
     def _columns(self, cell: QSize) -> int:
         return max(1, (self.width() + COVER_GAP) // (cell.width() + COVER_GAP))
 
-    def fits(self) -> int:
+    def _grid(self) -> tuple[QSize, int]:
+        """The picture size and how many go across. When spreading a row would open gaps
+        wider than WIDE_GAP (three albums 56 px apart at 1180 px), one more picture goes
+        in at a smaller size instead, never below the base size."""
         cell = self._cell()
+        columns = self._columns(cell)
+        spare = self.width() - columns * cell.width()
+        if columns > 1 and spare / (columns - 1) > self.WIDE_GAP:
+            width = (self.width() - columns * COVER_GAP) / (columns + 1)
+            if width >= self.size_.width():
+                scale = width / cell.width()
+                cell = QSize(int(width), int(cell.height() * scale))
+                columns += 1
+        return cell, columns
+
+    def fits(self) -> int:
+        cell, columns = self._grid()
         rows = max(1, (self.height() + COVER_GAP) // (cell.height() + COVER_GAP))
-        return self._columns(cell) * rows
+        return columns * rows
 
     def _tile(self, i: int) -> ArtTile:
         while len(self.tiles) <= i:
@@ -180,8 +201,7 @@ class CoverWall(QWidget):
         return self.tiles[i]
 
     def _place(self) -> None:
-        cell = self._cell()
-        columns = self._columns(cell)
+        cell, columns = self._grid()
         w, h = cell.width(), cell.height()
         self.shown = min(len(self.items), self.fits())
         spare = self.width() - columns * w
@@ -218,7 +238,8 @@ class SpanBar(QWidget):
         self.row.setSpacing(10)
         self.older = QComboBox()
         self.older.setToolTip("Earlier years")
-        self.older.activated.connect(lambda i: self.changed.emit(self.older.itemData(i) or "all"))
+        self.older.activated.connect(self._older_picked)
+        self.shown = "all"  # the span on screen: picking it again changes nothing
         self.row.addWidget(self.older)
         self.older.setVisible(False)
 
@@ -239,7 +260,13 @@ class SpanBar(QWidget):
             self.older.addItem(year, year)
         self.older.setVisible(len(years) > YEARS_ON_SWITCH)
 
+    def _older_picked(self, index: int) -> None:
+        span = self.older.itemData(index) or "all"
+        if span != self.shown:
+            self.changed.emit(span)
+
     def show_span(self, span: str) -> None:
+        self.shown = span
         if self.switch is None:
             return
         if span in self.switch.buttons:
@@ -260,8 +287,12 @@ class ShareList(QWidget):
 
     NAME_W = 120
 
-    def __init__(self, empty_text: str, color: str = theme.AMBER) -> None:
+    picked = Signal(str)  # a row was clicked (when `clickable`): its name as given
+
+    def __init__(self, empty_text: str, color: str = theme.AMBER, clickable: bool = False) -> None:
+        """`clickable`: each row opens what is behind it (its name takes the keyboard)."""
         super().__init__()
+        self.clickable = clickable
         self.empty_text = empty_text
         self.color = color
         self.grid = QGridLayout(self)
@@ -285,7 +316,7 @@ class ShareList(QWidget):
             return
         top = max(s.share for s in shares) or 1.0
         for line, share in enumerate(shares):
-            name = label()
+            name = ClickLabel() if self.clickable else label()
             name.setFixedWidth(self.NAME_W)
             text = share.name[:1].upper() + share.name[1:]
             name.setText(elided(text, name.font(), self.NAME_W))
@@ -293,9 +324,16 @@ class ShareList(QWidget):
                 plain_tip(f"{text}: {share.books:,} {'book' if share.books == 1 else 'books'}")
             )
             bar = LeanBar(share.share, 0.0, top, self.color)
-            number = label(f"{share.share:.0%}")
+            percent = f"{share.share:.0%}"
+            number = ClickLabel(percent) if self.clickable else label(percent)
             number.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             number.setFixedWidth(44)
+            if self.clickable:
+                name.set_clickable(True)
+                number.set_clickable(True, focus=False)
+                bar.set_clickable(True)
+                for widget in (name, bar, number):
+                    widget.clicked.connect(partial(self.picked.emit, share.name))
             for column, widget in enumerate((name, bar, number)):
                 self.grid.addWidget(widget, line, column)
             self._rows.append((text, f"{share.share:.0%}"))
@@ -321,18 +359,23 @@ class SplitBar(QWidget):
 
     def paintEvent(self, event) -> None:  # noqa: N802 (Qt naming)
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(theme.RAISED))
-        painter.drawRoundedRect(QRectF(self.rect()), 5, 5)
-        x = 0.0
-        painter.setClipRect(self.rect())
-        for i, share in enumerate(self.shares):
-            width = share.share * self.width()
-            color = theme.LINE if share.name == "Not set" else SHADES[min(i, len(SHADES) - 2)]
-            painter.setBrush(QColor(color))
-            painter.drawRect(QRectF(x, 0, width, self.height()))
-            x += width
+        try:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setPen(Qt.PenStyle.NoPen)
+            # Rounded ends like every other bar since the overhaul (it was a square block).
+            outline = QPainterPath()
+            radius = self.height() / 2
+            outline.addRoundedRect(QRectF(self.rect()), radius, radius)
+            painter.setClipPath(outline)
+            painter.fillRect(self.rect(), QColor(theme.RAISED))
+            x = 0.0
+            for i, share in enumerate(self.shares):
+                width = share.share * self.width()
+                color = theme.LINE if share.name == "Not set" else SHADES[min(i, len(SHADES) - 2)]
+                painter.fillRect(QRectF(x, 0, width, self.height()), QColor(color))
+                x += width
+        finally:
+            painter.end()
 
 
 def legend(shares: Sequence[Share]) -> str:
@@ -356,7 +399,7 @@ class PersonCard(Card):
         self.base = QSize(cover)
         self.cover_size = QSize(cover)
         self.name = label("")
-        self.name.setFont(theme.heading_font(15))
+        self.name.setFont(theme.card_title_font())  # the one card title style (the overhaul)
         self.body.addWidget(self.name)
         self.caption = label("", role="muted")
         self.body.addWidget(self.caption)
@@ -365,13 +408,13 @@ class PersonCard(Card):
         self.strip = QWidget()
         self.strip.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.strip.setFixedHeight(cover.height())
-        row = QHBoxLayout(self.strip)
-        row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(self.GAP)
+        self.row = QHBoxLayout(self.strip)
+        self.row.setContentsMargins(0, 0, 0, 0)
+        self.row.setSpacing(self.GAP)
         self.covers = [ArtTile(ctx.art, cover, radius=4, accent=accent) for _ in range(self.COVERS)]
         for tile in self.covers:
-            row.addWidget(tile)
-        row.addStretch()
+            self.row.addWidget(tile)
+        self.row.addStretch()
         self.body.addWidget(self.strip)
         self.filled = 0  # how many covers this person has
         # Across the card, not a stub on the left (2.1: a wide card was mostly empty).
@@ -406,6 +449,16 @@ class PersonCard(Card):
         shown = min(self.filled, self.fitting())
         for i, tile in enumerate(self.covers):
             tile.setVisible(i < shown)
+        # A strip that is full (all six, or as many as fit) spreads them with equal gaps to
+        # the card's right edge, rather than leaving the left-over as a band. A person with
+        # only two or three covers keeps them together on the left.
+        gap = self.GAP
+        if shown > 1 and (shown == self.COVERS or shown < self.filled):
+            margins = self.body.contentsMargins()
+            room = self.width() - margins.left() - margins.right()
+            gap = max(self.GAP, (room - shown * self.cover_size.width()) // (shown - 1))
+        if gap != self.row.spacing():
+            self.row.setSpacing(gap)
 
     def set_person(
         self, name: str, caption: str, items: Sequence[WallItem], ratings: Sequence[float],
@@ -438,7 +491,7 @@ class PersonCard(Card):
 AuthorCard = PersonCard  # the Books page's name for it
 
 
-class BooksView(QWidget):
+class BooksView(SpanLoading, QWidget):
     """Everything on the Books page under its title."""
 
     def __init__(self, ctx: AppContext) -> None:
@@ -464,22 +517,29 @@ class BooksView(QWidget):
         top.addWidget(self.span_note)
         grid.addLayout(top, 0, 0, 1, 6)
 
-        self.tiles = [StatTile() for _ in range(6)]
-        grid.addLayout(tile_row(self.tiles), 1, 0, 1, 6)
+        # The first three numbers on a bold books hero tile, the other three on small
+        # cards (the overhaul's mockups). `tiles` is still all six, in order.
+        self.stat_row = StatRow("books")
+        self.tiles = self.stat_row.tiles
+        grid.addWidget(self.stat_row, 1, 0, 1, 6)
 
         self.wall = CoverWall(ctx)
         self.wall_card = chart_card("Read", self.wall, " ")
         grid.addWidget(self.wall_card, 2, 0, 1, 4)
         self.per_year = BarChart(theme.AMBER, empty_text="No read dates yet", value_labels=True)
+        self.per_year.set_clickable(True)
+        self.per_year.index_clicked.connect(self._open_year)
         self.year_card = chart_card("Each year", self.per_year, " ")
         grid.addWidget(self.year_card, 2, 4, 1, 2)
 
-        self.genres = ShareList("No genres yet")
+        self.genres = ShareList("No genres yet", clickable=True)
+        self.genres.picked.connect(self._open_genre)
         self.genres_card = chart_card("Genres you read most", self.genres, " ")
         self.genres_missing = label("", role="caption", wrap=True)
         self.genres_card.body.addWidget(self.genres_missing)
         grid.addWidget(self.genres_card, 3, 0, 1, 2)
-        self.moods = ShareList("No moods yet")
+        self.moods = ShareList("No moods yet", clickable=True)
+        self.moods.picked.connect(self._open_mood)
         self.moods_card = chart_card("Moods", self.moods, " ")
         self.moods_missing = label("", role="caption", wrap=True)
         self.moods_card.body.addWidget(self.moods_missing)
@@ -507,6 +567,8 @@ class BooksView(QWidget):
         grid.addWidget(self.kind_card, 3, 4, 1, 2)
 
         self.stars = BarChart(theme.AMBER, empty_text="No stars yet", value_labels=True)
+        self.stars.set_clickable(True)
+        self.stars.index_clicked.connect(self._open_stars)
         self.stars_card = chart_card("Your stars", self.stars, " ")
         grid.addWidget(self.stars_card, 4, 0, 1, 3)
         # The same chart Anime has against MAL (approved 2026-10-16; it took Length's place).
@@ -531,13 +593,42 @@ class BooksView(QWidget):
             self.author_grid.addWidget(card, i // AUTHOR_COLUMNS, i % AUTHOR_COLUMNS)
         for column in range(AUTHOR_COLUMNS):
             self.author_grid.setColumnStretch(column, 1)
-        self.authors_card = chart_card("Most read authors", authors_box, " ")
-        grid.addWidget(self.authors_card, 5, 0, 1, 6)
+        self.hot = HotTakesCard(ctx, "books")
+        self.hot.picked.connect(self._open_take)
+        grid.addWidget(self.hot, 5, 0, 1, 6)
 
-        for row, weight in enumerate((0, 0, 4, 2, 2, 2)):
+        self.authors_card = chart_card("Most read authors", authors_box, " ")
+        grid.addWidget(self.authors_card, 6, 0, 1, 6)
+
+        for row, weight in enumerate((0, 0, 4, 2, 2, 0, 2)):
             grid.setRowStretch(row, weight)
         for column in range(6):
             grid.setColumnStretch(column, 1)
+
+    # -- what is behind a bar ----------------------------------------------
+
+    def _open(self, query) -> None:
+        open_details(self.ctx, self.window(), self.profile_id, query, "books")
+
+    def _open_take(self, row) -> None:
+        open_take(self.ctx, self.window(), self.profile_id, row)
+
+    def _open_year(self, index: int) -> None:
+        if self.stats is not None and index < len(self.stats.per_year):
+            self._open(partial(bookstats.reads_in_year, year=self.stats.per_year[index][0]))
+
+    def _open_stars(self, index: int) -> None:
+        if self.stats is not None:
+            rating = (index + 1) / 2
+            self._open(partial(bookstats.books_with_stars, rating=rating, span=self.stats.span))
+
+    def _open_genre(self, genre: str) -> None:
+        if self.stats is not None:
+            self._open(partial(bookstats.books_in_genre, genre=genre, span=self.stats.span))
+
+    def _open_mood(self, mood: str) -> None:
+        if self.stats is not None:
+            self._open(partial(bookstats.books_in_mood, mood=mood, span=self.stats.span))
 
     # -- data ---------------------------------------------------------------
 
@@ -546,9 +637,11 @@ class BooksView(QWidget):
         self.span = None  # "Report pages open on", once its years are known
         self.refresh()
 
+    @profile_guard
     def refresh(self) -> None:
         if not self.profile_id:
             return
+        self.generation += 1  # a span still being read is older than this
         conn = self.ctx.connect(self.profile_id)
         try:
             years = bookstats.years(conn)
@@ -557,35 +650,20 @@ class BooksView(QWidget):
                 self.span = years[0] if latest else "all"
             if self.span != "all" and self.span not in years:
                 self.span = "all"
-            stats = bookstats.load(conn, self.span)
+            stats = bookstats.load(conn, self.span, self.ctx.now())
         finally:
             conn.close()
         self.years = years
         self.span_bar.set_years(years)
         self.show_stats(stats)
 
-    def set_span(self, span: str) -> None:
-        """All time ("all") or one year. Everything on the page follows."""
-        if not self.profile_id:
-            return
-        self.span = span
-        conn = self.ctx.connect(self.profile_id)
-        try:
-            stats = bookstats.load(conn, span)
-        finally:
-            conn.close()
-
-        def switch() -> None:
-            self.show_stats(stats)
-
-        if self.isVisible():
-            motion.crossfade(self, switch)
-        else:
-            switch()
+    def loader(self, conn, span: str) -> BookStats:
+        return bookstats.load(conn, span, self.ctx.now())
 
     def show_stats(self, s: BookStats) -> None:
         self.stats = s
         self.span_bar.show_span(s.span)
+        self.hot.set_takes(s.hot, s.span)
         when = "in all" if s.span == "all" else f"in {s.span}"
         self.span_note.setText(
             f"{s.undated:,} read without a date count in All time only."
@@ -606,7 +684,7 @@ class BooksView(QWidget):
             [n for _, n in s.per_year],
             [y for y, _ in s.per_year],
             unit="books",
-            partial_last=bool(s.per_year) and s.per_year[-1][0] == str(self.ctx.now().year),
+            partial_last=bool(s.per_year) and s.per_year[-1][0] == s.this_year,
         )
         best = max(s.per_year, key=lambda kv: (kv[1], kv[0]), default=None)
         self.year_card.note.setText(
@@ -672,8 +750,9 @@ class BooksView(QWidget):
         )
 
     def _tiles(self, s: BookStats) -> None:
-        for widget, value in zip(self.tiles, book_tiles(s), strict=True):
-            widget.set(value)
+        values = book_tiles(s)
+        self.stat_row.set(values)
+        for widget, value in zip(self.tiles, values, strict=True):
             # A long title would push the tile wider than its share of the row.
             widget.detail.setText(
                 value.detail if len(value.detail) <= 30 else value.detail[:29] + "…"

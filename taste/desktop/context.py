@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import functools
 import sqlite3
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
@@ -21,7 +23,12 @@ class AppContext:
     clock: Any = None  # tests pin "now" for the Dashboard
     _prepared: set[str] = field(default_factory=set)
     _art: Any = None
+    _writes: Any = None
     threads: list[Any] = field(default_factory=list)  # short jobs to wait for at shutdown
+    closing: bool = False  # set by shutdown: a late timer starts nothing after it
+    # What a page refresh does when the profile's file is gone (see profile_guard). The
+    # main window sets it; without it the ProfileError goes on up.
+    on_profile_gone: Callable[[str | None], None] | None = None
 
     def now(self) -> datetime:
         return self.clock() if self.clock is not None else datetime.now(timezone.utc)
@@ -42,9 +49,23 @@ class AppContext:
             )
         return self._art
 
+    @property
+    def writes(self):
+        """The serial queue for writes from clicks, created on first use (it needs Qt)."""
+        if self._writes is None:
+            from taste.desktop.writes import WriteQueue  # local import: keeps this module Qt-free
+
+            self._writes = WriteQueue(self)
+        return self._writes
+
     def connect(self, profile_id: str) -> sqlite3.Connection:
-        """Open a profile's database on the calling thread. Close it when done."""
+        """Open a profile's database on the calling thread. Close it when done.
+
+        Raises ProfileError when the file is gone (deleted by the CLI, say): connecting
+        would quietly create an empty database in its place."""
         path = profiles.db_path(profile_id)
+        if not path.is_file():
+            raise profiles.ProfileError(f"The profile {profile_id!r} was deleted.")
         conn = db.connect(path, setup=str(path) not in self._prepared)
         self._prepared.add(str(path))
         return conn
@@ -55,8 +76,14 @@ class AppContext:
         self.threads.append(thread)
         return thread
 
+    def may_start_job(self, profile_id: str) -> bool:
+        """Whether a background job may start for this profile now: not while closing, and
+        not once its file is gone (connecting would create an empty database)."""
+        return not self.closing and profiles.exists(profile_id)
+
     def shutdown(self) -> None:
         """Stop image downloads and let short jobs finish when the window closes."""
+        self.closing = True
         for thread in self.threads:
             if thread.isRunning():
                 thread.wait(15000)
@@ -66,3 +93,22 @@ class AppContext:
 
     def forget(self, profile_id: str) -> None:
         self._prepared.discard(str(profiles.db_path(profile_id)))
+
+
+def profile_guard(method: Callable) -> Callable:
+    """For a page method that reads the profile (a refresh, a span change): when the
+    file is gone (deleted by the CLI, say), ctx.connect raises ProfileError, and a Qt
+    slot raising it reached nobody. This hands it to ctx.on_profile_gone instead. The
+    page needs `ctx` and `profile_id`."""
+
+    @functools.wraps(method)
+    def guarded(self, *args: Any, **kwargs: Any) -> Any:
+        try:
+            return method(self, *args, **kwargs)
+        except profiles.ProfileError:
+            if self.ctx.on_profile_gone is None:
+                raise
+            self.ctx.on_profile_gone(self.profile_id)
+            return None
+
+    return guarded

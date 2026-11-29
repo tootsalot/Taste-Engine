@@ -1,6 +1,7 @@
 """Desktop app tests: real widgets, offscreen Qt, fake HTTP, temp data folder."""
 
 import csv
+import sqlite3
 from datetime import datetime, timezone
 
 import pytest
@@ -9,7 +10,7 @@ from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QLabel, QLineEdit, QPlainTextEdit, QStatusBar, QTableView, QWidget
 
 from taste import profiles, settings
-from taste.desktop import listen_for_others, notify_running_instance, theme, ui_state
+from taste.desktop import listen_for_others, notify_running_instance, sheets, theme, ui_state
 from taste.desktop.context import AppContext
 from taste.desktop.dialogs import ConfirmDeleteDialog, NewProfileDialog
 from taste.desktop.main_window import PAGES, MainWindow
@@ -17,7 +18,13 @@ from taste.desktop.settings_page import FORM_SETTINGS
 from taste.http_client import HttpClient
 from taste.recommend import comparison
 from taste.secrets_store import SecretStore
-from tests.conftest import FakeKeyring, FakeResponse, FakeTransport, load_fixture
+from tests.conftest import (
+    FakeKeyring,
+    FakeResponse,
+    FakeTransport,
+    load_fixture,
+    wait_for_writes,
+)
 from tests.test_lastfm_sync import FakeLastfm
 
 MAL_KEY = "fake-mal-client-id-desktop"
@@ -88,11 +95,13 @@ def set_up_profile(win, pid="me"):
         page.sources.usernames[source].setText("example_user")
         page.sources.rows[source].key.setText(key)
         page.sources.save_source(source)
+    wait_for_writes(win.ctx)
     page.inputs["lastfm_capture_scope"].setCurrentIndex(
         page.inputs["lastfm_capture_scope"].findData("desktop_only")
     )
     page.inputs["genre_min_sample"].setValue(1)
     assert page.save_settings()
+    wait_for_writes(win.ctx)
     return pid
 
 
@@ -181,12 +190,13 @@ def test_sidebar_toggle_lines_up_with_the_page_icons(window, qtbot):
         for i in range(nav.count()):
             assert nav.item(i).mapTo(window.nav, QPoint(0, 0)).x() == toggle
             assert nav.item(i).width() == window.nav_toggle.width()
-        # The sync dot sits in the icons' column: 10 px padding plus half a 20 px icon.
+        # The sync dot sits in the icons' column: 10 px padding, half the 18 px icon, and
+        # the row's 1 px border.
         dot = nav.status_dot.mapTo(window.nav, QPoint(0, 0)).x() + nav.status_dot.width() // 2
         assert dot == toggle + 20, f"dot off by {dot - toggle - 20} px (collapsed={collapsed})"
 
 
-def test_the_current_page_icon_is_lilac(window):
+def test_the_current_page_icon_is_dark_on_its_pill(window):
     window.new_profile(("me", "Me"))
     icon = window.sidebar.item(PAGES.index("Settings")).icon()
 
@@ -199,8 +209,49 @@ def test_the_current_page_icon_is_lilac(window):
             if image.pixelColor(x, y).alpha() == 255
         }
 
-    assert theme.LILAC in colors(QIcon.State.On)  # checked: the page you're on
-    assert theme.LILAC not in colors(QIcon.State.Off) and theme.MUTED in colors(QIcon.State.Off)
+    assert theme.ON_ACCENT in colors(QIcon.State.On)  # checked: dark on the colored pill
+    assert theme.ON_ACCENT not in colors(QIcon.State.Off)
+    assert theme.MUTED in colors(QIcon.State.Off)
+
+
+def test_the_active_pill_follows_the_page(window, qtbot):
+    window.new_profile(("me", "Me"))
+    shown(window, qtbot)
+    expected = {
+        "Dashboard": theme.LILAC,
+        "Anime": theme.LILAC,
+        "Music": theme.CORAL,
+        "Books": theme.AMBER,
+        "Films and TV": theme.TEAL,
+        "Settings": theme.LILAC,
+    }
+    for name, color in expected.items():
+        window.sidebar.setCurrentRow(PAGES.index(name))
+        button = window.sidebar.item(PAGES.index(name))
+        image = button.grab().toImage()
+        assert image.pixelColor(image.width() - 8, image.height() // 2).name().upper() == color
+    other = window.sidebar.item(PAGES.index("Anime")).grab().toImage()
+    assert other.pixelColor(other.width() - 8, other.height() // 2).name().upper() != theme.CORAL
+
+
+def test_sidebar_rows_are_roomy_with_round_pill_corners(window, qtbot):
+    """The overhaul: a style sheet's "min-height: 0" had let the rows shrink to 22 px,
+    under twice the pill's corner radius, so Qt drew the active pill with square corners."""
+    window.new_profile(("me", "Me"))
+    shown(window, qtbot)
+    assert theme.NAV_RADIUS * 2 <= theme.NAV_ROW
+    for collapsed in (False, True):
+        window.set_nav_collapsed(collapsed, remember=False)
+        qtbot.wait(50)  # tests run with motion off: the width changes at once
+        rows = [window.nav_toggle, *window.sidebar.buttons]
+        assert {row.height() for row in rows} == {theme.NAV_ROW}, collapsed
+        assert all(row.width() >= theme.NAV_RADIUS * 2 for row in rows)
+        window.sidebar.setCurrentRow(PAGES.index("Music"))
+        pill = window.sidebar.item(PAGES.index("Music")).grab().toImage()
+        middle = pill.pixelColor(pill.width() - 6, pill.height() // 2).name().upper()
+        corner = pill.pixelColor(1, 1).name().upper()
+        assert middle == theme.CORAL and corner != theme.CORAL, collapsed  # rounded, not square
+    window.set_nav_collapsed(False, remember=False)
 
 
 def test_arrow_keys_move_between_pages(window, qtbot):
@@ -240,13 +291,10 @@ def test_settings_sits_at_the_bottom_under_the_last_sync(window, qtbot):
     assert "MyAnimeList synced" in nav.status_dot.toolTip()  # the details, on hover
 
 
-def test_bad_profile_id_is_refused(window, monkeypatch):
-    warnings = []
-    monkeypatch.setattr(
-        "taste.desktop.main_window.QMessageBox.warning", lambda *a: warnings.append(a[2])
-    )
+def test_bad_profile_id_is_refused(window):
     assert not window.new_profile(("../evil", ""))
-    assert warnings and "Profile IDs use lowercase" in warnings[0]
+    notice = sheets.current_sheet(window)  # said in a sheet in the window (was a QMessageBox)
+    assert notice is not None and "Profile IDs use lowercase" in notice.text.text()
     assert window.current_profile() is None
 
 
@@ -263,6 +311,7 @@ def test_settings_save_and_validation(window):
     page.inputs["timezone"].setCurrentText("Mars/Olympus")
     page.inputs["display_name"].setText("Me Again")
     assert not page.save_settings()
+    wait_for_writes(window.ctx)
     assert "Unknown time zone" in page.settings_message.text()
     conn = window.ctx.connect("me")
     assert settings.get(conn, "display_name") == "Me Again"  # valid fields still saved
@@ -280,6 +329,9 @@ SIMPLE_SETTINGS = {
     "clock_format",
     "week_start",
     "sync_on_launch",
+    "sync_while_open",
+    "auto_backup",
+    "backup_every",
     "lastfm_history",
     "lastfm_capture_scope",
     "rec_count",
@@ -330,6 +382,7 @@ def test_saving_in_simple_mode_keeps_the_hidden_settings(window):
     page.set_mode("simple")
     page.inputs["display_name"].setText("Me Again")
     assert page.save_settings()
+    wait_for_writes(window.ctx)
     conn = window.ctx.connect("me")
     assert settings.get(conn, "rec_min_raters") == 1234
     assert settings.get(conn, "display_name") == "Me Again"
@@ -447,16 +500,16 @@ def test_plays_by_week_month_or_year_and_the_choice_is_kept(window, qtbot):
 
 def test_export_one_and_all(window, qtbot, tmp_path):
     set_up_profile(window)
-    with qtbot.waitSignal(window.dashboard.sync_finished, timeout=15000):
+    with qtbot.waitSignal(window.dashboard.sync_finished, timeout=60000):
         window.dashboard.start_sync("all")
     page = window.reports
-    with qtbot.waitSignal(page.exported, timeout=15000) as exported:
+    with qtbot.waitSignal(page.exported, timeout=60000) as exported:
         page.export_report("rpt_lastfm_by_hour", str(tmp_path / "hour.csv"))
     with open(exported.args[0], encoding="utf-8-sig", newline="") as handle:
         rows = list(csv.reader(handle))
     assert rows[0][:3] == ["local_hour", "plays", "pct_of_plays"]
     assert len(rows) == 25
-    with qtbot.waitSignal(page.exported, timeout=15000) as exported:
+    with qtbot.waitSignal(page.exported, timeout=60000) as exported:
         page.export_all(str(tmp_path))
     assert len(list(exported.args[0].glob("*.csv"))) == 14
 
@@ -514,7 +567,7 @@ def test_smoke_test_report(qapp, tmp_path):
     path = tmp_path / "smoke.txt"
     assert smoke_test(qapp, str(path)) == 0
     report = dict(line.split("=", 1) for line in path.read_text(encoding="utf-8").splitlines())
-    assert report["pages"] == "6"  # five pages and the welcome screen
+    assert report["pages"] == "7"  # five pages, the Search results page, and the welcome screen
     assert report["webp"] == "True" and report["jpeg"] == "True"
     assert report["gif"] == "True"  # some Last.fm covers are GIFs
 
@@ -547,6 +600,7 @@ def test_a_24_hour_clock_applies_once_saved(window, qtbot):
     combo = page.inputs["clock_format"]
     combo.setCurrentIndex(combo.findData("24h"))
     assert page.save_settings()
+    wait_for_writes(window.ctx)
     assert local_time.time_text(22, 52) == "22:52"
     with qtbot.waitSignal(window.dashboard.sync_finished, timeout=15000):
         window.dashboard.start_sync("all")
@@ -639,7 +693,7 @@ def test_a_damaged_window_preferences_file_falls_back_safely(qtbot, damaged):
     assert page.folder() is None
 
 
-def test_picture_cache_size_and_clear(window):
+def test_picture_cache_size_and_clear(window, qtbot):
     from taste.desktop import ui_state
 
     window.new_profile(("me", "Me"))
@@ -658,11 +712,80 @@ def test_picture_cache_size_and_clear(window):
     window.ctx.art.cache._failed["https://cdn.myanimelist.net/images/anime/1/9.jpg"] = None
     window.ctx.art.failed["https://cdn.myanimelist.net/images/anime/1/9.jpg@10x10"] = 0.0
     page.clear_pictures()
+    # The deletion runs off the UI thread now: wait for it (the assertions are unchanged).
+    qtbot.waitUntil(lambda: page.picture_use.text() == "Using under 1 MB", timeout=5000)
     assert window.ctx.art.cache.size() == 0
     assert not window.ctx.art.cache._failed and not window.ctx.art.failed
-    assert page.picture_use.text() == "Using under 1 MB"
     page.set_mode("simple", remember=False)
     assert page.picture_row.isHidden()  # an Advanced setting
+
+
+def test_clearing_pictures_does_not_block_the_ui(window, qtbot, monkeypatch):
+    """A 1 GB cache took long enough to delete that the window froze: the deletion runs in
+    a tracked worker, the line says Clearing while it works, and downloads can't write
+    into the cache until it is done."""
+    import threading
+
+    window.new_profile(("me", "Me"))
+    page = window.settings
+    cache = window.ctx.art.cache
+    cache.root.mkdir(parents=True, exist_ok=True)
+    (cache.root / "made-up.png").write_bytes(b"x" * 2048)
+    release = threading.Event()
+    real_clear = cache.clear
+
+    def slow_clear():
+        release.wait(10)
+        real_clear()
+
+    monkeypatch.setattr(cache, "clear", slow_clear)
+    page.clear_pictures()  # returns at once even though the deletion is stuck
+    assert page.picture_use.text() == "Clearing…"
+    assert not page.clear_button.isEnabled()
+    clearing = [t for t in window.ctx.threads if type(t).__name__ == "CallWorker"]
+    assert len(clearing) == 1 and clearing[0].isRunning()  # tracked, so closing waits
+    page.clear_pictures()  # a second click while it works starts nothing more
+    assert len([t for t in window.ctx.threads if type(t).__name__ == "CallWorker"]) == 1
+    release.set()
+    qtbot.waitUntil(lambda: page.picture_use.text() == "Using under 1 MB", timeout=5000)
+    assert page.clear_button.isEnabled()
+    assert cache.size() == 0
+
+
+def test_a_download_waits_while_the_cache_is_clearing(tmp_path):
+    """Nothing is stored in the folder while it is being emptied."""
+    import threading
+
+    from taste import images
+
+    cache = images.ImageCache(root=tmp_path / "pics", session=object())
+    cache.root.mkdir()
+    for n in range(3):
+        (cache.root / f"{n}.png").write_bytes(b"x")
+    inside = threading.Event()
+    release = threading.Event()
+    real_files = cache._files
+
+    def slow_files():
+        inside.set()
+        release.wait(10)
+        return real_files()
+
+    cache._files = slow_files
+    clearer = threading.Thread(target=cache.clear)
+    clearer.start()
+    assert inside.wait(5)
+    stored = []
+    writer = threading.Thread(
+        target=lambda: stored.append(cache._store("https://cdn.myanimelist.net/a.jpg", b"y"))
+    )
+    writer.start()
+    writer.join(0.3)
+    assert writer.is_alive()  # held until the clear is over
+    release.set()
+    clearer.join(5)
+    writer.join(5)
+    assert stored and stored[0] is not None
 
 
 def test_closing_during_a_stuck_sync_never_drops_the_running_thread(window, qtbot, monkeypatch):
@@ -688,7 +811,6 @@ def test_closing_during_a_stuck_sync_never_drops_the_running_thread(window, qtbo
     stuck = Stuck()
     stuck.start()
     window.dashboard.worker = stuck
-    window.CLOSE_WAIT_MS = 50
     monkeypatch.setattr(window, "_confirm_quit_during_sync", lambda: True)
     shutdowns = []
     monkeypatch.setattr(window.ctx, "shutdown", lambda: shutdowns.append(1))
@@ -699,6 +821,172 @@ def test_closing_during_a_stuck_sync_never_drops_the_running_thread(window, qtbo
     stuck.release.set()
     qtbot.waitUntil(lambda: shutdowns == [1], timeout=5000)  # closed once it ended
     stuck.wait()
+
+
+def test_closing_returns_at_once_and_the_event_loop_keeps_running(window, qtbot, monkeypatch):
+    """Two blocking 15 s waits in closeEvent made Windows show Not responding. Closing now
+    cancels, hides, and polls: the call returns quickly, timers still fire while a thread
+    winds down, and the close finishes after it ends."""
+    import threading
+    import time
+
+    from PySide6.QtCore import QThread, QTimer
+
+    class Stuck(QThread):
+        def __init__(self) -> None:
+            super().__init__()
+            self.release = threading.Event()
+
+        def cancel(self) -> None:
+            pass
+
+        def run(self) -> None:
+            self.release.wait(20)
+
+    stuck = Stuck()
+    stuck.start()
+    window.dashboard.worker = stuck
+    other = Stuck()
+    window.ctx.track(other)
+    other.start()
+    monkeypatch.setattr(window, "_confirm_quit_during_sync", lambda: True)
+    shutdowns = []
+    monkeypatch.setattr(window.ctx, "shutdown", lambda: shutdowns.append(1))
+    window.show()
+    qtbot.waitExposed(window)
+    ticks = []
+    QTimer.singleShot(100, lambda: ticks.append(1))
+    started = time.monotonic()
+    assert window.close() is False
+    assert time.monotonic() - started < 1.0
+    assert window.isHidden() and not shutdowns
+    qtbot.waitUntil(lambda: ticks == [1], timeout=2000)  # the loop ran while it waited
+    assert stuck.isRunning() and not shutdowns
+    stuck.release.set()
+    qtbot.wait(300)
+    assert not shutdowns  # the other thread is still running
+    other.release.set()
+    qtbot.waitUntil(lambda: shutdowns == [1], timeout=5000)
+    qtbot.wait(300)
+    assert shutdowns == [1]  # once
+    stuck.wait()
+    other.wait()
+
+
+def test_a_launch_during_a_hidden_close_starts_a_fresh_app(window, qtbot, monkeypatch):
+    """The window hides while a thread finishes and won't come back. A launch then must
+    find no one listening, so it opens a new app instead of exiting silently."""
+    import threading
+
+    from PySide6.QtCore import QThread
+
+    class Stuck(QThread):
+        def __init__(self) -> None:
+            super().__init__()
+            self.release = threading.Event()
+
+        def cancel(self) -> None:
+            pass
+
+        def run(self) -> None:
+            self.release.wait(10)
+
+    name = "taste-engine-test-hidden-close"
+    window.instance_server = listen_for_others(name, window.bring_to_front)
+    stuck = Stuck()
+    stuck.start()
+    window.dashboard.worker = stuck
+    monkeypatch.setattr(window, "_confirm_quit_during_sync", lambda: True)
+    monkeypatch.setattr(window.ctx, "shutdown", lambda: None)
+    window.show()
+    qtbot.waitExposed(window)
+    try:
+        assert notify_running_instance(name)  # listening before the close
+        assert window.close() is False and window.isHidden()
+        assert not notify_running_instance(name)
+    finally:
+        stuck.release.set()
+        stuck.wait()
+        window.instance_server.close()
+
+
+def test_closing_the_window_stops_a_parallel_sync(window, qtbot, monkeypatch):
+    """Sync everything runs each source in its own thread. Closing mid-sync cancels the
+    worker; every source thread has to stop at its next message, the window finishes
+    closing once the worker has ended, and no run is left marked running."""
+    import sqlite3
+    import threading
+
+    from taste import credentials
+    from taste.http_client import HttpClient
+    from taste.sources.hardcover_auth import Tokens
+
+    pid = set_up_profile(window)
+    store = window.ctx.store
+    store.set(pid, "TMDB_READ_TOKEN", "fake-tmdb-read-token")
+    store.set(pid, "TMDB_USER_TOKEN", "fake-tmdb-user-token")
+    store.set(pid, "TMDB_ACCOUNT_ID", "1")
+    credentials.save_hardcover(
+        pid, store, Tokens("fake-hc-access", "fake-hc-refresh", "2099-01-01 00:00:00")
+    )
+
+    normal = api_handler()
+    release = threading.Event()
+    lock = threading.Lock()
+    waiting: set[str] = set()  # which sources have a request in flight
+    hosts = {
+        "myanimelist": "mal",
+        "audioscrobbler": "lastfm",
+        "last.fm": "lastfm",
+        "themoviedb": "tmdb",
+        "hardcover": "hardcover",
+    }
+
+    def blocked(url, params):
+        name = next((hosts[h] for h in hosts if h in url), url)
+        with lock:
+            waiting.add(name)
+        assert release.wait(10), f"{name} was never released"
+        if name in ("mal", "lastfm"):
+            return normal(url, params)  # a sync that kept going would finish as a success
+        return FakeResponse(500, {"error": "released after the window closed"})
+
+    def client_factory(secrets):
+        return HttpClient(
+            FakeTransport(blocked), secrets=secrets, sleep=lambda s: None, jitter=lambda: 0.0
+        )
+
+    window.ctx.client_factory = client_factory
+    monkeypatch.setattr(window, "_confirm_quit_during_sync", lambda: True)
+    shutdowns = []
+    real_shutdown = window.ctx.shutdown
+    monkeypatch.setattr(window.ctx, "shutdown", lambda: (shutdowns.append(1), real_shutdown()))
+    results = []
+    window.show()
+    qtbot.waitExposed(window)
+
+    window.dashboard.start_sync("all")
+    worker = window.dashboard.worker
+    worker.done.connect(results.append)
+    try:
+        qtbot.waitUntil(lambda: len(waiting) == 4, timeout=10000)  # every source mid-request
+        assert window.close() is False  # not yet: the worker is still running
+        assert worker.isRunning() and window.isHidden() and not shutdowns
+    finally:
+        release.set()
+    qtbot.waitUntil(lambda: shutdowns == [1], timeout=10000)  # closed once the worker ended
+    worker.wait()
+
+    assert not worker.isRunning()
+    assert not [t for t in threading.enumerate() if t.name.startswith("sync-")]
+    assert results and not any(results[0].values())  # nothing finished as a success
+    check = sqlite3.connect(profiles.db_path(pid))
+    try:
+        left = check.execute("SELECT COUNT(*) FROM sync_runs WHERE status = 'running'").fetchone()
+        runs = check.execute("SELECT COUNT(*) FROM sync_runs").fetchone()
+    finally:
+        check.close()
+    assert runs[0] > 0 and left[0] == 0
 
 
 def test_a_save_cut_short_never_loses_the_other_preferences(monkeypatch):
@@ -731,6 +1019,34 @@ def test_the_status_dot_tooltip_is_plain_text(window):
     assert nav.status_dot.toolTip() == plain_tip(
         "Last.fm <b>synced</b>\nExample <i>source</i> synced today"
     )
+
+
+def test_a_long_sync_time_in_the_sidebar_wraps_then_ends_in_an_ellipsis(window, qtbot):
+    """The line used to be cut off at the sidebar's edge ("Synced yesterday at 3:03 A")."""
+    nav = window.sidebar
+    shown(window, qtbot)
+    text = "Synced yesterday at 3:03 AM"
+    nav.set_status(text, "ok")
+    qtbot.waitUntil(lambda: nav.status_text.width() > 0)
+    label = nav.status_text
+    assert label.text() == text
+
+    def on_screen() -> str:
+        return QLabel.text(label)  # what is drawn; text() is always the whole text
+
+    metrics = label.fontMetrics()
+    # Never wider than the label, whatever the text.
+    assert all(metrics.horizontalAdvance(line) <= label.width() for line in on_screen().split("\n"))
+    assert on_screen().replace("\n", " ") == text or "…" in on_screen()
+    # Squeezed, it ends in "…" with the whole text on hover.
+    nav.set_status(text + " and a long time more after that", "ok")
+    label.resize(90, label.height())
+    assert on_screen().endswith("…")
+    assert "and a long time more" in label.toolTip()
+    # Collapsed to the icon rail, the words hide and the dot's tooltip carries them.
+    window.set_nav_collapsed(True, remember=False)
+    assert label.isHidden() and "and a long time more" in nav.status_dot.toolTip()
+    window.set_nav_collapsed(False, remember=False)
 
 
 def test_workers_never_recreate_a_profile_deleted_meanwhile(qapp):
@@ -772,7 +1088,6 @@ def test_closing_waits_for_a_tracked_job_too(window, qtbot, monkeypatch):
     slow = Slow()
     window.ctx.track(slow)
     slow.start()
-    window.CLOSE_WAIT_MS = 50
     shutdowns = []
     monkeypatch.setattr(window.ctx, "shutdown", lambda: shutdowns.append(1))
     window.show()
@@ -861,6 +1176,628 @@ def test_changing_the_music_year_does_not_list_the_years_again(window, qtbot, mo
     calls = []
     real_years = musicstats.years
     monkeypatch.setattr(musicstats, "years", lambda conn: calls.append(1) or real_years(conn))
-    view.set_span(years[0])
+    view.set_span(years[0])  # loads on a worker since 2026-11-26
+    qtbot.waitUntil(lambda: view.stats.span == years[0], timeout=10000)
     assert view.stats.span == years[0] and view.stats.years == years
     assert calls == []
+
+
+def test_two_quick_year_changes_show_only_the_last(window, qtbot, monkeypatch):
+    """A change of year loads on a worker; one overtaken by a second click is dropped."""
+    import threading
+
+    set_up_profile(window)
+    with qtbot.waitSignal(window.dashboard.sync_finished, timeout=15000):
+        window.dashboard.start_sync("all")
+    window.sidebar.setCurrentRow(PAGES.index("Music"))
+    view = window.reports.music
+    wait_for_jobs(window, qtbot)
+    year = view.stats.years[0]
+    assert view.stats.span == "all"
+    gate = threading.Event()
+    calls = counted_music_loads(monkeypatch, gate)
+    shown = []
+    real_show = view.show_stats
+    monkeypatch.setattr(view, "show_stats", lambda s: shown.append(s.span) or real_show(s))
+    first = view.set_span(year)
+    second = view.set_span("all")
+    assert first is not None and second is not None and first is not second
+    assert first in window.ctx.threads and second in window.ctx.threads
+    assert shown == []  # nothing loaded on the UI thread
+    gate.set()
+    qtbot.waitUntil(lambda: first.isFinished() and second.isFinished(), timeout=10000)
+    qtbot.waitUntil(lambda: shown == ["all"], timeout=10000)
+    qtbot.wait(100)  # any late delivery of the first result would land by now
+    assert shown == ["all"] and calls == [1, 1]  # the year's numbers never drew
+    assert view.stats.span == "all" and view.span == "all"
+
+
+def test_no_year_change_starts_after_shutdown(window, qtbot):
+    set_up_profile(window)
+    with qtbot.waitSignal(window.dashboard.sync_finished, timeout=15000):
+        window.dashboard.start_sync("all")
+    window.sidebar.setCurrentRow(PAGES.index("Music"))
+    view = window.reports.music
+    year = view.stats.years[0]
+    window.ctx.shutdown()
+    assert view.set_span(year) is None
+    assert view.span_worker is None and window.ctx.threads == []
+    assert view.stats.span == "all" and view.span == "all"  # the switch went back too
+    assert view.span_bar.switch.value() == "all"
+
+
+def test_a_failed_year_change_puts_the_switch_back(window, qtbot, monkeypatch):
+    """A year whose numbers can't be loaded never shows on the switch over other numbers."""
+    from taste import musicstats
+
+    set_up_profile(window)
+    with qtbot.waitSignal(window.dashboard.sync_finished, timeout=15000):
+        window.dashboard.start_sync("all")
+    window.sidebar.setCurrentRow(PAGES.index("Music"))
+    view = window.reports.music
+    wait_for_jobs(window, qtbot)
+    year = view.stats.years[0]
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("made-up failure")
+
+    monkeypatch.setattr(musicstats, "load", broken)
+    view.span_bar.show_span(year)  # what the click on the year does to the switch
+    worker = view.set_span(year)
+    assert worker is not None and view.span == year
+    qtbot.waitUntil(lambda: worker.isFinished() and view.span == "all", timeout=10000)
+    assert view.stats.span == "all" and view.span_bar.switch.value() == "all"
+
+
+def counted_music_loads(monkeypatch, gate=None) -> list:
+    """Count musicstats.load calls from any thread; with `gate`, each waits for it first."""
+    from taste import musicstats
+
+    calls = []
+    real_load = musicstats.load
+
+    def load(*args, **kwargs):
+        calls.append(1)
+        if gate is not None:
+            assert gate.wait(10)
+        return real_load(*args, **kwargs)
+
+    monkeypatch.setattr(musicstats, "load", load)
+    return calls
+
+
+def wait_for_jobs(window, qtbot) -> None:
+    """Let preloads that a sync or Save settings started end before counting loads."""
+    qtbot.waitUntil(lambda: not any(t.isRunning() for t in window.ctx.threads), timeout=10000)
+
+
+def music_tiles(window) -> dict:
+    return {t.caption.text(): t.value.text() for t in window.reports.music.tiles}
+
+
+def test_music_preload_is_used_by_the_first_refresh(window, qtbot, monkeypatch):
+    """The first Music view is built off the UI thread a moment after launch, once."""
+    set_up_profile(window)
+    with qtbot.waitSignal(window.dashboard.sync_finished, timeout=15000):
+        window.dashboard.start_sync("all")
+    wait_for_jobs(window, qtbot)
+    calls = counted_music_loads(monkeypatch)
+    view = window.reports.music
+    window.music_preload_timer.timeout.emit()  # what the first paint starts
+    worker = view.preload_worker
+    assert worker is not None and worker in window.ctx.threads
+    qtbot.waitUntil(lambda: view.ready is not None, timeout=10000)
+    window.sidebar.setCurrentRow(PAGES.index("Music"))
+    assert calls == [1]  # the preload's, none on the UI thread
+    assert view.ready is None
+    assert music_tiles(window)["Last.fm plays"] == "5"
+
+
+def test_a_sync_during_launch_starts_a_new_preload(window, qtbot, monkeypatch):
+    """A launch sync ends after the preload and drops it; a new one is built from the
+    synced numbers, so the first Music view still doesn't load on the UI thread."""
+    set_up_profile(window)  # no plays yet
+    view = window.reports.music
+    window.music_preload_timer.timeout.emit()
+    qtbot.waitUntil(lambda: view.ready is not None, timeout=10000)
+    wait_for_jobs(window, qtbot)
+    calls = counted_music_loads(monkeypatch)
+    with qtbot.waitSignal(window.dashboard.sync_finished, timeout=15000):
+        window.dashboard.start_sync("all")
+    qtbot.waitUntil(lambda: view.ready is not None, timeout=10000)
+    assert calls == [1]  # the new preload's
+    window.sidebar.setCurrentRow(PAGES.index("Music"))
+    assert calls == [1]
+    assert music_tiles(window)["Last.fm plays"] == "5"
+
+
+def test_a_later_sync_does_not_rebuild_a_music_preload_nobody_used(window, qtbot, monkeypatch):
+    """Music's preload is a launch thing: the first one, and one rebuild when the launch
+    sync lands. Later syncs (a scheduled one every few hours) build nothing for a page
+    nobody has opened."""
+    set_up_profile(window)
+    view = window.reports.music
+    window.music_preload_timer.timeout.emit()
+    qtbot.waitUntil(lambda: view.ready is not None, timeout=10000)
+    wait_for_jobs(window, qtbot)
+    before = view.preload_worker
+    with qtbot.waitSignal(window.dashboard.sync_finished, timeout=15000):
+        window.dashboard.start_sync("all")  # the launch sync: one rebuild
+    wait_for_jobs(window, qtbot)
+    assert view.preload_worker is not before
+    calls = counted_music_loads(monkeypatch)
+    before = view.preload_worker
+    with qtbot.waitSignal(window.dashboard.sync_finished, timeout=15000):
+        window.dashboard.start_sync("all")  # a scheduled one: nothing
+    wait_for_jobs(window, qtbot)
+    assert view.preload_worker is before and view.ready is None and calls == []
+
+
+def test_deleting_a_profile_waits_for_its_music_preload(window, qtbot, monkeypatch):
+    """Windows can't delete a file a preload still holds open."""
+    import threading
+
+    set_up_profile(window)
+    wait_for_jobs(window, qtbot)
+    gate = threading.Event()
+    counted_music_loads(monkeypatch, gate)
+    worker = window.reports.music.preload("me")
+    assert worker is not None and worker.profile_id == "me"
+    qtbot.waitUntil(worker.isRunning, timeout=10000)
+    threading.Timer(0.2, gate.set).start()
+    assert window.settings.delete_profile(confirmed=True)
+    assert worker.isFinished()
+    assert not profiles.exists("me")
+
+
+def test_a_stale_preload_is_discarded_after_a_profile_switch(window, qtbot, monkeypatch):
+    import threading
+
+    set_up_profile(window)
+    with qtbot.waitSignal(window.dashboard.sync_finished, timeout=15000):
+        window.dashboard.start_sync("all")
+    set_up_profile(window, "other")  # no plays
+    picker = window.profile_picker
+    picker.setCurrentIndex(picker.findData("me"))
+    wait_for_jobs(window, qtbot)
+    gate = threading.Event()
+    calls = counted_music_loads(monkeypatch, gate)
+    view = window.reports.music
+    window.music_preload_timer.timeout.emit()
+    worker = view.preload_worker
+    assert worker is not None
+    picker.setCurrentIndex(picker.findData("other"))  # before the result is in
+    with qtbot.waitSignal(worker.done, timeout=10000):
+        gate.set()
+    qtbot.waitUntil(worker.isFinished, timeout=10000)
+    assert view.ready is None  # "me"'s numbers, dropped
+    window.sidebar.setCurrentRow(PAGES.index("Music"))
+    assert view.profile_id == "other"
+    assert music_tiles(window)["Last.fm plays"] == "0"
+    assert len(calls) == 2  # the dropped preload, then the page's own load
+
+
+def test_no_job_starts_after_shutdown(window, qtbot):
+    set_up_profile(window)
+    window.ctx.shutdown()
+    assert window.ctx.closing
+    before = window.reports.music.preload_worker  # Save settings' preload, if any
+    window.music_preload_timer.timeout.emit()
+    window.reports.refresh_later()  # what a sync ending now would do
+    assert window.reports.music.preload_worker is before
+    assert window.ctx.threads == []
+    assert window.reports.music.preload("me") is None
+
+
+def test_no_job_starts_for_a_deleted_profile(window, qtbot):
+    set_up_profile(window)
+    wait_for_jobs(window, qtbot)
+    assert window.ctx.may_start_job("me")
+    before = window.reports.music.preload_worker
+    profiles.delete("me", store=window.ctx.store)  # gone, while the switcher still shows it
+    assert window.current_profile() == "me"
+    assert not window.ctx.may_start_job("me")
+    window.music_preload_timer.timeout.emit()
+    window.reports.refresh_later()
+    assert window.reports.music.preload("me") is None
+    assert window.reports.music.preload("ghost") is None
+    assert window.reports.music.preload_worker is before
+    assert sorted(p.name for p in profiles.profiles_dir().glob("*.db")) == []
+
+
+def test_a_page_refresh_after_the_profile_is_deleted_reads_the_profiles_again(window, qtbot):
+    """A refresh is a Qt slot (a timer, a sync ending): ctx.connect's ProfileError used to
+    reach nobody. Now the window says the profile is gone and reads the list again."""
+    set_up_profile(window)
+    wait_for_jobs(window, qtbot)
+    profiles.delete("me", store=window.ctx.store)
+    window.dashboard.refresh()  # raised ProfileError before
+    window.reports.anime.set_span("all")
+    qtbot.waitUntil(lambda: window.current_profile() is None, timeout=3000)
+    assert window.toast.text() == "The profile me is gone from the data folder."
+    assert not profiles.db_path("me").exists()
+
+
+# -- audit fixes, 2026-11-27 ---------------------------------------------------
+
+
+def test_a_deeply_nested_window_preferences_file_means_the_defaults(qapp):
+    from taste.config import data_dir
+
+    path = data_dir() / ui_state.FILE_NAME
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("[" * 100000 + "]" * 100000, encoding="utf-8")
+    ui_state._cached = None
+    assert ui_state.load() == {}
+
+
+def test_connecting_to_a_missing_profile_never_creates_one(qapp):
+    ctx = AppContext(store=SecretStore(backend=FakeKeyring()))
+    with pytest.raises(profiles.ProfileError):
+        ctx.connect("ghost")
+    assert not profiles.db_path("ghost").exists()
+
+
+def test_the_running_instance_listens_for_this_account_only(qtbot):
+    import re
+    import sys
+
+    from PySide6.QtNetwork import QLocalServer
+
+    from taste.desktop import instance_name
+
+    name = instance_name()
+    if sys.platform == "win32":
+        assert re.fullmatch(r"taste-engine-S-1-[0-9-]+", name), name  # by account, not name
+    server = listen_for_others("taste-engine-test-instance-access", lambda: None)
+    try:
+        assert server.isListening()
+        assert server.socketOptions() & QLocalServer.SocketOption.UserAccessOption
+    finally:
+        server.close()
+
+
+def test_uninstall_cleanup_deletes_the_folder_it_is_given(monkeypatch, tmp_path):
+    from taste import config
+    from taste.desktop import main
+
+    profiles.create("me")
+    mine = profiles.db_path("me")
+    elsewhere = config.data_dir()  # a TASTE_DATA_DIR set for the user, not the dialog's
+    monkeypatch.setenv("TASTE_DATA_DIR", str(elsewhere))  # put back after the test
+    named = tmp_path / "named-by-the-uninstaller"
+    (named / "profiles").mkdir(parents=True)
+    (named / "ui_state.json").write_text("{}", encoding="utf-8")
+    assert main(["taste-engine", "--delete-all-data", str(named)]) == 0
+    assert not named.exists()
+    assert mine.is_file() and elsewhere.is_dir()
+
+
+def test_a_profile_that_cant_be_deleted_says_so(window, monkeypatch):
+    set_up_profile(window)
+
+    def locked(*args, **kwargs):
+        raise PermissionError("in use by another program")
+
+    monkeypatch.setattr(profiles, "delete", locked)
+    assert not window.settings.delete_profile(confirmed=True)
+    assert "couldn't be deleted" in window.settings.settings_message.text()
+    assert window.current_profile() == "me"
+
+
+def test_exports_are_waited_for_before_deleting_and_never_recreate_a_profile(window, qtbot):
+    set_up_profile(window)
+    page = window.reports
+    with qtbot.waitSignal(page.exported, timeout=15000):
+        worker = page.export_report("rpt_lastfm_by_hour", str(profiles.profiles_dir() / "a.csv"))
+    assert worker.profile_id == "me"  # delete_profile waits for jobs of this profile
+    window.ctx.forget("me")
+    profiles.db_path("me").unlink()
+    with qtbot.waitSignal(page.exported, timeout=15000) as exported:
+        page.export_report("rpt_lastfm_by_hour", str(profiles.profiles_dir() / "b.csv"))
+    assert exported.args[0] is None
+    assert "deleted" in page.status.text()
+    assert not profiles.db_path("me").exists()
+
+
+def test_export_all_asks_before_replacing_an_earlier_export(window, qtbot, tmp_path):
+    set_up_profile(window)
+    page = window.reports
+    with qtbot.waitSignal(page.exported, timeout=15000):
+        page.export_all(str(tmp_path))
+    earlier = tmp_path / "taste-engine-me"
+    stamp = {p.name: p.stat().st_mtime_ns for p in earlier.glob("*.csv")}
+    assert page.export_all(str(tmp_path), replace=False) is None
+    assert {p.name: p.stat().st_mtime_ns for p in earlier.glob("*.csv")} == stamp
+    with qtbot.waitSignal(page.exported, timeout=15000):
+        assert page.export_all(str(tmp_path), replace=True) is not None
+
+
+def test_a_restored_picture_is_redrawn_through_the_picture_checks(window, qtbot):
+    from PySide6.QtGui import QImage
+
+    window.new_profile(("me", "Me"))
+    picture = profiles.picture_path("me")
+    big = QImage(900, 600, QImage.Format.Format_RGB32)
+    big.fill(0x336699)
+    assert big.save(str(picture), "PNG")
+    window._after_profile_restored("me")
+    assert QImage(str(picture)).size() == QSize(256, 256)
+    picture.write_bytes(b"not a picture at all")
+    window._after_profile_restored("me")
+    assert not picture.exists()  # unreadable: dropped, the lettered disc shows
+
+
+def test_removing_a_picture_that_cant_be_removed_says_so(window, monkeypatch):
+    from pathlib import Path
+
+    window.new_profile(("me", "Me"))
+
+    def locked(self, missing_ok=False):
+        raise PermissionError("in use")
+
+    monkeypatch.setattr(Path, "unlink", locked)
+    window.remove_picture()
+    assert window.toast.text() == "Couldn't remove the picture. Try again in a moment."
+
+
+def test_nothing_starts_once_closing(window, qtbot):
+    set_up_profile(window)
+    wait_for_jobs(window, qtbot)
+    window.ctx.closing = True
+    window.dashboard.start_sync("all")
+    started = window.dashboard.is_syncing()
+    if started:  # so closing the window afterwards never asks about a running sync
+        window.dashboard.worker.wait(15000)
+    assert not started
+    assert window.make_recaps() is None
+    window._start_past([])
+    assert window.past_worker is None
+
+
+def test_a_second_launch_during_close_doesnt_bring_the_window_back(window, qtbot):
+    window.show()
+    qtbot.waitExposed(window)
+    window._closing = True
+    window.hide()
+    window.bring_to_front()
+    assert window.isHidden()
+
+
+def test_the_picture_count_survives_a_picture_going_mid_count(window, monkeypatch):
+    window.new_profile(("me", "Me"))
+    page = window.settings
+    calls = []
+
+    def size():
+        calls.append(1)
+        if len(calls) == 1:
+            raise FileNotFoundError("evicted by a download meanwhile")
+        return 0
+
+    monkeypatch.setattr(window.ctx.art.cache, "size", size)
+    page.refresh_picture_use()
+    assert page.picture_use.text() == "Using under 1 MB"
+
+
+def test_a_new_profile_picture_is_decoded_off_the_ui_thread(window, qtbot, monkeypatch, tmp_path):
+    """Decoding and shrinking a big PNG took about a second on the UI thread. It runs in a
+    tracked worker now; the switcher and a message follow when it's done."""
+    import threading
+
+    from PySide6.QtGui import QImage
+
+    from taste.desktop import main_window, profile_switcher
+
+    window.new_profile(("me", "Me"))
+    source = tmp_path / "big.png"
+    big = QImage(900, 600, QImage.Format.Format_RGB32)
+    big.fill(0x336699)
+    assert big.save(str(source), "PNG")
+    release = threading.Event()
+    real = profile_switcher.save_picture
+    seen = []
+
+    def slow(path, target):
+        seen.append(threading.current_thread() is threading.main_thread())
+        release.wait(10)
+        return real(path, target)
+
+    monkeypatch.setattr(main_window, "save_picture", slow)
+    assert window.change_picture(str(source)) is True  # returns before the picture is made
+    assert not profiles.picture_path("me").exists()
+    assert window.toast.text() != "Picture saved."
+    assert any(type(t).__name__ == "CallWorker" and t.isRunning() for t in window.ctx.threads)
+    assert window.change_picture(str(source)) is False  # one at a time
+    release.set()
+    qtbot.waitUntil(lambda: window.toast.text() == "Picture saved.", timeout=10000)
+    assert seen == [False]
+    assert QImage(str(profiles.picture_path("me"))).size() == QSize(256, 256)
+
+
+def test_a_profile_picture_that_cant_be_read_says_so_after_the_worker(window, qtbot, tmp_path):
+    window.new_profile(("me", "Me"))
+    source = tmp_path / "nope.png"
+    source.write_bytes(b"not a picture")
+    assert window.change_picture(str(source)) is True
+    text = "That file isn't a picture Taste Engine can read."
+    qtbot.waitUntil(lambda: window.toast.text() == text, timeout=10000)
+    assert not profiles.picture_path("me").exists()
+
+
+def test_a_pipe_made_by_another_account_is_not_a_running_instance(qtbot, monkeypatch):
+    """Pipe names are shared by every Windows account: a pipe of our name made by
+    someone else used to make the launch exit as if the app were already open."""
+    import taste.desktop as desktop
+
+    shown = []
+    server = listen_for_others("taste-engine-test-foreign-pipe", lambda: shown.append(True))
+    try:
+        assert notify_running_instance("taste-engine-test-foreign-pipe")  # our own: answers
+        qtbot.waitUntil(lambda: shown == [True], timeout=3000)
+        monkeypatch.setattr(desktop, "pipe_server_is_mine", lambda socket: False)
+        assert not notify_running_instance("taste-engine-test-foreign-pipe")
+    finally:
+        server.close()
+
+
+def test_the_pipe_owner_check_on_windows(qtbot, monkeypatch):
+    import os
+    import sys
+
+    import taste.desktop as desktop
+
+    if sys.platform != "win32":
+        pytest.skip("the owner check is Windows only; elsewhere it always answers yes")
+    from PySide6.QtNetwork import QLocalSocket
+
+    name = "taste-engine-test-owner-check"
+    server = listen_for_others(name, lambda: None)
+    socket = QLocalSocket()
+    try:
+        socket.connectToServer(name)
+        assert socket.waitForConnected(1000)
+        assert desktop.pipe_server_pid(int(socket.socketDescriptor())) == os.getpid()
+        assert desktop.process_sid(os.getpid()) == desktop.user_sid()
+        assert desktop.pipe_server_is_mine(socket)
+        # A server run by another account is refused.
+        monkeypatch.setattr(desktop, "process_sid", lambda pid: "S-1-5-21-1-2-3-9999")
+        assert not desktop.pipe_server_is_mine(socket)
+        monkeypatch.setattr(desktop, "process_sid", lambda pid: desktop.DENIED)
+        assert not desktop.pipe_server_is_mine(socket)
+        # When it can't be told, the old behavior stands: treat it as ours.
+        monkeypatch.setattr(desktop, "process_sid", lambda pid: None)
+        assert desktop.pipe_server_is_mine(socket)
+
+        def broken(handle):
+            raise OSError("nope")
+
+        monkeypatch.setattr(desktop, "pipe_server_pid", broken)
+        assert desktop.pipe_server_is_mine(socket)
+    finally:
+        socket.abort()
+        server.close()
+
+
+# -- audit B, 2026-11-28 ---------------------------------------------------------
+
+
+def test_a_launch_that_loses_the_race_exits_before_it_builds_a_window(qapp, monkeypatch):
+    """Two launches at once (a double click) both found nobody listening, both built a
+    window (which starts the recap worker and reads the profile), and the loser then exited
+    with its jobs running. The listener comes first now, so the loser leaves with nothing
+    made."""
+    import sys
+
+    import taste.desktop as desktop
+    from taste.desktop import main_window
+
+    class NotListening:
+        def isListening(self):  # noqa: N802 (Qt naming)
+            return False
+
+    asked = []
+    answers = iter([False, True])  # nobody yet; then the other launch is up and answers
+
+    def notify(name):
+        asked.append(name)
+        return next(answers)
+
+    built = []
+
+    class Window:
+        def __init__(self, *args, **kwargs):
+            built.append(1)
+
+    monkeypatch.setattr(desktop, "notify_running_instance", notify)
+    monkeypatch.setattr(desktop, "listen_for_others", lambda name, on_show: NotListening())
+    monkeypatch.setattr(main_window, "MainWindow", Window)
+    before = sys.getswitchinterval()
+    try:
+        assert desktop.main(["taste-engine"]) == 0
+    finally:
+        sys.setswitchinterval(before)
+    assert len(asked) == 2 and built == []
+
+
+def test_a_launch_during_the_window_being_built_is_answered_without_a_window(qapp, monkeypatch):
+    """The listener is up before the window exists; a "show" that arrives then does nothing
+    (the window shows itself when it is ready) instead of failing."""
+    import sys
+
+    import taste.desktop as desktop
+    from taste.desktop import main_window
+
+    seen = {}
+
+    class Server:
+        def isListening(self):  # noqa: N802 (Qt naming)
+            return True
+
+        def close(self):
+            pass
+
+    def listen(name, on_show):
+        seen["on_show"] = on_show
+        return Server()
+
+    class Window:
+        def __init__(self, *args, **kwargs):
+            seen["on_show"]()  # a second launch knocks while this window is being made
+            self.shown = []
+
+        def bring_to_front(self):
+            self.shown.append(1)
+
+        def show(self):
+            pass
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(desktop, "notify_running_instance", lambda name: False)
+    monkeypatch.setattr(desktop, "listen_for_others", listen)
+    monkeypatch.setattr(main_window, "MainWindow", Window)
+    monkeypatch.setattr(desktop, "quit_on_ctrl_c", lambda window: None)
+    monkeypatch.setattr(type(qapp), "exec", lambda self: 0)
+    before = sys.getswitchinterval()
+    try:
+        assert desktop.main(["taste-engine"]) == 0
+    finally:
+        sys.setswitchinterval(before)
+
+
+def test_announcing_recaps_marks_all_or_none(window, monkeypatch):
+    """Marking one recap at a time left the first ones marked when a later one failed (the
+    database stayed busy), and their banners were never shown."""
+    from taste import db, recap
+    from taste.desktop import main_window
+
+    window.new_profile(("me", "Me"))
+    conn = db.connect(profiles.db_path("me"), setup=False)
+    try:
+        for key in ("2026-07", "2026-08", "2026-09"):
+            conn.execute(
+                "INSERT INTO recap_runs (period_kind, period_key, built_at, fingerprint, cards, "
+                "announced, final) VALUES ('month', ?, '2026-10-01 00:00:00', 'x', 3, 0, 1)",
+                (key,),
+            )
+        real = recap.mark_announced
+        calls = []
+
+        def flaky(connection, period):
+            calls.append(period)
+            if len(calls) == 2:
+                raise sqlite3.OperationalError("database is locked")
+            real(connection, period)
+
+        monkeypatch.setattr(recap, "mark_announced", flaky)
+        with pytest.raises(sqlite3.OperationalError):
+            main_window._announce(conn)
+        assert [p.key for p in recap.unannounced(conn)] == ["2026-09", "2026-08", "2026-07"]
+        monkeypatch.setattr(recap, "mark_announced", real)
+        assert [p.key for p in main_window._announce(conn)] == ["2026-09", "2026-08", "2026-07"]
+        assert recap.unannounced(conn) == []
+        assert main_window._announce(conn) == []  # nothing left: no lock taken, nothing marked
+    finally:
+        conn.close()

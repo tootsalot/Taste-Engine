@@ -6,6 +6,7 @@ the Settings page, the CLI, and the report views all agree.
 
 from __future__ import annotations
 
+import math
 import sqlite3
 from dataclasses import dataclass
 from typing import Any
@@ -46,6 +47,13 @@ STANDARD_SCOPE_NOTES = {
 CLOCK_FORMATS = {"12h": "12-hour (10:52 PM)", "24h": "24-hour (22:52)"}
 WEEK_STARTS = {"sunday": "Sunday", "monday": "Monday"}
 SYNC_ON_LAUNCH = {"off": "Off", "launch": "Every time the app opens", "daily": "Once a day"}
+SYNC_WHILE_OPEN = {"off": "Off", "3h": "Every 3 hours", "6h": "Every 6 hours"}
+SYNC_WHILE_OPEN_HOURS = {"3h": 3, "6h": 6}
+# How often a profile is backed up automatically, and how many backups are kept (the
+# defaults are what every profile did before these were settings).
+BACKUP_EVERY = {"daily": "Daily", "weekly": "Weekly", "monthly": "Monthly (every 30 days)"}
+BACKUP_EVERY_DAYS = {"daily": 1, "weekly": 7, "monthly": 30}
+BACKUP_KEEP = {"2": "The last 2", "4": "The last 4", "8": "The last 8", "12": "The last 12"}
 LASTFM_HISTORY = {
     "all": "All of it",
     "5": "The last 5 years",
@@ -94,6 +102,7 @@ DASHBOARD_CARDS = {
     "recent": "Recently finished",
     "repeat": "On repeat",
     "weeks": "Plays per week",
+    "trend": "Taste over time",
     "genres": "Genres vs MAL",
     "books": "Recently read",
     "films": "Films rated",
@@ -120,6 +129,7 @@ GROUPS = [
     "Recommendations",
     "Recaps",
     "Syncing and storage",
+    "Backups",
 ]
 FORM_GROUPS = GROUPS[1:]
 
@@ -279,6 +289,42 @@ SETTINGS: list[Setting] = [
         "How many artists and tracks each month keeps in the monthly report exports.",
         minimum=1,
         maximum=1000,
+        group="Reports",
+        advanced=True,
+    ),
+    Setting(
+        "hot_takes_min_mal",
+        "MAL scorers before a hot take",
+        "int",
+        100,
+        "A show counts in the Anime page's Hot takes only once this many people have scored it "
+        "on MAL, so an average from a few early scores can't top the list.",
+        minimum=1,
+        maximum=1000000,
+        group="Reports",
+        advanced=True,
+    ),
+    Setting(
+        "hot_takes_min_hardcover",
+        "Hardcover ratings before a hot take",
+        "int",
+        20,
+        "A book counts in the Books page's Hot takes only once this many people have rated it "
+        "on Hardcover.",
+        minimum=1,
+        maximum=1000000,
+        group="Reports",
+        advanced=True,
+    ),
+    Setting(
+        "hot_takes_min_tmdb",
+        "TMDB votes before a hot take",
+        "int",
+        100,
+        "A film or show counts in the Films and TV page's Hot takes only once this many people "
+        "have voted on it on TMDB.",
+        minimum=1,
+        maximum=1000000,
         group="Reports",
         advanced=True,
     ),
@@ -525,6 +571,45 @@ SETTINGS: list[Setting] = [
         choices=SYNC_ON_LAUNCH,
         group="Syncing and storage",
     ),
+    Setting(
+        "sync_while_open",
+        "Sync while the app is open",
+        "choice",
+        "off",
+        "Sync everything in the background every few hours while the app stays open. A "
+        "sync that comes due while something else is running waits for the next one.",
+        choices=SYNC_WHILE_OPEN,
+        group="Syncing and storage",
+    ),
+    Setting(
+        "auto_backup",
+        "Back up automatically",
+        "bool",
+        True,
+        "While the app is open it saves a copy of this profile (history, recaps and "
+        "picture, never your keys) in the backup folder, as often as you choose below.",
+        group="Backups",
+    ),
+    Setting(
+        "backup_every",
+        "How often to back up",
+        "choice",
+        "weekly",
+        "A backup is made when the last one is older than this: a day, a week, or 30 days.",
+        choices=BACKUP_EVERY,
+        group="Backups",
+    ),
+    Setting(
+        "backup_keep",
+        "Backups to keep",
+        "choice",
+        "4",
+        "How many of this profile's newest backups stay in the backup folder. Older ones "
+        "are deleted after a new one is saved.",
+        choices=BACKUP_KEEP,
+        group="Backups",
+        advanced=True,
+    ),
 ]
 BY_KEY = {s.key: s for s in SETTINGS}
 
@@ -562,6 +647,8 @@ def validate(key: str, raw: Any) -> Any:
             value = int(text) if setting.kind == "int" else float(text)
         except ValueError:
             raise SettingError(f"{setting.label} must be a number.") from None
+        if not math.isfinite(value):  # "nan" passed every range check before
+            raise SettingError(f"{setting.label} must be a number.")
         if setting.minimum is not None and value < setting.minimum:
             raise SettingError(f"{setting.label} must be at least {setting.minimum:g}.")
         if setting.maximum is not None and value > setting.maximum:
@@ -607,11 +694,26 @@ def ensure_defaults(conn: sqlite3.Connection) -> None:
 
 
 def get(conn: sqlite3.Connection, key: str) -> Any:
+    """A setting's stored value, or its default when none is stored or the stored one
+    can't be used: not a number, not finite, a choice or time zone this version doesn't
+    know (an older version's, a hand edit). Such a value used to stop the profile from
+    opening, or the recommendations from being built. A number outside its range is
+    still read as stored: it can't break anything, and tests write small ones directly."""
     setting = BY_KEY[key]
     row = conn.execute(
         "SELECT setting_value FROM app_settings WHERE setting_key = ?", (key,)
     ).fetchone()
-    return setting.default if row is None else _from_text(setting, row[0])
+    if row is None:
+        return setting.default
+    try:
+        value = _from_text(setting, row[0])
+        if setting.kind in ("int", "float") and not math.isfinite(value):
+            return setting.default
+        if setting.kind in ("choice", "multichoice", "timezone"):
+            validate(key, row[0])
+    except (SettingError, ValueError):
+        return setting.default
+    return value
 
 
 def get_all(conn: sqlite3.Connection) -> dict[str, Any]:

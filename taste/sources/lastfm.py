@@ -17,6 +17,7 @@ API behavior this relies on (checked against the live API): `from` is inclusive,
 
 from __future__ import annotations
 
+import re
 import sqlite3
 import time
 from collections.abc import Callable
@@ -27,14 +28,19 @@ from taste import core, local_time, raw
 from taste import settings as profile_settings
 from taste.config import LastfmSettings
 from taste.db import transaction, unix_to_utc, utc_now
-from taste.http_client import RETRYABLE_HTTP_STATUSES, ApiError, HttpClient
+from taste.http_client import RETRYABLE_HTTP_STATUSES, ApiError, GaveUpError, HttpClient
 from taste.raw import discard_if_unused, store_page
+from taste.sources.coerce import BadRow, as_int, opt_str, say_skipped
 from taste.sync_log import SyncRun
 
 SOURCE = "lastfm"
 API_URL = "https://ws.audioscrobbler.com/2.0/"
 METHOD = "user.getrecenttracks"
 PAGE_LIMIT = 200
+# Pages one window reads in a sync: 2 million plays at 200 a page. A window stopped here
+# stays open, and the next sync carries on from its cursor.
+MAX_PAGES = 10_000
+LATEST_UNIX = 253402300799  # 9999-12-31 23:59:59 UTC, the last time our text format holds
 # Last.fm accepts scrobbles timestamped up to 14 days in the past, so by default
 # each incremental run re-checks that far back (the lastfm_lookback_days setting).
 # Dedupe makes the overlap harmless.
@@ -52,7 +58,7 @@ def image_url(images: Any) -> str | None:
     by_size = {i.get("size"): i.get("#text") for i in images if isinstance(i, dict)}
     for size in ("extralarge", "large", "mega", "medium"):
         url = by_size.get(size)
-        if url and PLACEHOLDER_IMAGE not in url:
+        if url and isinstance(url, str) and PLACEHOLDER_IMAGE not in url:
             return url
     return None
 
@@ -64,6 +70,33 @@ RETRYABLE_ERRORS = {
     16: "service temporarily unavailable",
     29: "rate limit exceeded",
 }
+
+
+# Waits before a retry are 2, 4, ... seconds, so 2 retries is a few seconds in all. Last.fm
+# outages last minutes to days, and a sync that stops carries on from its saved place,
+# so waiting half a minute on every request just made an outage look like a hang.
+RETRIES = 2
+
+
+def limit_retries(client: HttpClient) -> None:
+    """Make this client give up on Last.fm after RETRIES retries."""
+    client.max_retries = min(client.max_retries, RETRIES)
+
+
+def plain_failure(exc: ApiError) -> str:
+    """One plain sentence for a failed Last.fm call. A transient outage (the client ran
+    out of retries) says so; any other error (a bad key, say) says what Last.fm said."""
+    if not isinstance(exc, GaveUpError) or exc.last_error is None:
+        return str(exc)
+    text = str(exc.last_error)
+    found = re.search(r"Last\.fm error (\d+): ([^-.]*)", text)
+    if found:
+        detail = f"error {found.group(1)}, {found.group(2).strip().lower()}"
+    elif found := re.search(r"HTTP (\d+)", text):
+        detail = f"HTTP {found.group(1)}"
+    else:
+        detail = "no usable answer"
+    return f"Last.fm is having trouble on its side ({detail}). Tried {exc.attempts} times."
 
 
 @dataclass
@@ -115,6 +148,7 @@ def sync(
     page_limit: int = PAGE_LIMIT,
 ) -> SyncResult:
     """Sync scrobbles. `lookback_seconds` overrides the profile setting (for tests)."""
+    limit_retries(client)
     run = SyncRun(conn, SOURCE, "incremental")
     events_loaded = 0
     scope = profile_settings.get(conn, "lastfm_capture_scope")
@@ -188,7 +222,13 @@ def sync(
     except ApiError as exc:
         status, error = "failed", str(exc)
         run.finish(status, error)
-        out(f"Last.fm: sync failed, will resume next run: {error}")
+        reason = plain_failure(exc)
+        if reason == error:
+            out(f"Last.fm: sync failed, will resume next run: {error}")
+        else:
+            out(
+                f"Last.fm: {reason} Nothing is lost: the next sync picks up where this one stopped."
+            )
     except Exception as exc:
         run.finish("failed", client.redact(f"{type(exc).__name__}: {exc}"))
         raise
@@ -238,6 +278,7 @@ def _fetch_window(
     # `to` is exclusive, so +1 re-fetches the cursor's own second. Dedupe drops repeats.
     upper = window["to_unix"] if cursor is None else min(window["to_unix"], cursor + 1)
     page = 1
+    skipped: list[str] = []
     while True:
         params = {
             "method": METHOD,
@@ -262,7 +303,7 @@ def _fetch_window(
         tracks = recent.get("track") if isinstance(recent, dict) else None
         if total_pages < 0 or (page <= total_pages and not tracks):
             raise ApiError("Last.fm sent an incomplete page of plays", retryable=False)
-        scrobbles = parse_tracks(tracks)
+        scrobbles = parse_tracks(tracks, skipped)
 
         with transaction(conn):
             raw_id = store_page(
@@ -298,41 +339,79 @@ def _fetch_window(
             f"({run.rows_inserted} new scrobbles so far)"
         )
         if done:
+            say_skipped("Last.fm", "scrobbles", skipped, out)
+            return
+        if page >= MAX_PAGES:
+            say_skipped("Last.fm", "scrobbles", skipped, out)
+            out(f"Last.fm: stopped after {MAX_PAGES} pages; the next sync carries on from there")
             return
         page += 1
 
 
-def parse_tracks(tracks: Any) -> list[dict[str, Any]]:
+def parse_tracks(tracks: Any, skipped: list[str] | None = None) -> list[dict[str, Any]]:
     """Clean scrobbles from a recenttracks page, skipping the now-playing track.
 
-    Now-playing has no timestamp and isn't a finished scrobble.
+    Now-playing has no timestamp and isn't a finished scrobble. A track that can't be
+    read (no usable time, a name that isn't text) is left out, and the field that was
+    wrong goes in `skipped`.
     """
     if tracks is None:
         return []
     if isinstance(tracks, dict):  # Last.fm sends a bare object when there's only one
         tracks = [tracks]
+    if not isinstance(tracks, list):
+        tracks = [tracks]
     scrobbles = []
     for track in tracks:
-        if (track.get("@attr") or {}).get("nowplaying") == "true" or "date" not in track:
+        try:
+            scrobble = _scrobble(track)
+        except BadRow as exc:
+            if skipped is not None:
+                skipped.append(exc.field)
             continue
-        uts = int(track["date"]["uts"])
-        artist = track.get("artist") or {}
-        album = track.get("album") or {}
-        scrobbles.append(
-            {
-                "played_at_unix": uts,
-                "played_at_utc": unix_to_utc(uts),
-                "artist_name": artist.get("#text", ""),
-                "artist_mbid": artist.get("mbid") or "",
-                "track_name": track.get("name", ""),
-                "track_mbid": track.get("mbid") or "",
-                "album_name": album.get("#text") or "",
-                "album_mbid": album.get("mbid") or "",
-                "track_url": track.get("url"),
-                "image_url": image_url(track.get("image")),
-            }
-        )
+        if scrobble is not None:
+            scrobbles.append(scrobble)
     return scrobbles
+
+
+def _dict(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _name(value: Any, field: str) -> str:
+    """A name Last.fm sent, '' when it sent none. Anything but text can't be stored."""
+    if isinstance(value, str):
+        return value
+    raise BadRow(field)
+
+
+def _scrobble(track: Any) -> dict[str, Any] | None:
+    if not isinstance(track, dict):
+        raise BadRow("track")
+    if _dict(track.get("@attr")).get("nowplaying") == "true" or "date" not in track:
+        return None
+    date = track["date"]
+    if not isinstance(date, dict):
+        raise BadRow("date")
+    uts = as_int(date.get("uts"), "date")
+    if not 0 <= uts <= LATEST_UNIX:
+        raise BadRow("date")
+    artist = track.get("artist") or {}
+    if not isinstance(artist, dict):
+        raise BadRow("artist")
+    album = _dict(track.get("album"))
+    return {
+        "played_at_unix": uts,
+        "played_at_utc": unix_to_utc(uts),
+        "artist_name": _name(artist.get("#text", ""), "artist"),
+        "artist_mbid": opt_str(artist.get("mbid")) or "",
+        "track_name": _name(track.get("name", ""), "name"),
+        "track_mbid": opt_str(track.get("mbid")) or "",
+        "album_name": opt_str(album.get("#text")) or "",
+        "album_mbid": opt_str(album.get("mbid")) or "",
+        "track_url": opt_str(track.get("url")),
+        "image_url": image_url(track.get("image")),
+    }
 
 
 def _insert_scrobbles(conn: sqlite3.Connection, scrobbles: list[dict[str, Any]], raw_id: int):

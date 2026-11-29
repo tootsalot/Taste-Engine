@@ -143,6 +143,11 @@ def delete(profile_id: str, root: Path | None = None, store: Any = None) -> None
         Path(f"{path}{suffix}").unlink(missing_ok=True)
     picture_path(profile_id, root).unlink(missing_ok=True)
     (store or SecretStore(root)).delete_all(profile_id)
+    # The lock file a Hardcover token refresh takes (runner.hardcover_lock_path). Last,
+    # and allowed to stay: on Windows it can't go while the CLI holds it, and by then the
+    # database is gone, so failing here would leave the keys behind with no profile.
+    with contextlib.suppress(OSError):
+        Path(root, f"{profile_id}.hardcover.lock").unlink(missing_ok=True)
 
 
 # Everything the app keeps in its data folder: profiles (and their fallback key files),
@@ -152,6 +157,10 @@ OWNED_ENTRIES = (
     "recaps",
     "cache",
     "reports",
+    # Not "backups": the weekly backups, in the default folder or a chosen one, go only
+    # when the uninstaller is asked to delete them (auto_backup.delete_backups), and then
+    # only the files the app made. This note names a chosen folder for the uninstaller.
+    "backup_folder.txt",
     "ui_state.json",
     "taste.db",
     "taste.db-journal",

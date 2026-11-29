@@ -5,7 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import date
 from statistics import mean
@@ -162,11 +164,16 @@ def saved_calibration(
 ) -> dict | None:
     """Read matching predictions only. Invalid or old summaries need a worker to rebuild."""
     fingerprint = _fingerprint(conn, medium, name, rows, facts)
-    cached = conn.execute(
-        "SELECT predictions_json FROM rec_model_calibrations "
-        "WHERE medium = ? AND model_name = ? AND fingerprint = ?",
-        (medium, name, fingerprint),
-    ).fetchone()
+    pending = _deferred.get()
+    waiting = pending.get((medium, name)) if pending is not None else None
+    if waiting is not None and waiting[0] == fingerprint:
+        cached = (waiting[1],)  # found earlier in this build, not saved yet
+    else:
+        cached = conn.execute(
+            "SELECT predictions_json FROM rec_model_calibrations "
+            "WHERE medium = ? AND model_name = ? AND fingerprint = ?",
+            (medium, name, fingerprint),
+        ).fetchone()
     predictions = _read_predictions(cached[0], rows) if cached is not None else None
     if predictions is not None and not _valid_summary(
         predictions.get("summary"), rows, predictions
@@ -211,21 +218,53 @@ def calibration(conn: sqlite3.Connection, medium: str, name: str, rows: Rows, fa
         }
     predictions["summary"] = summary(rows, predictions["selected"], predictions["usual"])
     predictions["summary_fingerprint"] = _summary_fingerprint(predictions["summary"], predictions)
+    row = (_fingerprint(conn, medium, name, rows, facts), json.dumps(predictions), utc_now())
+    pending = _deferred.get()
+    if pending is not None:
+        pending[(medium, name)] = row
+    else:
+        _write_calibration(conn, medium, name, row)
+    return predictions
+
+
+# Calibrations found while a refresh builds its lists, keyed (medium, model name), each
+# (fingerprint, predictions JSON, time). The build runs with no write lock held, and
+# these are saved with the lists afterwards (write_calibrations), in one short write.
+_deferred: ContextVar[dict[tuple[str, str], tuple[str, str, str]] | None] = ContextVar(
+    "deferred_calibrations", default=None
+)
+
+
+@contextmanager
+def deferred_calibrations() -> Iterator[dict[tuple[str, str], tuple[str, str, str]]]:
+    """Hold calibrations in memory instead of writing them, and read them back from
+    there, until write_calibrations saves them. Per thread (a context variable)."""
+    pending: dict[tuple[str, str], tuple[str, str, str]] = {}
+    token = _deferred.set(pending)
+    try:
+        yield pending
+    finally:
+        _deferred.reset(token)
+
+
+def write_calibrations(
+    conn: sqlite3.Connection, pending: dict[tuple[str, str], tuple[str, str, str]]
+) -> None:
+    for (medium, name), row in pending.items():
+        _write_calibration(conn, medium, name, row)
+
+
+def _write_calibration(
+    conn: sqlite3.Connection, medium: str, name: str, row: tuple[str, str, str]
+) -> None:
     conn.execute(
         "INSERT INTO rec_model_calibrations "
         "(medium, model_name, fingerprint, predictions_json, updated_at) "
         "VALUES (?, ?, ?, ?, ?) "
         "ON CONFLICT (medium, model_name) DO UPDATE SET fingerprint = excluded.fingerprint, "
         "predictions_json = excluded.predictions_json, updated_at = excluded.updated_at",
-        (
-            medium,
-            name,
-            _fingerprint(conn, medium, name, rows, facts),
-            json.dumps(predictions),
-            utc_now(),
-        ),
+        (medium, name, *row),
     )
-    return predictions
 
 
 def fit_selected(

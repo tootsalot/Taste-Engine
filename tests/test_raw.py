@@ -155,3 +155,12 @@ def test_tv_raw_reference_has_an_index_after_upgrading_a_profile(conn):
         )
     )
     assert "ix_stg_tmdb_tv_recommendations_raw" in plan and "SCAN" not in plan, plan
+
+
+def test_a_deeply_nested_page_reads_as_damaged():
+    import pytest
+
+    from taste import raw
+
+    with pytest.raises(ValueError):
+        raw.read_page("[" * 100_000 + "]" * 100_000)

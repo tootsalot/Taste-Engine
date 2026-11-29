@@ -242,6 +242,12 @@ def music_hours(conn: sqlite3.Connection, start: str, end: str) -> Hours:
         "AND l.local_date >= ? AND l.local_date < ? GROUP BY t.duration_ms",
         (start, end),
     ).fetchall()
+    return hours_from_lengths(counts)
+
+
+def hours_from_lengths(counts: list[tuple[int | None, int]]) -> Hours:
+    """music_hours from [(track length in ms or None, plays)], for a caller that has
+    counted the plays itself."""
     plays = sum(n for _, n in counts)
     if not plays:
         return Hours(0.0, 1.0)
@@ -286,6 +292,7 @@ class Finished:
     genres: list[str] = field(default_factory=list)
     guessed: bool = False  # the date is the last list edit, not a typed finish date
     hidden: bool = False  # an adult show while "Include NSFW anime" is off: counted, not shown
+    mal_id: int | None = None  # MAL's id for the show, which the item details window asks for
 
 
 def hide_nsfw(conn: sqlite3.Connection) -> bool:
@@ -336,7 +343,7 @@ def finished_shows(
     rows = conn.execute(
         "SELECT e.item_id, i.title, i.title_alt, e.occurred_at_utc, e.time_basis, l.local_date, "
         "  r.raw_score, cr.mean_score, img.url, s.nsfw_rating, s.num_episodes, "
-        "  s.avg_episode_seconds "
+        "  s.avg_episode_seconds, x.external_id "
         "FROM core_behavior_events e "
         "JOIN core_items i ON i.item_id = e.item_id "
         "LEFT JOIN core_event_local_times l ON l.event_id = e.event_id "
@@ -369,6 +376,7 @@ def finished_shows(
                 episode_seconds=row[11],
                 guessed=guessed,
                 hidden=hide and row[9] == "black",
+                mal_id=int(row[12]) if row[12] and str(row[12]).isdigit() else None,
             )
         )
     if found:
@@ -569,6 +577,7 @@ class Glance:
     top_show: Finished | None  # my highest-scored finish
     books: int | None = None  # None when Hardcover was never synced
     films: int | None = None  # films rated; None when TMDB was never synced
+    top_artist_art: str | None = None  # the top artist's picture; the Dashboard fills it in
 
 
 def has_books(conn: sqlite3.Connection) -> bool:

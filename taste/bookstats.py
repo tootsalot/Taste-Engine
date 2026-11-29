@@ -14,9 +14,12 @@ import json
 import sqlite3
 from collections import Counter
 from dataclasses import dataclass, field
+from datetime import datetime
 from statistics import mean
 
+from taste import activity, details, hottakes
 from taste.bands import Band, score_bands
+from taste.hottakes import HotTakes
 
 READ = 3  # Hardcover's status id for "Read"
 TOP_SHOWN = 8  # genres and moods listed
@@ -83,11 +86,15 @@ class BookStats:
     stars: list[int]  # 0.5 to 5 in halves: ten counts
     bands: list[Band]  # my stars per quarter star of Hardcover's average
     top_authors: list[AuthorStat] = field(default_factory=list)
+    # The current year on the profile's calendar (its time zone), for marking "so far".
+    this_year: str = ""
+    hot: HotTakes = field(default_factory=HotTakes)  # furthest from Hardcover, books read
 
 
 @dataclass(frozen=True)
 class _Book:
     user_book_id: int
+    book_id: int  # Hardcover's book id: what the book's details sheet is read by
     title: str
     authors: tuple[str, ...]
     my_rating: float | None
@@ -108,11 +115,12 @@ def _library(conn: sqlite3.Connection) -> tuple[dict[int, _Book], dict[int, int]
         "SELECT ub.user_book_id, ub.status_id, ub.rating, ub.edition_pages, "
         "ub.edition_seconds, ub.reading_format_id, b.title, b.pages, b.audio_seconds, "
         "b.rating, b.literary_type_id, b.image_url, b.authors_json, b.genres_json, "
-        "b.moods_json FROM stg_hardcover_user_books ub "
+        "b.moods_json, b.book_id FROM stg_hardcover_user_books ub "
         "JOIN stg_hardcover_books b ON b.book_id = ub.book_id WHERE ub.removed_at IS NULL"
     ):
         books[row[0]] = _Book(
             user_book_id=row[0],
+            book_id=row[15],
             title=row[6],
             authors=tuple(a["name"] for a in json.loads(row[12])),
             my_rating=row[2],
@@ -161,7 +169,8 @@ def years(conn: sqlite3.Connection) -> list[str]:
     return [r[0] for r in rows]
 
 
-def load(conn: sqlite3.Connection, span: str = "all") -> BookStats:
+def load(conn: sqlite3.Connection, span: str = "all", now: datetime | None = None) -> BookStats:
+    """`now` is the app's clock (tests pin it); the year "so far" is the profile's local one."""
     books, status = _library(conn)
     every = _reads(conn, status)
     reads = every if span == "all" else [r for r in every if r[1] and r[1][:4] == span]
@@ -258,4 +267,100 @@ def load(conn: sqlite3.Connection, span: str = "all") -> BookStats:
         stars=stars,
         bands=score_bands([(b.average, b.my_rating) for b in both], width=STAR_BAND),
         top_authors=top,
+        this_year=str(activity.today(conn, now).year),
+        hot=hottakes.load(conn, "books", [("hardcover_book_id", b.book_id) for b in unique]),
     )
+
+
+# ---------------------------------------------------------------------------
+# What is behind a bar (taste.details): the books a chart's click lists
+# ---------------------------------------------------------------------------
+
+
+def _stars_text(rating: float | None) -> str:
+    return f"{rating:g}★" if rating else "not rated"
+
+
+def _span_reads(conn: sqlite3.Connection, span: str):
+    """(my books by id, the span's read-throughs oldest first), as load() reads them."""
+    books, status = _library(conn)
+    every = _reads(conn, status)
+    reads = every if span == "all" else [r for r in every if r[1] and r[1][:4] == span]
+    return books, reads
+
+
+def _book_row(book: _Book, subtitle: str, value: str) -> details.Row:
+    return details.Row(book.title, subtitle, value, book.cover, medium="book", key=book.book_id)
+
+
+def _unique_books(books: dict[int, _Book], reads: list[tuple[int, str | None]]) -> list:
+    """Each book read in the span once, the latest read first: (book, its latest day, times)."""
+    times = Counter(b for b, _ in reads)
+    last: dict[int, str] = {}
+    for b, day in reads:
+        last[b] = day or last.get(b) or ""
+    order = list(dict.fromkeys(b for b, _ in reads))
+    found = [(books[b], last[b], times[b]) for b in order]
+    found.sort(key=lambda r: (r[1] != "", r[1]), reverse=True)  # newest first, undated last
+    return found
+
+
+def _span_title(what: str, span: str) -> str:
+    return what if span == "all" else f"{what} in {span}"
+
+
+def _books_details(title: str, found: list) -> details.Details:
+    rows = []
+    for book, day, times in found:
+        when = f"finished {day}" if day else "read without a date"
+        also = f", read {_times_word(times)}" if times > 1 else ""
+        who = ", ".join(book.authors)
+        rows.append(_book_row(book, f"{who} · {when}{also}", _stars_text(book.my_rating)))
+    return details.build(title, "books", rows, noun="book")
+
+
+def _times_word(n: int) -> str:
+    return {1: "once", 2: "twice"}.get(n, f"{n} times")
+
+
+def reads_in_year(conn: sqlite3.Connection, year: str) -> details.Details:
+    """The read-throughs behind one bar of "Each year": every finish dated in that year,
+    a book read twice in it listed twice, as per_year counts them."""
+    books, status = _library(conn)
+    rows = [
+        _book_row(
+            books[b],
+            f"{', '.join(books[b].authors)} · finished {day}",
+            _stars_text(books[b].my_rating),
+        )
+        for b, day in reversed(_reads(conn, status))
+        if day and day[:4] == year
+    ]
+    return details.build(f"Books you finished in {year}", "books", rows, noun="read")
+
+
+def books_with_stars(conn: sqlite3.Connection, rating: float, span: str = "all") -> details.Details:
+    """The books behind one bar of "Your stars": each book read in the span once, rated
+    this many stars (bucketed as load() buckets them)."""
+    books, reads = _span_reads(conn, span)
+    bar = min(max(round(rating * 2) - 1, 0), 9)
+    found = [
+        r
+        for r in _unique_books(books, reads)
+        if r[0].my_rating and min(max(round(r[0].my_rating * 2) - 1, 0), 9) == bar
+    ]
+    return _books_details(_span_title(f"Books you gave {rating:g}★", span), found)
+
+
+def books_in_genre(conn: sqlite3.Connection, genre: str, span: str = "all") -> details.Details:
+    """The books behind one genre row: each book read in the span once, with this genre."""
+    books, reads = _span_reads(conn, span)
+    found = [r for r in _unique_books(books, reads) if genre in r[0].genres]
+    return _books_details(_span_title(f"{genre.capitalize()} books", span), found)
+
+
+def books_in_mood(conn: sqlite3.Connection, mood: str, span: str = "all") -> details.Details:
+    """The books behind one mood row: each book read in the span once, with this mood."""
+    books, reads = _span_reads(conn, span)
+    found = [r for r in _unique_books(books, reads) if mood in r[0].moods]
+    return _books_details(_span_title(f"{mood.capitalize()} books", span), found)

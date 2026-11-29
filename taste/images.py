@@ -7,7 +7,9 @@ file never needs refreshing.
 Rules:
 - Only https URLs on the known image hosts (ALLOWED_HOSTS) are fetched. Redirects
   aren't followed, so a redirect can't lead somewhere else.
-- Each file is capped at MAX_FILE_BYTES and must say it's an image.
+- Each file is capped at MAX_FILE_BYTES and must say it's a JPEG, PNG, WebP, or GIF.
+  Other image types (SVG above all, which is markup) are refused, and so is a body
+  that is markup whatever it says it is.
 - The whole cache is capped (300 MB by default). When it's over, the least
   recently used files go first. Reading a cached file counts as using it.
 
@@ -25,9 +27,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin, urlsplit
 
-import requests
-
 from taste.config import data_dir
+from taste.http_client import load_requests, request_errors
 
 # Real Last.fm responses put covers on lastfm-img.freetls.fastly.net; the other
 # Last.fm host is kept in case it serves them too. Deezer is the artist photo fallback.
@@ -45,6 +46,19 @@ ALLOWED_HOSTS = frozenset(
     }
 )
 EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
+# The picture formats the app draws. "image/jpg" isn't standard, but some servers send it.
+# Older servers still send image/pjpeg and image/x-png for the same formats.
+CONTENT_TYPES = frozenset(
+    {
+        "image/jpeg",
+        "image/jpg",
+        "image/pjpeg",
+        "image/png",
+        "image/x-png",
+        "image/webp",
+        "image/gif",
+    }
+)
 REDIRECTS = {301, 302, 303, 307, 308}
 # 300 MB since 2.1: a full library is about 1,400 posters and covers plus albums, artists,
 # and suggestions, and Hardcover covers can be full-size: 100 MB risked walls re-downloading.
@@ -87,6 +101,12 @@ def file_name(url: str) -> str:
     return hashlib.sha256(url.encode("utf-8")).hexdigest()[:32] + ext
 
 
+def looks_like_markup(data: bytes) -> bool:
+    """True for a body that starts like XML or HTML (an SVG sent as a PNG, say). No JPEG,
+    PNG, WebP, or GIF starts with '<'."""
+    return data.removeprefix(b"\xef\xbb\xbf").lstrip()[:1] == b"<"
+
+
 class TransientError(ValueError):
     """A server error or rate limit: worth asking again later."""
 
@@ -104,7 +124,7 @@ class ImageCache:
     ) -> None:
         self.root = root or default_root()
         self.max_bytes = max_bytes
-        self.session = session if session is not None else requests.Session()
+        self.session = session if session is not None else load_requests().Session()
         self.clock = clock
         self._lock = threading.Lock()
         # URLs that failed: when to try again (None: not this session).
@@ -140,9 +160,9 @@ class ImageCache:
             return path
         try:
             data = self._download(url)
-        except (requests.RequestException, ValueError, OSError) as exc:
+        except (*request_errors(), ValueError, OSError) as exc:
             # The message isn't kept: nothing here is worth more than "no picture".
-            passing = isinstance(exc, (requests.RequestException, TransientError))
+            passing = isinstance(exc, (*request_errors(), TransientError))
             self._failed[url] = self.clock() + RETRY_TRANSIENT_SECONDS if passing else None
             return None
         return self._store(url, data)
@@ -175,9 +195,9 @@ class ImageCache:
                 raise TransientError(f"HTTP {response.status_code}")
             if response.status_code != 200:
                 raise ValueError(f"HTTP {response.status_code}")
-            kind = (response.headers.get("Content-Type") or "").lower()
-            if not kind.startswith("image/"):
-                raise ValueError("not an image")
+            kind = (response.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            if kind not in CONTENT_TYPES:
+                raise ValueError("not a picture format the app draws")
             chunks, size = [], 0
             for chunk in response.iter_content(64 * 1024):
                 size += len(chunk)
@@ -186,7 +206,10 @@ class ImageCache:
                 chunks.append(chunk)
             if size == 0:
                 raise ValueError("empty image")
-            return b"".join(chunks)
+            data = b"".join(chunks)
+            if looks_like_markup(data):
+                raise ValueError("markup, not a picture")
+            return data
         finally:
             response.close()
 

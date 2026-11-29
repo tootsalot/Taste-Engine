@@ -163,9 +163,15 @@ class Veil(QWidget):
         painter.end()
 
 
-def crossfade(container: QWidget, switch: Callable[[], None]) -> None:
-    """Run `switch` (which changes what `container` shows), and fade the new content in
-    from the page background. A change while one is fading finishes that one first."""
+VEIL_START = 0.5  # how much of the old look the new content starts under (never fully hidden)
+
+
+def crossfade(container: QWidget, switch: Callable[[], None], start: float = VEIL_START) -> None:
+    """Run `switch` (which changes what `container` shows), and let the new content settle
+    in from a light veil of the page background (`start`: 1.0 would hide it entirely for the
+    first frame, which showed as an empty page). A change while one is fading finishes that
+    one first. Page switches no longer use it (a page shows its last drawn state at once);
+    it is for a page's own numbers changing (a span, a settings section)."""
     from taste.desktop import theme  # theme builds icons; import it only when needed
 
     # A container deleted mid-fade takes its veil and animation with it, so their
@@ -183,12 +189,13 @@ def crossfade(container: QWidget, switch: Callable[[], None]) -> None:
         return
     switch()
     veil = Veil(container, theme.BG)
+    veil.alpha = start
     veil.setGeometry(container.rect())
     veil.show()
     veil.raise_()
     animation = QVariantAnimation(veil)
     animation.setDuration(ms)
-    animation.setStartValue(1.0)
+    animation.setStartValue(float(start))
     animation.setEndValue(0.0)
     animation.setEasingCurve(QEasingCurve(QEasingCurve.Type.OutQuad))
     animation.valueChanged.connect(veil.set_alpha)
@@ -208,31 +215,38 @@ def crossfade(container: QWidget, switch: Callable[[], None]) -> None:
 # ---------------------------------------------------------------------------
 
 
-def resize_width(widget: QWidget, width: int) -> None:
+def resize_width(widget: QWidget, width: int, after: Callable[[], None] | None = None) -> None:
     """Animate a fixed width (the sidebar collapsing). Ends fixed at `width`. A change
     while one is running stops that one first: left running, it would end at its own
-    width after this one does (a collapsed sidebar that says it's open)."""
+    width after this one does (a collapsed sidebar that says it's open). `after` is called
+    after each step (whatever places the widget beside it)."""
     running = _resizing.pop(widget, None)
     if running is not None:
         running.stop()  # stop() doesn't send finished, so its last step never runs
         _keep.discard(running)
+
+    def set_width(value: int) -> None:
+        widget.setFixedWidth(value)
+        if after is not None:
+            after()
+
     ms = duration()
     start = widget.width() if widget.isVisible() else width
     if not ms or start == width:
-        widget.setFixedWidth(width)
+        set_width(width)
         return
     animation = QVariantAnimation()
     animation.setDuration(ms)
     animation.setStartValue(start)
     animation.setEndValue(width)
     animation.setEasingCurve(_curve())
-    animation.valueChanged.connect(lambda value: widget.setFixedWidth(int(value)))
+    animation.valueChanged.connect(lambda value: set_width(int(value)))
     _resizing[widget] = animation
 
     def finish() -> None:
         if _resizing.get(widget) is animation:
             del _resizing[widget]
-        widget.setFixedWidth(width)
+        set_width(width)
 
     _run(animation, finish)
 

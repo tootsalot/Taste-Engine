@@ -25,9 +25,32 @@ from tests.fake_images import FakeImageSession
 from tests.fill_world import NOW_DT, World
 from tests.test_desktop import set_up_profile
 
+# After the first paint the app goes idle this long before the pages are timed, as when I
+# look at the Dashboard before opening anything. Music's first view is built meanwhile, and
+# the launch sync check (LAUNCH_SYNC_DELAY_MS) has run, so the Music line measures what the
+# preload saves, not time the app would have spent idle anyway.
+IDLE_GAP_MS = 2000
+
+# Keys and usernames the app would read from the environment. Every TMDB_ and HARDCOVER_
+# variable goes too: connecting stores account tokens under those names.
+SECRET_NAMES = ("MAL_CLIENT_ID", "MAL_USERNAME", "LASTFM_API_KEY", "LASTFM_USERNAME")
+SECRET_PREFIXES = ("TMDB_", "HARDCOVER_")
+
+
+def private_env_names(environ) -> list[str]:
+    """The variables to hide while timing, so nothing personal can reach the app."""
+    return [name for name in environ if name in SECRET_NAMES or name.startswith(SECRET_PREFIXES)]
+
 
 def pump() -> None:
     QApplication.processEvents()
+
+
+def idle(ms: int) -> None:
+    """Run the event loop for `ms`, so timers and worker results are handled."""
+    loop = QEventLoop()
+    QTimer.singleShot(ms, loop.quit)
+    loop.exec()
 
 
 def wait_for(signal, start) -> None:
@@ -58,13 +81,7 @@ def main() -> None:
         pytest.MonkeyPatch.context() as patch,
     ):
         patch.setenv("TASTE_DATA_DIR", folder)
-        for key in (
-            "MAL_CLIENT_ID",
-            "MAL_USERNAME",
-            "LASTFM_API_KEY",
-            "LASTFM_USERNAME",
-            "TMDB_READ_TOKEN",
-        ):
+        for key in private_env_names(os.environ):
             patch.delenv(key, raising=False)
         patch.setattr("taste.secrets_store._default_backend", lambda: None)
         patch.setattr("taste.config.load_env", lambda: None)
@@ -83,12 +100,15 @@ def main() -> None:
         world.install_extras(win, folder)
         win.resize(1920, 1040)
         win.show()
+        timings = {}
+        start = time.perf_counter()
         wait_for(win.dashboard.sync_finished, lambda: win.dashboard.start_sync("all"))
+        # Sync everything on an empty profile: every source side by side, offline fakes.
+        timings["First Sync everything (sources in parallel)"] = time.perf_counter() - start
         win.ctx.shutdown()
         win.close()
         win.deleteLater()
         pump()
-        timings = {}
         start = time.perf_counter()
         win = world.window(FakeImageSession())
         win.resize(1920, 1040)
@@ -96,6 +116,9 @@ def main() -> None:
         pump()
         win.grab()  # force a completed first paint
         timings["Launch to first paint"] = time.perf_counter() - start
+        start = time.perf_counter()
+        idle(IDLE_GAP_MS)
+        timings["Idle before the page timings (IDLE_GAP_MS)"] = time.perf_counter() - start
         try:
             for page in PAGES:
                 start = time.perf_counter()

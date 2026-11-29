@@ -184,6 +184,11 @@ def _detail_encoder(train_rows: Rows, raw: DetailRaw):
         spread = math.sqrt(sum((value - center) ** 2 for value in values) / len(values))
         if spread > 1e-12:
             numeric_stats[name] = (len(vocabulary) + len(numeric_stats), center, spread)
+    return _detail_encode(raw, vocabulary, numeric_stats), vocabulary, numeric_stats
+
+
+def _detail_encode(raw: DetailRaw, vocabulary: dict, numeric_stats: dict):
+    """The encoder for a learned vocabulary, reading titles' metadata from this raw."""
 
     def encode(key: int) -> list[tuple[int, float]]:
         categories, numeric = raw.get(key, (set(), {}))
@@ -195,7 +200,9 @@ def _detail_encoder(train_rows: Rows, raw: DetailRaw):
         )
         return [(index, value) for index, value in values if value != 0]
 
-    return encode, vocabulary, numeric_stats
+    # Kept so a cached design can be read through another fit's raw (_details_cached).
+    encode.tables = (vocabulary, numeric_stats)
+    return encode
 
 
 def ridge_weights(gram: list[list[float]], rhs: list[float], penalty: float) -> list[float]:
@@ -249,11 +256,65 @@ def _details_design(train_rows: Rows, facts: Facts, raw: DetailRaw):
     return model, encode, gram, rhs
 
 
+def _details_slot(train_rows: Rows, facts: Facts, context: Context) -> dict:
+    """Where one set of training rows keeps its design, ridge weights and tuning errors.
+
+    The five-fold check fits Details on the same rows many times: Blend's inner folds
+    leave out two source-id folds and each pair comes up again from the other outer
+    fold, and the lab's own Details candidate fits the outer folds once more. The
+    context's cache lives for one check (holdout_predictions shares it with its fold
+    copies), so each set of rows is designed and solved once. The same rows, facts and
+    medium always give the same floats, so no prediction changes.
+    """
+    key = ("details", context.medium, id(facts), tuple(train_rows))
+    slot = context.cache.get(key)
+    if slot is None:
+        # Holding facts keeps its id from being reused by another dict while this lives.
+        slot = context.cache[key] = {"facts": facts}
+    return slot
+
+
+def _details_cached(
+    train_rows: Rows, facts: Facts, context: Context, raw: DetailRaw, every_penalty: bool = False
+):
+    """The design for these rows, with the encoder reading this fit's raw.
+
+    An inner fold of the penalty check needs every penalty, so it solves all five now and
+    keeps a few weight vectors instead of a Gram matrix (size squared) until the check
+    ends. A whole training set uses only the penalty that check chose, so it keeps its
+    Gram matrix and solves that one on demand. Either way the weights are the same
+    floats, so no prediction changes.
+    """
+    slot = _details_slot(train_rows, facts, context)
+    if "design" not in slot:
+        model, encode, gram, rhs = _details_design(train_rows, facts, raw)
+        slot["weights"] = {}
+        slot["gram"] = gram, rhs
+        slot["design"] = model, encode.tables
+    if every_penalty and "gram" in slot:
+        gram, rhs = slot.pop("gram")
+        for penalty in DETAIL_PENALTIES:
+            if penalty not in slot["weights"]:
+                slot["weights"][penalty] = ridge_weights(gram, rhs, penalty)
+    model, tables = slot["design"]
+    # A cached design's own encoder reads the raw it was built with, which may lack
+    # this fit's prediction titles; the learned vocabulary is the same either way.
+    return slot, model, _detail_encode(raw, *tables)
+
+
+def _details_weights(slot: dict, penalty: float) -> list[float]:
+    weights = slot["weights"]
+    if penalty not in weights:
+        gram, rhs = slot["gram"]  # only a whole training set solves on demand
+        weights[penalty] = ridge_weights(gram, rhs, penalty)
+    return weights[penalty]
+
+
 def _details_fixed(
     train_rows: Rows, facts: Facts, context: Context, penalty: float, raw: DetailRaw
 ):
-    model, encode, gram, rhs = _details_design(train_rows, facts, raw)
-    weights = ridge_weights(gram, rhs, penalty)
+    slot, model, encode = _details_cached(train_rows, facts, context, raw)
+    weights = _details_weights(slot, penalty)
 
     def predict(title_id: int) -> float:
         if title_id not in raw:
@@ -272,20 +333,24 @@ def fit_details(train_rows: Rows, facts: Facts, context: Context, raw: DetailRaw
     matrix is shared across penalty values. Equal errors favor stronger shrinkage.
     """
     raw = _detail_raw(train_rows, facts, context) if raw is None else raw
-    errors = [0.0] * len(DETAIL_PENALTIES)
-    for fold in range(5):
-        train = [row for row in train_rows if row[0] % 5 != fold]
-        held_out = [row for row in train_rows if row[0] % 5 == fold]
-        if not held_out:
-            continue
-        model, encode, gram, rhs = _details_design(train, facts, raw)
-        validation = [(mine, model.base(crowd), encode(key)) for key, mine, crowd in held_out]
-        for index, penalty in enumerate(DETAIL_PENALTIES):
-            weights = ridge_weights(gram, rhs, penalty)
-            errors[index] += sum(
-                abs(mine - _clamp(base + sum(weights[i] * value for i, value in vector)))
-                for mine, base, vector in validation
-            )
+    slot = _details_slot(train_rows, facts, context)
+    errors = slot.get("errors")
+    if errors is None:
+        errors = [0.0] * len(DETAIL_PENALTIES)
+        for fold in range(5):
+            train = [row for row in train_rows if row[0] % 5 != fold]
+            held_out = [row for row in train_rows if row[0] % 5 == fold]
+            if not held_out:
+                continue
+            inner, model, encode = _details_cached(train, facts, context, raw, every_penalty=True)
+            validation = [(mine, model.base(crowd), encode(key)) for key, mine, crowd in held_out]
+            for index, penalty in enumerate(DETAIL_PENALTIES):
+                weights = _details_weights(inner, penalty)
+                errors[index] += sum(
+                    abs(mine - _clamp(base + sum(weights[i] * value for i, value in vector)))
+                    for mine, base, vector in validation
+                )
+        slot["errors"] = errors
     penalty = min(
         zip(errors, DETAIL_PENALTIES, strict=True), key=lambda choice: (choice[0], -choice[1])
     )[1]

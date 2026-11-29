@@ -12,6 +12,10 @@ from taste.recommend.books import _book_facts as _book_facts
 from taste.recommend.books import _book_scored as _book_scored
 from taste.recommend.books import book_recommendations as book_recommendations
 from taste.recommend.everything import everything_recommendations as everything_recommendations
+from taste.recommend.hidden import Hidden as Hidden
+from taste.recommend.hidden import hidden_keys as hidden_keys
+from taste.recommend.hidden import hidden_titles as hidden_titles
+from taste.recommend.hidden import undismiss as undismiss
 from taste.recommend.model import ABOUT_MAX as ABOUT_MAX
 from taste.recommend.model import FILM_PRIOR_VOTES as FILM_PRIOR_VOTES
 from taste.recommend.model import GENRE_MENTION as GENRE_MENTION
@@ -50,10 +54,13 @@ from taste.recommend.music import lastfm_artist_url as lastfm_artist_url
 from taste.recommend.music import music_recommendations as music_recommendations
 from taste.recommend.runs import LIST_KINDS as LIST_KINDS
 from taste.recommend.runs import REC_SETTINGS as REC_SETTINGS
+from taste.recommend.runs import build_runs as build_runs
 from taste.recommend.runs import compute_all as compute_all
 from taste.recommend.runs import dismiss as dismiss
 from taste.recommend.runs import latest as latest
+from taste.recommend.runs import list_counts as list_counts
 from taste.recommend.runs import save_run as save_run
+from taste.recommend.runs import save_runs as save_runs
 from taste.recommend.runs import withheld as withheld
 from taste.recommend.screen import FILM_MIN_VOTES as FILM_MIN_VOTES
 from taste.recommend.screen import TYPICAL_FALLBACK as TYPICAL_FALLBACK

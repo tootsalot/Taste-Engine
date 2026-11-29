@@ -27,6 +27,20 @@ def load_fixture(name: str) -> Any:
     return json.loads((FIXTURES / name).read_text(encoding="utf-8"))
 
 
+def wait_for_writes(ctx, timeout_s: float = 15.0) -> None:
+    """Let the window's click writes (ctx.writes, off the UI thread) commit and run their
+    follow-ups, as qtbot.waitUntil would, for helpers that have no qtbot."""
+    import time
+
+    from PySide6.QtWidgets import QApplication
+
+    deadline = time.monotonic() + timeout_s
+    while not ctx.writes.idle():
+        assert time.monotonic() < deadline, "a queued write never finished"
+        QApplication.processEvents()
+        time.sleep(0.002)
+
+
 class FakeResponse:
     def __init__(self, status_code: int, body: Any, headers: dict[str, str] | None = None):
         self.status_code = status_code
@@ -101,6 +115,33 @@ def isolate_local_state(monkeypatch, tmp_path):
 
 
 @pytest.fixture(autouse=True)
+def for_you_makes_every_tile_at_once(monkeypatch):
+    """For You makes a list's tiles a few per event-loop tick (so a big list never holds the
+    window); tests read a list's tiles right after drawing it, so they get them all at once.
+    tests/test_for_you_switching.py puts the real numbers back."""
+    from taste.desktop import for_you
+
+    monkeypatch.setattr(for_you, "FIRST_BATCH", 10**6)
+
+
+@pytest.fixture(autouse=True)
+def stale_pages_refresh_on_the_ui_thread(request, monkeypatch):
+    """A stale Dashboard or For You, when shown (and the one in front when a sync ends), keeps
+    what it drew last and reads the new numbers on a worker thread. Most tests show a page and
+    read it at once, so they get the plain refresh; tests that mark themselves `real_reads`
+    get the real thing."""
+    if request.node.get_closest_marker("real_reads"):
+        return
+    from taste.desktop.dashboard import DashboardPage
+    from taste.desktop.for_you import ForYouPage
+
+    for page in (DashboardPage, ForYouPage):
+        # The page in front after a sync and a stale page shown both go through
+        # refresh_in_front; tests that read right after a sync need it synchronous.
+        monkeypatch.setattr(page, "refresh_in_front", page.lazy_refresh)
+
+
+@pytest.fixture(autouse=True)
 def delete_windows_after():
     """Delete every window a test left behind, while Python is still running.
 
@@ -115,6 +156,17 @@ def delete_windows_after():
     app = QApplication.instance()
     if app is None:
         return
+    # A window's worker threads (page reads, span reads, exports) end before the window goes:
+    # deleting a QThread that is still running aborts the whole process (a full-suite run
+    # once died with exit code 9, native, in the middle).
+    for widget in app.topLevelWidgets():
+        ctx = getattr(widget, "ctx", None)
+        threads = list(getattr(ctx, "threads", ()))
+        for name in ("dashboard", "for_you"):  # the sync and refresh workers are not tracked
+            threads.append(getattr(getattr(widget, name, None), "worker", None))
+        for thread in threads:
+            if thread is not None and thread.isRunning():
+                thread.wait(10_000)
     for widget in app.topLevelWidgets():
         widget.deleteLater()
     QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
@@ -199,3 +251,19 @@ def make_client(sleeper):
         return client, transport
 
     return factory
+
+
+def runs_without_requests(code: str) -> None:
+    """Run `code` in a fresh interpreter and fail if `requests` ended up imported."""
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    root = str(Path(__file__).resolve().parent.parent)
+    script = (
+        f"import sys\nsys.path.insert(0, {root!r})\n{code}\nassert 'requests' not in sys.modules\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-I", "-c", script], capture_output=True, text=True, timeout=60
+    )
+    assert done.returncode == 0, done.stderr

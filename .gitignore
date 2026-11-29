@@ -1,14 +1,14 @@
 # Secrets
 .env
-# The removed web app's session key. Nothing reads it now; it must never be committed.
-data/.secret_key
 
-# Local database and anything derived from personal data
-data/*.db
-data/*.db-journal
-data/*.db-wal
-data/*.db-shm
-data/dumps/
+# Local data: everything under data/ is personal (databases, profile databases and
+# fallback key files under data/profiles/, recap cards under data/recaps/, dumps, and
+# the removed web app's session key data/.secret_key, which must never be committed).
+# Only the placeholder that keeps the folder in the repo is tracked.
+data/*
+!data/.gitkeep
+
+# Reports and anything else derived from personal data
 reports/*
 !reports/.gitkeep
 *.dump.json
@@ -32,9 +32,6 @@ htmlcov/
 .DS_Store
 Thumbs.db
 
-# Local app: profile databases and fallback key files live under data/ (already ignored above)
-data/profiles/
-
 # Release builds
 build/
 dist/
@@ -44,3 +41,22 @@ docs/PLAN*.md
 docs/PORTABILITY.md
 docs/RELEASING.md
 CLAUDE.md
+
+# Personal data files wherever they turn up: databases and their journals, fallback key files, profile
+# pictures, window preferences, and recap cards.
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.keys.json
+*.picture.png
+ui_state.json
+recaps/
+
+# More secrets and local tool settings
+.env.*
+!.env.example
+.claude/settings.local.json
+
+# Working notes and review ledgers stay local
+.superpowers/

@@ -229,10 +229,13 @@ def _anime(conn: sqlite3.Connection, period: Period) -> Anime | None:
     above, level, below = activity.whole_score_split(
         [(f.my_score, f.community_mean) for f in against]
     )
-    genres = Counter(g for f in finished for g in f.genres)
-    top_genre = min(genres.items(), key=lambda g: (-g[1], g[0])) if genres else None
     # Adult shows count above but are never named or pictured while hidden.
     visible = activity.shown(finished)
+    genres = Counter(g for f in finished for g in f.genres)
+    # A genre only hidden shows carry isn't named either (its count still has them all).
+    named = {g for f in visible for g in f.genres}
+    choices = [(g, n) for g, n in genres.items() if g in named]
+    top_genre = min(choices, key=lambda g: (-g[1], g[0])) if choices else None
     best = min(
         (f for f in visible if f.my_score is not None), key=lambda f: (-f.my_score, f.title),
         default=None,

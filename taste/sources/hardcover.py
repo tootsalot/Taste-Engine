@@ -15,6 +15,7 @@ from taste import __version__, core, local_time
 from taste.db import TIMESTAMP_FORMAT, transaction, utc_now
 from taste.http_client import ApiError, HttpClient
 from taste.raw import store_page
+from taste.sources.coerce import INT_MAX, INT_MIN, BadRow, RowGuard, opt_float, opt_str
 from taste.sync_log import SyncRun
 
 SOURCE = "hardcover"
@@ -163,9 +164,10 @@ def me(client: HttpClient, access_token: str) -> tuple[int, str]:
     found = data["data"].get("me")
     if isinstance(found, list):
         found = found[0] if found else None
-    if not isinstance(found, dict) or found.get("id") is None:
+    user_id = _int(found.get("id")) if isinstance(found, dict) else None
+    if user_id is None:
         raise ApiError("Hardcover didn't say whose account this is", retryable=False)
-    return int(found["id"]), str(found.get("username") or "")
+    return user_id, str(found.get("username") or "")
 
 
 # ---------------------------------------------------------------------------
@@ -184,16 +186,31 @@ def _day(value: Any) -> str | None:
 
 
 def _number(value: Any) -> float | None:
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return None
-    return number
+    """A finite number, else None (1e999 and NaN included)."""
+    return opt_float(value)
 
 
 def _int(value: Any) -> int | None:
+    """A number cut to a whole one, else None, also when SQLite couldn't store it."""
     number = _number(value)
-    return int(number) if number is not None else None
+    if number is None or not INT_MIN <= number <= INT_MAX:
+        return None
+    return int(number)
+
+
+def _id(value: Any, field: str) -> int:
+    """A Hardcover id, or BadRow: the row can't be stored without it."""
+    number = _int(value)
+    if number is None or number <= 0:
+        raise BadRow(field)
+    return number
+
+
+def _json(text: str) -> Any:
+    try:
+        return json.loads(text)
+    except (ValueError, RecursionError):  # deeply nested JSON exhausts the parser's stack
+        return None
 
 
 def tag_names(cached: Any, category: str) -> list[str]:
@@ -203,10 +220,7 @@ def tag_names(cached: Any, category: str) -> list[str]:
     the shape isn't documented, so anything else is read as no tags.
     """
     if isinstance(cached, str):
-        try:
-            cached = json.loads(cached)
-        except ValueError:
-            return []
+        cached = _json(cached)
     if not isinstance(cached, dict):
         return []
     entries = next((v for k, v in cached.items() if str(k).lower() == category.lower()), None)
@@ -226,12 +240,15 @@ def author_list(book: dict[str, Any]) -> list[tuple[int, str]]:
     for contribution in book.get("contributions") or []:
         if not isinstance(contribution, dict):
             continue
-        role = (contribution.get("contribution") or "Author").strip().lower()
-        author = contribution.get("author") or {}
-        if role != "author" or not author.get("id") or not author.get("name"):
+        role = (opt_str(contribution.get("contribution")) or "Author").strip().lower()
+        author = contribution.get("author")
+        if role != "author" or not isinstance(author, dict):
             continue
-        if all(a[0] != int(author["id"]) for a in found):
-            found.append((int(author["id"]), str(author["name"]).strip()))
+        author_id, name = _int(author.get("id")), opt_str(author.get("name"))
+        if not author_id or not name:
+            continue
+        if all(a[0] != author_id for a in found):
+            found.append((author_id, name.strip()))
     return found
 
 
@@ -283,15 +300,20 @@ def sync(
         if not since and complete and len(pages) > 1:
             pages += _confirm_missing(conn, client, access_token, run, user_id, out, pages)
         with transaction(conn):
+            guard = RowGuard(conn)
             for raw_id, rows in pages:
                 for row in rows:
                     if not _usable(row):
                         complete = False  # a book that can't be read isn't a removed one
                         continue
-                    run.rows_fetched += 1
-                    change = _upsert_staging(conn, row, run.run_id, raw_id, stamp)
-                    run.rows_inserted += change == "inserted"
-                    run.rows_updated += change == "updated"
+                    with guard.row():
+                        change = _upsert_staging(conn, row, run.run_id, raw_id, stamp)
+                        run.rows_fetched += 1
+                        run.rows_inserted += change == "inserted"
+                        run.rows_updated += change == "updated"
+            guard.report("Hardcover", "books", out)
+            if guard.skipped:
+                complete = False
             # Only a full read of every page can tell what's gone from the library.
             removed = _apply_removals(conn, run.run_id, stamp) if not since and complete else 0
             for (user_book_id,) in conn.execute(
@@ -416,7 +438,7 @@ def user_book_values(row: dict[str, Any]) -> dict[str, Any]:
     edition = row.get("edition") if isinstance(row.get("edition"), dict) else {}
     rating = _number(row.get("rating"))
     return {
-        "book_id": int(row["book"]["id"]),
+        "book_id": _id(row["book"].get("id"), "book id"),
         "status_id": _int(row.get("status_id")) or 0,
         "rating": rating if rating else None,  # 0 means not rated
         "date_added": _day(row.get("date_added")),
@@ -438,15 +460,15 @@ def book_values(book: dict[str, Any]) -> dict[str, Any]:
     authors = [{"id": a, "name": n} for a, n in author_list(book)]
     return {
         "title": str(book.get("title") or f"Hardcover book {book['id']}").strip(),
-        "subtitle": (book.get("subtitle") or "").strip() or None,
-        "slug": book.get("slug") or None,
+        "subtitle": (opt_str(book.get("subtitle")) or "").strip() or None,
+        "slug": opt_str(book.get("slug")) or None,
         "pages": _int(book.get("pages")) or None,
         "audio_seconds": _int(book.get("audio_seconds")) or None,
         "release_year": _int(book.get("release_year")),
         "rating": _number(book.get("rating")) or None,
         "ratings_count": _int(book.get("ratings_count")),
         "literary_type_id": _int(book.get("literary_type_id")),
-        "image_url": image.get("url") or None,
+        "image_url": opt_str(image.get("url")) or None,
         "authors_json": json.dumps(authors, ensure_ascii=False),
         "genres_json": json.dumps(tag_names(tags, "Genre"), ensure_ascii=False),
         "moods_json": json.dumps(tag_names(tags, "Mood"), ensure_ascii=False),
@@ -458,10 +480,7 @@ def similar_ids(cached: Any) -> list[int]:
     """The first SIMILAR_KEPT of Hardcover's similar books, most similar first. The field
     is a JSON list of ids (or of objects with an id); anything else reads as none."""
     if isinstance(cached, str):
-        try:
-            cached = json.loads(cached)
-        except ValueError:
-            return []
+        cached = _json(cached)
     if not isinstance(cached, list):
         return []
     found: list[int] = []
@@ -478,7 +497,7 @@ def similar_ids(cached: Any) -> list[int]:
 def _upsert_staging(
     conn: sqlite3.Connection, row: dict[str, Any], run_id: int, raw_id: int, now: str
 ) -> str:
-    user_book_id = int(row["id"])
+    user_book_id = _id(row.get("id"), "id")
     values = user_book_values(row)
     existing = conn.execute(
         f"SELECT {', '.join(_USER_BOOK)}, removed_at FROM stg_hardcover_user_books "
@@ -523,10 +542,12 @@ def _upsert_staging(
     )
 
     seen_reads = []
-    for read in row.get("user_book_reads") or []:
-        if not isinstance(read, dict) or read.get("id") is None:
+    reads = row.get("user_book_reads")
+    for read in reads if isinstance(reads, list) else []:
+        read_id = _int(read.get("id")) if isinstance(read, dict) else None
+        if read_id is None:
             continue
-        seen_reads.append(int(read["id"]))
+        seen_reads.append(read_id)
         conn.execute(
             "INSERT INTO stg_hardcover_reads (read_id, user_book_id, started_at, finished_at, "
             "edition_id, first_seen_at, last_seen_run_id, last_raw_page_id) "
@@ -536,7 +557,7 @@ def _upsert_staging(
             "last_seen_run_id = excluded.last_seen_run_id, "
             "last_raw_page_id = excluded.last_raw_page_id, removed_at = NULL",
             (
-                int(read["id"]),
+                read_id,
                 user_book_id,
                 _day(read.get("started_at")),
                 _day(read.get("finished_at")),
@@ -792,14 +813,14 @@ def save_book(conn: sqlite3.Connection, book: dict[str, Any], raw_id: int, now: 
         f"ON CONFLICT (book_id) DO UPDATE SET "
         f"{', '.join(f'{c} = excluded.{c}' for c in columns)}, "
         "last_raw_page_id = excluded.last_raw_page_id, updated_at = excluded.updated_at",
-        (int(book["id"]), *columns.values(), raw_id, now),
+        (_id(book.get("id"), "id"), *columns.values(), raw_id, now),
     )
     # A book in my library (Want to Read) is in core too: keep its title and average there
     # the same as in staging.
     for (user_book_id,) in conn.execute(
         "SELECT user_book_id FROM stg_hardcover_user_books WHERE book_id = ? "
         "AND removed_at IS NULL",
-        (int(book["id"]),),
+        (_id(book.get("id"), "id"),),
     ).fetchall():
         _load_core(conn, user_book_id)
 
@@ -840,38 +861,7 @@ def enrich_recommendations(
     try:
         for start in range(0, len(todo), DETAILS_BATCH):
             ids = todo[start : start + DETAILS_BATCH]
-            status, data = query(client, access_token, BOOKS, {"ids": ids})
-            with transaction(conn):
-                raw_id = store_page(
-                    conn,
-                    sync_run_id=run.run_id,
-                    source=SOURCE,
-                    endpoint="graphql:Books",
-                    params={"ids": ids},
-                    page_number=start // DETAILS_BATCH + 1,
-                    http_status=status,
-                    payload=data,
-                )
-                found = set()
-                for book in data["data"].get("books") or []:
-                    if isinstance(book, dict) and book.get("id") is not None:
-                        save_book(conn, book, raw_id, stamp)
-                        found.add(int(book["id"]))
-                # Asked for but not sent back (removed, merged): don't ask again for a month,
-                # and don't suggest it from details cached before. Most aren't in staging at
-                # all, so a placeholder row holds the note; a library sync fills it in if it
-                # ever shows up.
-                for missing in set(ids) - found:
-                    conn.execute(
-                        "INSERT INTO stg_hardcover_books (book_id, title, updated_at, details_at, "
-                        "unavailable_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (book_id) DO UPDATE "
-                        "SET details_at = excluded.details_at, "
-                        "unavailable_at = excluded.unavailable_at",
-                        (missing, f"Hardcover book {missing}", stamp, stamp, stamp),
-                    )
-                run.pages_fetched += 1
-                run.rows_fetched += len(found)
-                run.save()
+            _details_batch(conn, client, access_token, run, ids, stamp, start // DETAILS_BATCH + 1)
             out(f"Recommendations: Hardcover books, {min(start + DETAILS_BATCH, len(todo))} "
                 f"of {len(todo)}")  # fmt: skip
         run.finish("success")
@@ -880,6 +870,79 @@ def enrich_recommendations(
         run.finish("failed", str(exc))
         out(f"Recommendations: Hardcover details stopped, will continue next time: {exc}")
         return 0
+    except Exception as exc:
+        run.finish("failed", client.redact(f"{type(exc).__name__}: {exc}"))
+        raise
+
+
+def _details_batch(
+    conn: sqlite3.Connection,
+    client: HttpClient,
+    access_token: str,
+    run: SyncRun,
+    ids: list[int],
+    stamp: str,
+    page_number: int,
+) -> None:
+    """One details query for `ids`, saved in one transaction."""
+    status, data = query(client, access_token, BOOKS, {"ids": ids})
+    with transaction(conn):
+        raw_id = store_page(
+            conn,
+            sync_run_id=run.run_id,
+            source=SOURCE,
+            endpoint="graphql:Books",
+            params={"ids": ids},
+            page_number=page_number,
+            http_status=status,
+            payload=data,
+        )
+        found = set()
+        books = data["data"].get("books")
+        for book in books if isinstance(books, list) else []:
+            book_id = _int(book.get("id")) if isinstance(book, dict) else None
+            if book_id is not None and book_id > 0:
+                save_book(conn, book, raw_id, stamp)
+                found.add(book_id)
+        # Asked for but not sent back (removed, merged): don't ask again for a month,
+        # and don't suggest it from details cached before. Most aren't in staging at
+        # all, so a placeholder row holds the note; a library sync fills it in if it
+        # ever shows up.
+        for missing in set(ids) - found:
+            conn.execute(
+                "INSERT INTO stg_hardcover_books (book_id, title, updated_at, details_at, "
+                "unavailable_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (book_id) DO UPDATE "
+                "SET details_at = excluded.details_at, "
+                "unavailable_at = excluded.unavailable_at",
+                (missing, f"Hardcover book {missing}", stamp, stamp, stamp),
+            )
+        run.pages_fetched += 1
+        run.rows_fetched += len(found)
+        run.save()
+
+
+def fetch_book_now(
+    conn: sqlite3.Connection,
+    client: HttpClient,
+    access_token: str,
+    book_id: int,
+    *,
+    now: datetime | None = None,
+) -> None:
+    """Details for one book, asked for when its details sheet opens: the same query and the
+    same cached row as the suggestions' details, with the description. A failure raises
+    ApiError and records nothing, so the next open asks again. The client gives up after
+    one retry: a sheet doesn't wait through a long back-off."""
+    client_for(client)
+    client.max_retries = min(client.max_retries, 1)
+    stamp = (now or datetime.now(timezone.utc)).strftime(TIMESTAMP_FORMAT)
+    run = SyncRun(conn, SOURCE, "enrich")
+    try:
+        _details_batch(conn, client, access_token, run, [book_id], stamp, 1)
+        run.finish("success")
+    except ApiError as exc:
+        run.finish("failed", str(exc))
+        raise
     except Exception as exc:
         run.finish("failed", client.redact(f"{type(exc).__name__}: {exc}"))
         raise

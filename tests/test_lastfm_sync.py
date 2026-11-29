@@ -1,5 +1,7 @@
 import math
 
+import pytest
+
 from taste import settings
 from taste.config import LastfmSettings
 from taste.sources import lastfm
@@ -212,13 +214,13 @@ def test_gives_up_and_logs_after_repeated_rate_limits(conn, make_client, sleeper
     )
     result = run_sync(conn, client)
     assert result.status == "failed"
-    assert len(transport.calls) == 5
-    assert [d for d in sleeper.delays if d >= 1] == [2.0, 4.0, 8.0, 16.0]
+    assert len(transport.calls) == lastfm.RETRIES + 1
+    assert [d for d in sleeper.delays if d >= 1] == [2.0, 4.0]
     row = conn.execute(
         "SELECT status, error_message FROM sync_runs ORDER BY sync_run_id DESC LIMIT 1"
     ).fetchone()
     assert row["status"] == "failed"
-    assert "gave up after 4 retries" in row["error_message"]
+    assert f"gave up after {lastfm.RETRIES} retries" in row["error_message"]
     assert "Last.fm error 29" in row["error_message"]
     assert FAKE_LASTFM_KEY not in row["error_message"]
 
@@ -348,3 +350,103 @@ def test_a_new_username_reads_its_own_history_from_the_start(conn, make_client):
 def test_names_with_a_pipe_never_share_a_play_key():
     assert lastfm.event_key(1, "A|B", "C") != lastfm.event_key(1, "A", "B|C")
     assert lastfm.event_key(1, "A", "B") == "1|A|B"  # unchanged for every other name
+
+
+# ---------------------------------------------------------------------------
+# Audit fixes (2026-11-27): odd tracks and a page cap
+# ---------------------------------------------------------------------------
+
+
+def a_track(uts, artist="Example Artist", name="Example Track"):
+    return {
+        "artist": {"#text": artist, "mbid": ""} if not isinstance(artist, list) else artist,
+        "name": name,
+        "album": {"#text": "Example Album", "mbid": ""},
+        "date": {"uts": uts},
+        "url": "https://www.last.fm/music/example",
+    }
+
+
+def one_page(tracks):
+    attr = {"page": "1", "totalPages": "1", "perPage": "200", "total": str(len(tracks))}
+    return FakeResponse(200, {"recenttracks": {"track": tracks, "@attr": attr}})
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        a_track("soon"),
+        a_track(str(10**30)),
+        a_track("1791400100", artist=None),
+        a_track("1791400100", name=None),
+        a_track("1791400100", name={"#text": "nested"}),
+        a_track("1791400100", artist=["not", "an", "object"]),
+        "not a track",
+        {**a_track("1791400100"), "date": "yesterday"},
+    ],
+)
+def test_one_unreadable_scrobble_is_skipped_and_the_rest_sync(conn, make_client, bad):
+    good = a_track("1791400000", name="Readable Track")
+    messages = []
+    client, _ = make_client(lambda url, params: one_page([good, bad]))
+    result = lastfm.sync(conn, client, SETTINGS, out=messages.append, now=lambda: NOW_1)
+    assert result.status == "success"
+    names = [r[0] for r in conn.execute("SELECT track_name FROM stg_lastfm_scrobbles")]
+    assert names == ["Readable Track"]
+    assert any("skipped 1" in m for m in messages)
+
+
+def test_a_window_stops_at_max_pages_and_the_next_sync_carries_on(conn, make_client, monkeypatch):
+    """A page count that never ends (or a huge one) used to keep one sync reading forever."""
+    monkeypatch.setattr(lastfm, "MAX_PAGES", 3)
+    calls = []
+
+    def endless(url, params):
+        calls.append(params["page"])
+        assert len(calls) <= 20, "paging never stopped"
+        uts = 1791400000 - 10 * len(calls)
+        attr = {"page": str(params["page"]), "totalPages": "1000000"}
+        track = a_track(str(uts), name=f"Track {len(calls)}")
+        return FakeResponse(200, {"recenttracks": {"track": [track], "@attr": attr}})
+
+    messages = []
+    client, _ = make_client(endless)
+    result = lastfm.sync(conn, client, SETTINGS, out=messages.append, now=lambda: NOW_1)
+    assert result.status == "success"
+    assert calls == [1, 2, 3]
+    window = conn.execute("SELECT status, cursor_unix FROM sync_lastfm_windows").fetchone()
+    assert window["status"] == "open" and window["cursor_unix"] == 1791400000 - 30
+    assert any("carries on" in m for m in messages)
+
+
+def error_8(url, params):
+    return FakeResponse(
+        200, {"error": 8, "message": "Operation failed - Most likely the backend failed."}
+    )
+
+
+def test_a_last_fm_outage_is_said_plainly_and_gives_up_quickly(conn, make_client, sleeper):
+    client, transport = make_client(error_8)
+    messages = []
+    result = lastfm.sync(conn, client, SETTINGS, out=messages.append, now=lambda: NOW_1)
+    assert result.status == "failed"
+    assert len(transport.calls) == lastfm.RETRIES + 1
+    assert sum(sleeper.delays) <= 10  # seconds waited in all, not half a minute
+    line = messages[-1]
+    assert "having trouble" in line and "error 8" in line
+    assert "gave up" not in line and "Most likely" not in line
+    assert f"{lastfm.RETRIES + 1} times" in line
+    assert "next sync" in line
+    # The log of runs keeps the full technical text.
+    error = conn.execute("SELECT error_message FROM sync_runs ORDER BY sync_run_id DESC").fetchone()
+    assert "Last.fm error 8" in error[0]
+
+
+def test_a_bad_key_still_says_what_is_wrong(conn, make_client):
+    client, _ = make_client(
+        lambda url, params: FakeResponse(403, {"error": 10, "message": "Invalid API key"})
+    )
+    messages = []
+    lastfm.sync(conn, client, SETTINGS, out=messages.append, now=lambda: NOW_1)
+    assert "Invalid API key" in messages[-1]
+    assert "having trouble" not in messages[-1]

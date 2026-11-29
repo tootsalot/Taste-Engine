@@ -21,9 +21,12 @@ from PySide6.QtWidgets import (
 )
 
 from taste.desktop import theme
-from taste.desktop.widgets import label, plain_tip
+from taste.desktop.widgets import ElidedLabel, label, plain_tip
 
-ICON = QSize(20, 20)
+ICON = QSize(18, 18)
+# The pill a page's row fills when it is current, in that page's medium color (the
+# styles in theme.py read this property; every other row is lilac).
+ACCENTS = {"Anime": "anime", "Music": "music", "Books": "books", "Films and TV": "screen"}
 
 
 class NavButton(QPushButton):
@@ -41,13 +44,14 @@ class NavButton(QPushButton):
             super().keyPressEvent(event)
 
 
-def nav_button(icon: str, text: str = "") -> NavButton:
+def nav_button(icon: str, text: str = "", accent: str = "lilac") -> NavButton:
     """A full-width sidebar row: icon 10 px in, then the page name."""
     button = NavButton(text)
     button.setProperty("role", "nav")
-    button.setIcon(theme.icon(icon))
+    button.setProperty("accent", accent)
+    button.setIcon(theme.icon(icon, selected=theme.ON_ACCENT))
     button.setIconSize(ICON)
-    button.setFixedHeight(40)
+    button.setFixedHeight(theme.NAV_ROW)  # the stylesheet holds it there too (theme.py)
     button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
     button.setCursor(Qt.CursorShape.PointingHandCursor)
     return button
@@ -75,14 +79,14 @@ class NavList(QWidget):
         self.collapsed = False
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(2)
+        layout.setSpacing(4)
         self.group = QButtonGroup(self)
         self.group.setExclusive(True)
         self.buttons: list[NavButton] = []
 
         self.status = QWidget()
         status_row = QHBoxLayout(self.status)
-        # The dot's center lines up with the icons' (10 px padding + half of 20 px).
+        # The dot's center lines up with the icons' (10 px padding + half of 18 px).
         status_row.setContentsMargins(16, 6, 4, 6)
         status_row.setSpacing(8)
         self.status_dot = QFrame()
@@ -93,7 +97,9 @@ class NavList(QWidget):
         status_row.addWidget(
             self.status_dot, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
         )
-        self.status_text = label("Not synced yet", role="caption")
+        # Two lines at most ("Synced yesterday at / 3:03 AM"), then "…" with the whole
+        # text on hover, so a long time never gets cut off mid-word at the edge.
+        self.status_text = ElidedLabel("Not synced yet", role="caption", lines=2)
         status_row.addWidget(self.status_text, 1)
 
         for index, (name, icon) in enumerate(pages):
@@ -110,7 +116,7 @@ class NavList(QWidget):
                 layout.addWidget(line)
                 line.setVisible(False)
                 self.headings.append((text, line))
-            button = nav_button(icon, name)
+            button = nav_button(icon, name, ACCENTS.get(name, "lilac"))
             button.setCheckable(True)
             button.step.connect(self._step)
             self.group.addButton(button, index)
@@ -167,7 +173,9 @@ class NavList(QWidget):
         """The last sync, under the pages. Collapsed, only the dot shows; hover for words."""
         self.status_text.setText(text)
         self.status_dot.setToolTip(plain_tip("\n".join(filter(None, (text, details)))))
-        self.status_text.setToolTip(plain_tip(details))
+        # No details: leave the tip to the label, which shows the whole text when cut.
+        whole = "\n".join(filter(None, (text, details)))
+        self.status_text.setToolTip(plain_tip(whole) if details else "")
         self.status_dot.setProperty("state", state)
         self.status_dot.style().unpolish(self.status_dot)
         self.status_dot.style().polish(self.status_dot)

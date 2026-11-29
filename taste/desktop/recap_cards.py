@@ -14,6 +14,7 @@ the app.
 from __future__ import annotations
 
 import math
+import warnings
 from collections.abc import Callable
 from datetime import date
 
@@ -159,10 +160,14 @@ def band(p: QPainter, y: float, value: str, accent: str) -> float:
     return y + 58
 
 
+def sticker_width(value: str) -> float:
+    return QFontMetrics(font(26)).horizontalAdvance(value) + 40
+
+
 def sticker(p: QPainter, center: QPointF, value: str, color: str, angle: float) -> None:
     """A small tilted label, like a sticker on the page."""
     f = font(26)
-    width = QFontMetrics(f).horizontalAdvance(value) + 40
+    width = sticker_width(value)
     p.save()
     p.translate(center)
     p.rotate(angle)
@@ -180,7 +185,20 @@ def chip(p: QPainter, y: float, value: str, accent: str) -> float:
     f = font(32, weight=QFont.Weight.Normal)
     inner = QRectF(M + 34, y + 22, width - 56, 400)
     p.setFont(f)
-    height = p.boundingRect(inner, TOP_LEFT | Qt.TextFlag.TextWordWrap, value).height()
+    wrap = TOP_LEFT | Qt.TextFlag.TextWordWrap
+    height = p.boundingRect(inner, wrap, value).height()
+    if height > inner.height():
+        # Titles come from the sources and can be any length: cut the text to what fits
+        # the box, with "…", instead of drawing past it into the next part.
+        low, high = 0, len(value)
+        while low < high:
+            middle = (low + high + 1) // 2
+            if p.boundingRect(inner, wrap, value[:middle] + "…").height() <= inner.height():
+                low = middle
+            else:
+                high = middle - 1
+        value = value[:low].rstrip() + "…"
+        height = p.boundingRect(inner, wrap, value).height()
     box = QRectF(M, y, width, height + 44)
     fill = QColor(theme.SURFACE)
     fill.setAlpha(225)
@@ -319,11 +337,16 @@ def hero(p: QPainter, data: RecapData, pictures: Pictures) -> float:
     y = 200 + gradient_text(p, M, 200, title, fitting(title, 200, W - 2 * M), theme.LILAC,
                             theme.CORAL)  # fmt: skip
     sub = data.period.key[:4] if data.period.kind == "month" else "Your year"
+    sub_top = y
     y += text(p, QRectF(M, y, W, 90), sub, font(72, heading=True)) + 10
     if data.profile_name:
         y += text(p, QRectF(M, y, W, 50), f"for {data.profile_name}", font(32), theme.MUTED)
     if data.so_far:
-        sticker(p, QPointF(W - M - 150, 420), f"{data.period.short} so far", theme.CORAL, -8)
+        # On the line of the year, at the right edge: it used to sit over the lower half of
+        # the headline's letters, and said the month the headline already says.
+        words = "so far"
+        half = sticker_width(words) / 2
+        sticker(p, QPointF(W - M - half - 12, sub_top + 45), words, theme.CORAL, -6)
     y += 60
     colors = {
         "shows finished": theme.LILAC,
@@ -706,7 +729,16 @@ def _strip(name: str, data: RecapData, pictures: Pictures) -> tuple[QImage, floa
     finally:
         # Always end it: an image dropped with a painter still open takes the app down.
         painter.end()
-    return image, min(max(height, 1), STRIP_MAX)
+    if height > STRIP_MAX:
+        warnings.warn(
+            f"Rev's {name} part ran {height:.0f} px tall and was cut at {STRIP_MAX} px.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+    used = int(min(max(math.ceil(height), 1), STRIP_MAX))
+    # Only the rows drawn on: every part kept a full 2600 px strip until the cards were
+    # done, about 120 MB for a year's recap.
+    return (image.copy(0, 0, W, used) if used < STRIP_MAX else image), used
 
 
 def _card(
@@ -764,8 +796,11 @@ def _card(
 def render(data: RecapData, pictures: Pictures | None = None) -> list[tuple[str, QImage]]:
     """The recap as phone-sized cards (1080 x 1920), in order: [(card name, image)]."""
     pictures = pictures or (lambda url: None)
-    strips = {name: _strip(name, data, pictures) for name in data.cards}
     slides = data.slides
-    return [
-        (name, _card(data, i, len(slides), parts, strips)) for i, (name, parts) in enumerate(slides)
-    ]
+    cards = []
+    for i, (name, parts) in enumerate(slides):
+        # Each card's parts are drawn when it's made and let go after, so only one card's
+        # strips are held at a time.
+        strips = {part: _strip(part, data, pictures) for part in parts}
+        cards.append((name, _card(data, i, len(slides), parts, strips)))
+    return cards

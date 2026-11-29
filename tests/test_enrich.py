@@ -18,7 +18,7 @@ from tests.fake_recs import (
     listening_history,
     scrobble,
 )
-from tests.test_lastfm_sync import FakeLastfm
+from tests.test_lastfm_sync import FakeLastfm, error_8
 
 MAL_SETTINGS = MalSettings(client_id=FAKE_MAL_CLIENT_ID, username="example_user")
 LASTFM_SETTINGS = LastfmSettings(api_key=FAKE_LASTFM_KEY, username="example_user")
@@ -308,6 +308,104 @@ def test_artist_covers_for_new_artists_are_cached(conn, make_client, music):
     assert music.calls == []
 
 
+# ---------------------------------------------------------------------------
+# No request while a write transaction is open
+# ---------------------------------------------------------------------------
+
+
+class OutsideTransactionClient:
+    """Wraps a client so every request checks that no write transaction is open.
+
+    A transaction holds the write lock from its first line, so a request made inside one
+    would make every other sync wait for the network.
+    """
+
+    def __init__(self, client, conn):
+        self._client = client
+        self._conn = conn
+        self.calls = 0
+
+    def get_json(self, *args, **kwargs):
+        assert not self._conn.in_transaction, "a request ran inside a write transaction"
+        self.calls += 1
+        return self._client.get_json(*args, **kwargs)
+
+    def request_json(self, *args, **kwargs):
+        assert not self._conn.in_transaction, "a request ran inside a write transaction"
+        self.calls += 1
+        return self._client.request_json(*args, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self._client, name)
+
+    def __setattr__(self, name, value):
+        if name.startswith("_") or name == "calls":
+            object.__setattr__(self, name, value)
+        else:
+            setattr(self._client, name, value)
+
+
+def guarded(conn, make_client, fake):
+    client, _ = make_client(fake)
+    return OutsideTransactionClient(client, conn)
+
+
+def last_run_status(conn):
+    return conn.execute(
+        "SELECT status FROM sync_runs ORDER BY sync_run_id DESC LIMIT 1"
+    ).fetchone()[0]
+
+
+def test_lastfm_enrichment_fetches_outside_a_transaction(conn, make_client, music):
+    client = guarded(conn, make_client, music)
+    assert enrich.enrich_lastfm(conn, client, LASTFM_SETTINGS, out=quiet, now=NOW_DT) == 4
+    assert client.calls == 8
+    assert last_run_status(conn) == "success"
+
+
+def test_artist_covers_fetch_outside_a_transaction(conn, make_client, music):
+    client = guarded(conn, make_client, music)
+    names = ["Example New X", "Example New Y"]
+    assert enrich.fetch_artist_covers(conn, client, LASTFM_SETTINGS, names, NOW_DT) == 2
+    assert client.calls == 2
+    assert last_run_status(conn) == "success"
+
+
+def test_artist_info_fetch_outside_a_transaction(conn, make_client, music):
+    client = guarded(conn, make_client, music)
+    assert enrich.fetch_artist_info(conn, client, LASTFM_SETTINGS, ["Example Seed One"], NOW_DT)
+    assert client.calls == 1
+    assert last_run_status(conn) == "success"
+
+
+def test_track_lengths_fetch_outside_a_transaction(conn, make_client, music):
+    client = guarded(conn, make_client, music)
+    spans = [("2000-01-01", "2100-01-01")]
+    looked_up = enrich.fetch_track_lengths(conn, client, LASTFM_SETTINGS, spans, out=quiet)
+    assert looked_up > 0
+    assert client.calls == looked_up
+    assert last_run_status(conn) == "success"
+
+
+def test_mal_details_fetch_outside_a_transaction(conn, make_client, mal_world):
+    client = guarded(conn, make_client, mal_world)
+    assert enrich.enrich_mal(conn, client, MAL_SETTINGS, out=quiet, now=NOW_DT) > 0
+    assert client.calls > 0
+    assert last_run_status(conn) == "success"
+
+
+def test_mal_and_lastfm_syncs_fetch_outside_a_transaction(conn, make_client):
+    mal_client = guarded(conn, make_client, FakeMal())
+    assert mal.sync(conn, mal_client, MAL_SETTINGS, out=quiet).status == "success"
+    assert mal_client.calls > 0
+    recent = FakeLastfm()
+    recent.scrobbles = listening_history()
+    lastfm_client = guarded(conn, make_client, FakeLastfmApi(recent))
+    result = lastfm.sync(conn, lastfm_client, LASTFM_SETTINGS, out=quiet, now=lambda: NOW + 1)
+    assert result.status == "success"
+    assert lastfm_client.calls > 0
+
+
 def test_artist_info_is_looked_up_once_per_artist_whatever_the_capitals(conn, make_client, music):
     client, _ = make_client(music)
     cfg = LastfmSettings(FAKE_LASTFM_KEY, "example_user")
@@ -316,3 +414,125 @@ def test_artist_info_is_looked_up_once_per_artist_whatever_the_capitals(conn, ma
     assert [c for c in music.calls if c[0] == "artist.getinfo"] == [
         ("artist.getinfo", "Example Seed One")
     ]
+
+
+class OneEntryLastfm:
+    """Last.fm sends a bare object, not a one-item list, when there's only one similar
+    artist, tag, or album. This wraps the fake to answer that way for every list."""
+
+    LISTS = {
+        "artist.getsimilar": ("similarartists", "artist"),
+        "artist.gettoptags": ("toptags", "tag"),
+        "artist.gettopalbums": ("topalbums", "album"),
+    }
+
+    def __init__(self, api):
+        self.api = api
+
+    def __call__(self, url, params):
+        response = self.api(url, params)
+        outer, inner = self.LISTS.get(params.get("method"), (None, None))
+        body = response._body
+        found = body.get(outer) if outer and isinstance(body, dict) else None
+        if isinstance(found, dict) and isinstance(found.get(inner), list) and found[inner]:
+            found[inner] = found[inner][0]
+        return response
+
+
+def test_a_single_similar_artist_tag_or_album_as_a_bare_object_is_read(conn, make_client, music):
+    client, _ = make_client(OneEntryLastfm(music))
+    assert enrich.enrich_lastfm(conn, client, LASTFM_SETTINGS, out=quiet, now=NOW_DT) == 4
+    assert last_run_status(conn) == "success"
+    similar = conn.execute(
+        "SELECT similar_name FROM stg_lastfm_similar_artists WHERE artist_key = 'example seed one'"
+    ).fetchall()
+    assert [r[0] for r in similar] == ["Example New X"]
+    tags = conn.execute(
+        "SELECT tag FROM stg_lastfm_artist_tags WHERE artist_key = 'example seed one'"
+    ).fetchall()
+    assert [r[0] for r in tags] == ["dream pop"]
+    assert enrich.fetch_artist_covers(conn, client, LASTFM_SETTINGS, ["Example New X"], NOW_DT) == 1
+    assert (
+        conn.execute(
+            "SELECT album_name FROM stg_lastfm_artist_top_album WHERE artist_key = 'example new x'"
+        ).fetchone()[0]
+        == "X Marks"
+    )
+    assert last_run_status(conn) == "success"
+
+
+def test_an_enrichment_stopped_by_ctrl_c_is_not_left_running(conn, make_client, music, mal_world):
+    def interrupt(message):
+        raise KeyboardInterrupt
+
+    client, _ = make_client(music)
+    with pytest.raises(KeyboardInterrupt):
+        enrich.enrich_lastfm(conn, client, LASTFM_SETTINGS, out=interrupt, now=NOW_DT)
+    assert last_run_status(conn) == "failed"
+    client, _ = make_client(mal_world)
+    with pytest.raises(KeyboardInterrupt):
+        enrich.enrich_mal(conn, client, MAL_SETTINGS, out=interrupt, now=NOW_DT)
+    assert last_run_status(conn) == "failed"
+    running = conn.execute("SELECT COUNT(*) FROM sync_runs WHERE status = 'running'").fetchone()[0]
+    assert running == 0
+
+
+# ---------------------------------------------------------------------------
+# A cache that doesn't re-ask: not-found answers, and stale entries in slices
+# ---------------------------------------------------------------------------
+
+
+def test_an_unknown_artist_is_remembered_so_it_isnt_asked_again(conn, make_client, music):
+    music.recent.scrobbles.append(scrobble("Example Unknown", "Mystery", "", NOW - 5))
+    client, _ = make_client(music)
+    lastfm.sync(conn, client, LASTFM_SETTINGS, out=quiet, now=lambda: NOW + 2)
+    run_enrich_lastfm(conn, make_client, music)
+    later = NOW_DT + timedelta(days=5)
+    # Similar artists and tags, the cover, and the bio each remember "no such artist".
+    assert run_enrich_lastfm(conn, make_client, music, now=later) == (0, [])
+    client, _ = make_client(music)
+    names = ["Example Unknown"]
+    assert enrich.fetch_artist_covers(conn, client, LASTFM_SETTINGS, names, later) == 1
+    assert enrich.fetch_artist_info(conn, client, LASTFM_SETTINGS, names, later) == 1
+    music.calls.clear()
+    later = later + timedelta(days=5)
+    assert enrich.fetch_artist_covers(conn, client, LASTFM_SETTINGS, names, later) == 0
+    assert enrich.fetch_artist_info(conn, client, LASTFM_SETTINGS, names, later) == 0
+    assert music.calls == []
+
+
+def test_only_a_slice_of_stale_artists_refreshes_per_run(conn, make_client, music, monkeypatch):
+    run_enrich_lastfm(conn, make_client, music)  # four seed artists, all fetched now
+    for days, key in enumerate(["example seed one", "example seed two"], 1):
+        conn.execute(  # two of them are older: seed one is the stalest
+            "UPDATE stg_lastfm_artist_fetches SET fetched_at = ? WHERE artist_key = ?",
+            ((NOW_DT - timedelta(days=3 - days)).strftime("%Y-%m-%d %H:%M:%S"), key),
+        )
+    monkeypatch.setattr(enrich, "refresh_slice", lambda total: 2)
+    # A month later all four are stale, but only two are asked about, the stalest first.
+    count, calls = run_enrich_lastfm(conn, make_client, music, now=NOW_DT + timedelta(days=40))
+    assert count == 2
+    assert {artist for method, artist in calls if method == "artist.getsimilar"} == {
+        "Example Seed One",
+        "Example Seed Two",
+    }
+
+
+def test_an_artist_never_fetched_is_fetched_whatever_the_slice(
+    conn, make_client, music, monkeypatch
+):
+    run_enrich_lastfm(conn, make_client, music)
+    conn.execute("DELETE FROM stg_lastfm_artist_fetches WHERE artist_key <> 'example seed one'")
+    monkeypatch.setattr(enrich, "refresh_slice", lambda total: 1)
+    count, _ = run_enrich_lastfm(conn, make_client, music, now=NOW_DT + timedelta(days=1))
+    assert count == 3  # the three with no record at all, and nothing stale to add
+
+
+def test_a_last_fm_outage_during_enrichment_is_said_plainly(conn, make_client, music):
+    messages = []
+    client, transport = make_client(error_8)
+    enrich.enrich_lastfm(conn, client, LASTFM_SETTINGS, out=messages.append, now=NOW_DT)
+    assert len(transport.calls) == lastfm.RETRIES + 1  # the first request, then it stops
+    assert "having trouble" in messages[-1] and "error 8" in messages[-1]
+    assert "gave up" not in messages[-1]
+    assert conn.execute("SELECT COUNT(*) FROM stg_lastfm_artist_fetches").fetchone()[0] == 0

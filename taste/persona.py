@@ -16,7 +16,7 @@ import sqlite3
 from collections import Counter
 from dataclasses import dataclass, field
 
-from taste import bookstats, local_time, overview
+from taste import activity, bookstats, local_time, overview
 
 MIN_SHOWS = 10  # scored shows before saying anything about how I score
 MIN_PLAYS = 300
@@ -139,12 +139,39 @@ def _anime(conn: sqlite3.Connection) -> tuple[list[Trait], int, str | None]:
             "AND l.status = 'completed'"
         )
     )
+    if activity.hide_nsfw(conn):
+        # A genre only hidden adult shows carry is never named while they're hidden.
+        named = {
+            r[0]
+            for r in conn.execute(
+                "SELECT DISTINCT g.genre_name FROM stg_mal_list_entries l "
+                "JOIN stg_mal_anime_genres g ON g.mal_anime_id = l.mal_anime_id "
+                "WHERE l.removed_at IS NULL AND l.status = 'completed' AND NOT EXISTS ("
+                "SELECT 1 FROM stg_mal_anime a WHERE a.mal_anime_id = l.mal_anime_id "
+                "AND a.nsfw_rating = 'black')"
+            )
+        }
+        genres = Counter({g: n for g, n in genres.items() if g in named})
     top = genres.most_common(1)[0][0] if genres and shows >= MIN_SHOWS else None
     return traits, shows, top
 
 
+# rpt_lastfm_by_hour's plays per hour, from the same joins as rpt_lastfm_plays_local. The
+# view also reads every play twice more, for its percentages and its capture scope, which
+# this card doesn't show: reading it was 42 of the card's 64 ms on my library.
+HOURS_SQL = (
+    "SELECT l.local_hour, COUNT(*) FROM core_behavior_events e "
+    "JOIN core_event_local_times l ON l.event_id = e.event_id "
+    "JOIN core_items i ON i.item_id = e.item_id "
+    "JOIN core_item_creators ic ON ic.item_id = e.item_id AND ic.role = 'artist' "
+    "AND ic.source = 'lastfm' JOIN core_creators c ON c.creator_id = ic.creator_id "
+    "JOIN core_sources s ON s.source = e.source "
+    "WHERE e.source = 'lastfm' AND e.event_type = 'play' GROUP BY l.local_hour"
+)
+
+
 def _music(conn: sqlite3.Connection, counts: list[int] | None = None) -> tuple[list[Trait], int]:
-    hours = dict(conn.execute("SELECT local_hour, plays FROM rpt_lastfm_by_hour").fetchall())
+    hours = dict(conn.execute(HOURS_SQL).fetchall())
     plays = sum(hours.values())
     traits: list[Trait] = []
     if plays < MIN_PLAYS:

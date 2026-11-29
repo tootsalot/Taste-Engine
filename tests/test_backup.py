@@ -1,6 +1,7 @@
 """Profile backups use invented data and reject untrusted archives."""
 
 import json
+import os
 import stat
 import zipfile
 
@@ -137,6 +138,19 @@ def test_live_wal_and_old_schema(tmp_path):
         }
 
 
+def test_a_restored_backup_always_gets_the_full_setup(tmp_path, monkeypatch):
+    profiles.create("example_user")
+    target = tmp_path / "example.tasteprofile"
+    backup.create("example_user", target)
+    calls = []
+    real = db.apply_schema
+    monkeypatch.setattr(db, "apply_schema", lambda conn: (calls.append(1), real(conn)))
+    result = backup.restore(target, "restored")
+    assert calls == [1]
+    with db.connect(result.path, setup=False) as restored:
+        assert db.is_set_up(restored)
+
+
 def test_cli_backup_restore(tmp_path, capsys):
     from taste.__main__ import main
 
@@ -167,8 +181,9 @@ def test_desktop_backup_and_restore_with_paths(qtbot, tmp_path):
 
 
 def test_restore_offers_the_backups_own_id(qtbot, tmp_path, monkeypatch):
-    from PySide6.QtWidgets import QFileDialog, QInputDialog
+    from PySide6.QtWidgets import QFileDialog
 
+    from taste.desktop import sheets
     from taste.desktop.context import AppContext
     from taste.desktop.main_window import MainWindow
 
@@ -177,12 +192,12 @@ def test_restore_offers_the_backups_own_id(qtbot, tmp_path, monkeypatch):
     backup.create("example_user", target)
     asked = []
 
-    def answer(_parent, _title, prompt, _echo, text):
+    def answer(_parent, _title, prompt, text="", yes="OK"):
         asked.append((prompt, text))
-        return "", True  # left as it was: keep the backup's own id
+        return ""  # left as it was: keep the backup's own id
 
     monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *a: (str(target), ""))
-    monkeypatch.setattr(QInputDialog, "getText", answer)
+    monkeypatch.setattr(sheets, "ask_text", answer)  # an in-app sheet (was a QInputDialog)
     # Here the id is taken, so the prompt says so.
     win = MainWindow(AppContext())
     qtbot.addWidget(win)
@@ -218,3 +233,107 @@ def test_a_deeply_nested_manifest_is_a_damaged_backup(tmp_path):
         archive.writestr("profile.db", b"example")
     with pytest.raises(backup.BackupError, match="damaged"):
         backup.read_manifest(path)
+
+
+# ---------------------------------------------------------------------------
+# Audit fixes (2026-11-27)
+# ---------------------------------------------------------------------------
+
+
+def backup_with_extra_sql(tmp_path, statement):
+    profiles.create("example_user")
+    conn = profiles.open_profile("example_user")
+    conn.execute(statement)
+    conn.close()
+    target = tmp_path / "extra.tasteprofile"
+    backup.create("example_user", target)
+    return target
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "CREATE VIRTUAL TABLE example_search USING fts5(body)",
+        "CREATE/**/VIRTUAL TABLE example_search USING fts5(body)",
+        "CREATE --\nVIRTUAL TABLE example_search USING fts5(body)",
+    ],
+)
+def test_a_virtual_table_is_refused_however_it_is_written(tmp_path, statement):
+    target = backup_with_extra_sql(tmp_path, statement)
+    with pytest.raises(backup.BackupError, match="unsupported schema"):
+        backup.restore(target, "restored")
+    assert not profiles.exists("restored")
+
+
+def test_a_schema_edited_by_hand_is_refused(tmp_path):
+    """writable_schema lets a file hold schema text SQLite would never write itself, such
+    as a virtual table spelled so that a text search misses it."""
+    profiles.create("example_user")
+    conn = profiles.open_profile("example_user")
+    conn.execute("CREATE VIRTUAL TABLE example_search USING fts5(body)")
+    conn.execute("PRAGMA writable_schema = ON")
+    conn.execute(
+        "UPDATE sqlite_master SET sql = 'CREATE/**/VIRTUAL TABLE example_search USING "
+        "fts5(body)' WHERE name = 'example_search'"
+    )
+    conn.execute("PRAGMA writable_schema = OFF")
+    conn.close()
+    target = tmp_path / "edited.tasteprofile"
+    backup.create("example_user", target)
+    with pytest.raises(backup.BackupError, match="unsupported schema"):
+        backup.restore(target, "restored")
+    assert not profiles.exists("restored")
+
+
+def test_an_odd_app_version_never_breaks_the_version_check(tmp_path, monkeypatch):
+    monkeypatch.setattr(backup, "__version__", "4.1.0.dev-local")
+    path = archive_file(tmp_path, [("profile.db", b"example")])
+    assert backup.read_manifest(path)["profile_id"] == "restored"
+    monkeypatch.setattr(backup, "__version__", "4.1.0")
+    for odd in ("9" * 5000, "1..2", None, ["4", "0"], 4.0):
+        with zipfile.ZipFile(path) as archive:
+            manifest = json.loads(archive.read("manifest.json"))
+        manifest["app_version"] = odd
+        other = tmp_path / "odd.tasteprofile"
+        with zipfile.ZipFile(other, "w") as archive:
+            archive.writestr("manifest.json", json.dumps(manifest))
+            archive.writestr("profile.db", b"example")
+        assert backup.read_manifest(other)["profile_id"] == "restored"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="junctions are a Windows feature")
+def test_a_junction_in_the_recaps_folder_is_left_out(tmp_path):
+    import _winapi
+
+    profiles.create("example_user")
+    recaps = data_dir() / "recaps" / "example_user"
+    (recaps / "2025").mkdir(parents=True)
+    (recaps / "2025" / "card.png").write_bytes(b"example card")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "private.txt").write_bytes(b"not part of the profile")
+    _winapi.CreateJunction(str(outside), str(recaps / "elsewhere"))
+    target = tmp_path / "junction.tasteprofile"
+    backup.create("example_user", target)
+    with zipfile.ZipFile(target) as archive:
+        names = set(archive.namelist())
+    assert "recaps/2025/card.png" in names
+    assert not any("elsewhere" in n or "private" in n for n in names)
+
+
+def test_restore_copies_when_hard_links_are_not_possible(tmp_path, monkeypatch):
+    """Hard links fail on FAT drives and some network folders."""
+    profiles.create("example_user", "Example profile")
+    target = tmp_path / "copy.tasteprofile"
+    backup.create("example_user", target)
+
+    def no_links(*args, **kwargs):
+        raise OSError(1, "hard links aren't supported here")
+
+    monkeypatch.setattr(os, "link", no_links)
+    restored = backup.restore(target, "restored")
+    with profiles.open_profile("restored") as conn:
+        assert settings.get(conn, "display_name") == "Example profile"
+    with pytest.raises(profiles.ProfileError):
+        backup.restore(target, "restored")  # still never overwrites
+    assert restored.path.is_file()

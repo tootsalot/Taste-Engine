@@ -9,18 +9,41 @@ from __future__ import annotations
 
 import random
 import re
+import sys
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any, Protocol
 
-import requests
-
 RETRYABLE_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504})
 MAX_RETRY_AFTER_SECONDS = 60.0
 REQUEST_TIMEOUT_SECONDS = 30
+# Error messages are cut to this length, after redacting: cut first, a key straddling the
+# cut was no longer a whole match and its first half went out.
+MAX_ERROR_CHARS = 320
 
 _KEY_IN_URL = re.compile(r"(api_key|api_sig|client_id)=[^&\s'\"]+", re.IGNORECASE)
+
+
+# I import `requests` on first real use, not at the top: it took a good share of the
+# app's start-up, and a client given a fake transport never needs it.
+def load_requests() -> Any:
+    import requests
+
+    return requests
+
+
+def transient_errors() -> tuple[type[BaseException], ...]:
+    """The `requests` errors worth retrying. Empty until `requests` has been imported,
+    because nothing can raise one before then."""
+    module = sys.modules.get("requests")
+    return () if module is None else (module.Timeout, module.ConnectionError)
+
+
+def request_errors() -> tuple[type[BaseException], ...]:
+    """Every error `requests` raises, or an empty tuple while it isn't imported."""
+    module = sys.modules.get("requests")
+    return () if module is None else (module.RequestException,)
 
 
 class ApiError(RuntimeError):
@@ -35,9 +58,10 @@ class ApiError(RuntimeError):
 class GaveUpError(ApiError):
     """Retries ran out."""
 
-    def __init__(self, message: str, attempts: int) -> None:
+    def __init__(self, message: str, attempts: int, last_error: ApiError | None = None) -> None:
         super().__init__(message, retryable=False)
         self.attempts = attempts
+        self.last_error = last_error
 
 
 class Transport(Protocol):
@@ -56,7 +80,8 @@ def default_checker(status: int, data: Any) -> None:
     if status in RETRYABLE_HTTP_STATUSES:
         raise ApiError(f"HTTP {status}", retryable=True, status=status)
     if status >= 400:
-        raise ApiError(f"HTTP {status}: {str(data)[:300]}", retryable=False, status=status)
+        # Whole here; the client redacts the message and then shortens it.
+        raise ApiError(f"HTTP {status}: {data}", retryable=False, status=status)
 
 
 @dataclass
@@ -78,7 +103,7 @@ class HttpClient:
         clock: Callable[[], float] = time.monotonic,
         jitter: Callable[[], float] = lambda: random.uniform(0, 0.25),
     ) -> None:
-        self.transport = transport if transport is not None else requests.Session()
+        self.transport = transport if transport is not None else load_requests().Session()
         self.secrets = [s for s in secrets if s]
         self.min_interval = min_interval
         self.max_retries = max_retries
@@ -93,6 +118,11 @@ class HttpClient:
         for secret in self.secrets:
             text = text.replace(secret, "<redacted>")
         return text
+
+    def _message(self, text: str) -> str:
+        """An error message to raise: redacted first, then cut to MAX_ERROR_CHARS."""
+        text = self.redact(text)
+        return text if len(text) <= MAX_ERROR_CHARS else text[: MAX_ERROR_CHARS - 3] + "..."
 
     def _throttle(self) -> None:
         if self._last_request_at is not None:
@@ -137,16 +167,16 @@ class HttpClient:
                     headers=headers,
                     timeout=REQUEST_TIMEOUT_SECONDS,
                 )
-        except (requests.Timeout, requests.ConnectionError) as exc:
+        except transient_errors() as exc:
             # Only the exception type is kept. Its message includes the URL, which can hold a key.
             return None, ApiError(f"network error: {type(exc).__name__}", retryable=True), None
-        except requests.RequestException as exc:
+        except request_errors() as exc:
             return None, ApiError(f"request error: {type(exc).__name__}", retryable=False), None
 
         retry_after = _parse_retry_after(getattr(resp, "headers", {}) or {})
         try:
             data = resp.json()
-        except ValueError:
+        except (ValueError, RecursionError):  # deeply nested JSON exhausts the parser's stack
             data = None
         try:
             checker(resp.status_code, data)
@@ -197,7 +227,7 @@ class HttpClient:
             assert error is not None
             last_error = error
             if not error.retryable:
-                raise ApiError(self.redact(str(error)), retryable=False, status=error.status)
+                raise ApiError(self._message(str(error)), retryable=False, status=error.status)
             if attempt == retries:
                 break
             delay = self.backoff_base * (2**attempt) + self.jitter()
@@ -205,8 +235,9 @@ class HttpClient:
                 delay = max(delay, retry_after)
             self.sleep(delay)
         raise GaveUpError(
-            self.redact(f"gave up after {retries} retries, last error: {last_error}"),
+            self._message(f"gave up after {retries} retries, last error: {last_error}"),
             attempts=retries + 1,
+            last_error=last_error,
         )
 
 

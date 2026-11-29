@@ -8,10 +8,14 @@ download only when someone looks.
 
 from __future__ import annotations
 
-import re
+import contextlib
+from dataclasses import dataclass
+from functools import partial
+from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import urlsplit
 
-from PySide6.QtCore import QSize, Qt, QUrl, Signal
+from PySide6.QtCore import QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QFont
 from PySide6.QtWidgets import (
     QFrame,
@@ -26,10 +30,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from taste import local_time, recommend, settings
+from taste import db, local_time, profiles, recommend, settings
 from taste.desktop import motion, theme, ui_state
 from taste.desktop.art import ArtTile
-from taste.desktop.context import AppContext
+from taste.desktop.context import AppContext, profile_guard
 from taste.desktop.widgets import (
     Card,
     LazyPage,
@@ -37,12 +41,13 @@ from taste.desktop.widgets import (
     Segmented,
     card_title,
     elided_lines,
-    heading,
     label,
+    page_title,
     plain_tip,
+    progress_counts,
     section,
 )
-from taste.desktop.workers import RecsWorker
+from taste.desktop.workers import CallWorker, RecsWorker
 from taste.recommend import Rec, comparison, whole_score
 
 LISTS = (
@@ -77,18 +82,33 @@ SWITCH_ACCENTS = {  # the list switch lit in each medium's color
     "book": "books",
     "everything": "anime",
 }
-PROGRESS = re.compile(r"(\d+) of (\d+)")
 TILE_POSTER = QSize(150, 214)
 TILE_COVER = QSize(150, 150)
 TILE_PAD = 8  # around a tile's picture, where the selected outline shows
 TILE_GAP = 10
+TILE_GROW = 2.2  # tiles grow to fill a tall window, up to this many times their base width
 TILE_STEP = 4  # tile widths move in steps, so resizing doesn't redraw every picture
 GRID_PAD = 14
 DETAIL_POSTER = QSize(168, 240)
 DETAIL_COVER = QSize(200, 200)
 DETAIL_WIDTH = 440  # the panel that shows the selected suggestion in full
+# A list's tiles are made a few at a time, a tick apart, so a list with 60 picks never holds
+# the window for the 130 ms it takes in one go: this many at once for the list in front
+# (a row or two, so it appears at once), then BATCH per tick for the rest, and for the lists
+# that are not in front, which are made in the background so switching to one is instant.
+FIRST_BATCH = 15
+BATCH = 8
 
 MEDIUM_LABELS = {"anime": "Anime", "film": "Film", "tv": "TV", "book": "Book"}
+
+
+def medium_label(kind) -> str:
+    """The badge for a pick's medium. Saved runs come from the database, so a kind this
+    version doesn't know (an older or newer run) gets a plain name, never a KeyError."""
+    if kind in MEDIUM_LABELS:
+        return MEDIUM_LABELS[kind]
+    text = str(kind or "").split("_")[0]
+    return text.capitalize() or "Pick"
 
 
 EMPTY = {
@@ -96,7 +116,7 @@ EMPTY = {
     "and Books, then press Refresh recommendations.",
     "anime": (
         "No anime suggestions yet. Sync MyAnimeList, then press Refresh recommendations. "
-        "The first refresh takes about five minutes; later ones take seconds."
+        "The first refresh can take 10 minutes or more for a big list; later ones take seconds."
     ),
     "music_discover": ("No new artists yet. Sync Last.fm, then press Refresh recommendations."),
     "music_rediscover": (
@@ -183,7 +203,18 @@ class PosterTile(QFrame):
 
     clicked = Signal(int)
 
-    def __init__(self, ctx: AppContext, list_kind: str, rec: Rec, index: int) -> None:
+    def __init__(
+        self,
+        ctx: AppContext,
+        list_kind: str,
+        rec: Rec,
+        index: int,
+        width: int = 0,
+        eager: bool = True,
+    ) -> None:
+        """`width`: the tile's width when the grid already knows it, so the picture is asked
+        for at its final size once (a tile made at the base size and resized a moment later
+        asked for two pictures and showed the letter between them)."""
         super().__init__()
         self.rec = rec
         visual_kind = (
@@ -197,16 +228,22 @@ class PosterTile(QFrame):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.poster = visual_kind in PORTRAIT
         size = TILE_POSTER if self.poster else TILE_COVER
+        if width > 2 * TILE_PAD:
+            picture = width - 2 * TILE_PAD
+            ratio = TILE_POSTER.height() / TILE_POSTER.width() if self.poster else 1.0
+            size = QSize(picture, round(picture * ratio))
         self.setFixedWidth(size.width() + 2 * TILE_PAD)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(TILE_PAD, TILE_PAD, TILE_PAD, TILE_PAD)
         layout.setSpacing(6)
         self.art = ArtTile(ctx.art, size, accent=ACCENTS.get(visual_kind, theme.CORAL))
-        self.art.set_art(rec.image_url, rec.title, fallback=rec.facts.get("fallback_image"))
+        self.art.set_art(
+            rec.image_url, rec.title, fallback=rec.facts.get("fallback_image"), eager=eager
+        )
         layout.addWidget(self.art)
         if list_kind == "everything":
             layout.setAlignment(Qt.AlignmentFlag.AlignTop)
-            self.medium = label(MEDIUM_LABELS[rec.kind], role="badge")
+            self.medium = label(medium_label(rec.kind), role="badge")
             self.medium.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
             self.medium.setProperty("accent", SWITCH_ACCENTS.get(visual_kind, "music"))
             layout.addWidget(self.medium, 0, Qt.AlignmentFlag.AlignLeft)
@@ -274,7 +311,7 @@ class RecCard(Card):
     dismissed = Signal(str, str)  # list kind, item key
     opened = Signal(str)  # url
 
-    def __init__(self, ctx: AppContext, list_kind: str, rec: Rec) -> None:
+    def __init__(self, ctx: AppContext, list_kind: str, rec: Rec, eager: bool = True) -> None:
         super().__init__()
         self.rec = rec
         visual_kind = (
@@ -289,7 +326,9 @@ class RecCard(Card):
         top = QHBoxLayout()
         top.setSpacing(16)
         self.art = ArtTile(ctx.art, DETAIL_POSTER if poster else DETAIL_COVER, accent=accent)
-        self.art.set_art(rec.image_url, rec.title, fallback=rec.facts.get("fallback_image"))
+        self.art.set_art(
+            rec.image_url, rec.title, fallback=rec.facts.get("fallback_image"), eager=eager
+        )
         top.addWidget(self.art, 0, Qt.AlignmentFlag.AlignTop)
         side = QVBoxLayout()
         side.setSpacing(4)
@@ -299,7 +338,7 @@ class RecCard(Card):
         self.score.setStyleSheet(f"color: {accent};")
         side.addWidget(self.score, 0, Qt.AlignmentFlag.AlignLeft)
         if list_kind == "everything":
-            caption = MEDIUM_LABELS[rec.kind] + " · " + caption
+            caption = medium_label(rec.kind) + " · " + caption
         self.caption = label(caption, role="muted", wrap=True)
         side.addWidget(self.caption)
         chance = rec.facts.get("chance_4_plus" if visual_kind == "book" else "chance_8_plus")
@@ -321,9 +360,9 @@ class RecCard(Card):
         self.seeds = []
         if list_kind == "everything":
             for seed in rec.facts.get("cross_seeds", []):
-                medium = seed["medium"]
+                medium = seed.get("medium")
                 score = f"{seed['my_score']:g}" + ("★" if medium == "book" else "")
-                text = f"{MEDIUM_LABELS[medium]} · {seed['title']} · you gave it {score}"
+                text = f"{medium_label(medium)} · {seed['title']} · you gave it {score}"
                 seed_label = label(text, role="cross-seed", wrap=True)
                 self.seeds.append(seed_label)
                 self.body.addWidget(seed_label)
@@ -413,6 +452,11 @@ class RecList(QWidget):
         self.selected = 0
         self.columns = 1
         self.tile_width = 0
+        self.view = QSize(0, 0)  # the grid scroll area's viewport, as last reported
+        self._old: dict[str, PosterTile] = {}  # earlier tiles not yet reused or dropped
+        self._more = False  # a tick to make more tiles is waiting
+        self._eager = True  # False: made in the background, pictures wait until it is shown
+        self.fade_new = False
         self._ctx = None
         self._on_open = None
         self._on_dismiss = None
@@ -452,40 +496,33 @@ class RecList(QWidget):
         layout.addLayout(body, 1)
         self.panel.setVisible(False)
         # The width the tiles really get, which also shrinks when a scroll bar appears.
-        self.scroll.viewport_resized.connect(self._fit)
+        self.scroll.viewport_size.connect(self._fit)
 
     def set_recs(self, recs: list[Rec], has_run: bool) -> None:
+        if recs == self.recs and has_run == self.has_run and not self.dirty:
+            return  # the same list again: its tiles stay as they are, nothing is rebuilt
         self.recs = recs
         self.has_run = has_run
         self.dirty = True
 
-    def render(self, ctx: AppContext, on_open, on_dismiss) -> None:
+    def render(
+        self, ctx: AppContext, on_open, on_dismiss, first: int | None = None, eager: bool = True
+    ) -> None:
+        """Make the tiles for the current picks. `first`: how many to make now (the rest
+        follow, a few per tick); None means FIRST_BATCH, 0 all of them later (a list that is
+        not in front)."""
         self._ctx, self._on_open, self._on_dismiss = ctx, on_open, on_dismiss
+        self._eager = eager
         # Only cards that weren't on screen fade in: in 2.0 every refresh, hidden pick,
         # and suggestions update faded the whole grid out and back, sometimes twice.
         # A tile whose suggestion is the same stays as it is: building a list's tiles
         # again took 135 ms for 60, after every hidden pick and every list a refresh saved.
-        old = {t.rec.item_key: t for t in self.tiles}
-        shown = set(old)
         for tile in self.tiles:
+            self._old[tile.rec.item_key] = tile
             self.grid.removeWidget(tile)
+        self.fade_new = bool(self._old) and self.isVisible()  # a list that changes fades
         self.tiles = []
-        for i, rec in enumerate(self.recs):
-            tile = old.get(rec.item_key)
-            if tile is not None and tile.rec == rec:
-                del old[rec.item_key]
-                tile.index = i
-                if tile.property("selected"):
-                    tile.set_selected(False)  # select() below lights the one at its place
-            else:
-                tile = PosterTile(ctx, self.list_kind, rec, i)
-                tile.clicked.connect(self.select)
-                if self.tile_width:
-                    tile.set_width(self.tile_width)
-            self.tiles.append(tile)
-        for tile in old.values():  # gone from the list, or changed and built again
-            tile.deleteLater()
-        self._place()
+        self._make(FIRST_BATCH if first is None else first)
         texts = EMPTY_AFTER_RUN if self.has_run else EMPTY
         self.empty.setText("" if self.recs else texts[self.list_kind])
         self.empty.setVisible(not self.recs)
@@ -495,7 +532,67 @@ class RecList(QWidget):
             self.select(min(self.selected, len(self.recs) - 1), animate=False)
         else:
             self._clear_detail()
-        motion.fade_in([t for t in self.tiles if t.rec.item_key not in shown])
+
+    def _make(self, budget: int) -> None:
+        """Place tiles in the picks' order, reusing earlier ones, making at most `budget` new
+        ones now; if more are needed a tick makes them."""
+        start = len(self.tiles)
+        fresh: list[PosterTile] = []
+        while len(self.tiles) < len(self.recs):
+            i = len(self.tiles)
+            rec = self.recs[i]
+            earlier = self._old.get(rec.item_key)
+            if earlier is not None and earlier.rec == rec:
+                del self._old[rec.item_key]
+                earlier.index = i
+                if earlier.property("selected"):
+                    earlier.set_selected(False)  # select() lights the one at its place
+                tile = earlier
+            elif budget > 0:
+                budget -= 1
+                if earlier is not None:  # changed: made again
+                    del self._old[rec.item_key]
+                    earlier.deleteLater()
+                tile = PosterTile(self._ctx, self.list_kind, rec, i, self.tile_width, self._eager)
+                tile.clicked.connect(self.select)
+                fresh.append(tile)
+            else:
+                break
+            self.tiles.append(tile)
+        done = len(self.tiles) >= len(self.recs)
+        if done:
+            for tile in self._old.values():  # gone from the list
+                tile.deleteLater()
+            self._old = {}
+        if start == 0:
+            self._place()
+        else:
+            for i in range(start, len(self.tiles)):
+                self.grid.addWidget(self.tiles[i], i // self.columns, i % self.columns)
+        if self.view.width() > 0:
+            self._fit(self.view)  # a different number of tiles may want other columns
+        if fresh and self.fade_new:
+            motion.fade_in(fresh)
+        if not done and not self._more:
+            self._more = True
+            QTimer.singleShot(0, self, self._make_more)
+
+    def ensure_front(self) -> None:
+        """The list was switched to while its tiles were still being made: the first
+        screenful is made now, the rest goes on in the background."""
+        self._eager = True  # in front now: what is made from here on loads its pictures
+        if self._ctx is not None and len(self.tiles) < min(FIRST_BATCH, len(self.recs)):
+            self._make(FIRST_BATCH - len(self.tiles))
+            if 0 <= self.selected < len(self.tiles):
+                self.tiles[self.selected].set_selected(True)
+
+    def _make_more(self) -> None:
+        self._more = False
+        if self._ctx is None or len(self.tiles) >= len(self.recs):
+            return
+        self._make(BATCH)
+        if 0 <= self.selected < len(self.tiles):
+            self.tiles[self.selected].set_selected(True)
 
     def select(self, index: int, animate: bool = True) -> None:
         """Show one suggestion in full in the panel."""
@@ -509,7 +606,7 @@ class RecList(QWidget):
         if self.detail is not None and self.detail.rec == self.recs[index]:
             return  # already in the panel (the list was drawn again, or the same tile clicked)
         self._clear_detail()
-        card = RecCard(self._ctx, self.list_kind, self.recs[index])
+        card = RecCard(self._ctx, self.list_kind, self.recs[index], self._eager)
         card.opened.connect(self._on_open)
         card.dismissed.connect(self._on_dismiss)
         self.panel_layout.addWidget(card)
@@ -533,17 +630,58 @@ class RecList(QWidget):
         for i, tile in enumerate(self.tiles):
             self.grid.addWidget(tile, i // self.columns, i % self.columns)
 
-    def _fit(self, width: int) -> None:
-        """As many tiles across as fit, then widened so the row fills the panel."""
-        room = width - 2 * GRID_PAD - 2
+    def _fit(self, size: QSize) -> None:
+        """As many tiles across as fit, widened so the row fills the panel. When there is
+        more than one row, fewer and bigger tiles are chosen if all the rows still fit the
+        height, so a tall window shows large posters instead of a band of empty panel."""
+        self.view = QSize(size)
+        room = size.width() - 2 * GRID_PAD - 2
         columns = columns_for(room)
+        if len(self.tiles) > columns:
+            columns = self._columns_to_fill(room, columns, size.height() - 2 * GRID_PAD - 4)
         tile = (room - (columns - 1) * TILE_GAP) // columns // TILE_STEP * TILE_STEP
         for t in self.tiles:
             t.set_width(tile)
         self.tile_width = tile
+        # What the step leaves over goes between the tiles, so the row ends at the right edge.
+        gap = TILE_GAP
+        if columns > 1 and len(self.tiles) >= columns:
+            gap += (room - columns * tile - (columns - 1) * TILE_GAP) // (columns - 1)
+        if gap != self.grid.horizontalSpacing():
+            self.grid.setHorizontalSpacing(gap)
         if columns != self.columns:
             self.columns = columns
             self._place()
+
+    def _columns_to_fill(self, room: int, most: int, height: int) -> int:
+        """The fewest columns (the biggest tiles, up to TILE_GROW times the base size) whose
+        rows all still fit `height`. `most` is the answer when even that scrolls."""
+        count = len(self.tiles)
+        ratio = (
+            TILE_POSTER.height() / TILE_POSTER.width() if any(t.poster for t in self.tiles) else 1.0
+        )
+        widest = round(TILE_POSTER.width() * TILE_GROW) + 2 * TILE_PAD
+        # The text under a picture, measured at the narrowest tile: wider ones wrap less.
+        narrow = (room - (most - 1) * TILE_GAP) // most // TILE_STEP * TILE_STEP
+        text = max(
+            (
+                (t.heightForWidth(narrow) if t.hasHeightForWidth() else t.sizeHint().height())
+                - t.art.height()
+                for t in self.tiles
+            ),
+            default=0,
+        )
+        best = most
+        for columns in range(most - 1, 0, -1):
+            wide = (room - (columns - 1) * TILE_GAP) // columns // TILE_STEP * TILE_STEP
+            if wide > widest:
+                break
+            rows = -(-count // columns)
+            art = round((wide - 2 * TILE_PAD) * ratio)
+            if rows * (art + text) + (rows - 1) * TILE_GAP > height:
+                break
+            best = columns
+        return best
 
 
 class OutsideCard(Card):
@@ -570,7 +708,7 @@ class OutsideCard(Card):
         words.addWidget(title)
         words.addWidget(
             label(
-                f"{MEDIUM_LABELS[rec.kind]} · {score_text('everything', rec)[0]} · "
+                f"{medium_label(rec.kind)} · {score_text('everything', rec)[0]} · "
                 + rec.facts.get("usual_comparison", ""),
                 role="muted",
                 wrap=True,
@@ -648,15 +786,22 @@ class MixedList(RecList):
     def _apply_filter(self) -> None:
         choice = self.filters.value()
         shown = [rec for rec in self.all_recs if choice == "all" or rec.kind == choice]
+        before = self.surprise
         self.surprise = next((rec for rec in shown if rec.facts.get("outside_usual")), None)
         super().set_recs([rec for rec in shown if not rec.facts.get("outside_usual")], self.has_run)
+        if self.surprise != before:
+            # The grid may be the same picks, but the card above it is not (a dismissed
+            # surprise would otherwise stay on screen until something else changed).
+            self.dirty = True
 
-    def render(self, ctx: AppContext, on_open, on_dismiss) -> None:
+    def render(
+        self, ctx: AppContext, on_open, on_dismiss, first: int | None = None, eager: bool = True
+    ) -> None:
         if self.surprise_card is not None:
             self.layout().removeWidget(self.surprise_card)
             self.surprise_card.deleteLater()
             self.surprise_card = None
-        super().render(ctx, on_open, on_dismiss)
+        super().render(ctx, on_open, on_dismiss, first, eager)
         if self.surprise is not None:
             card = OutsideCard(ctx, self.surprise)
             card.opened.connect(on_open)
@@ -686,12 +831,16 @@ class ListSwitch(Segmented):
     def minimumSizeHint(self) -> QSize:
         buttons = getattr(self, "buttons", {})
         return QSize(
-            max((b.minimumWidth() for b in buttons.values()), default=0) + 4, self.height()
+            max((b.minimumWidth() for b in buttons.values()), default=0) + 2 * self.MARGIN,
+            self.height(),
         )
 
     def sizeHint(self) -> QSize:
         return QSize(
-            min(self.wrap_width, sum(b.minimumWidth() for b in self.buttons.values()) + 4),
+            min(
+                self.wrap_width,
+                sum(b.minimumWidth() for b in self.buttons.values()) + 2 * self.MARGIN,
+            ),
             self.minimumHeight(),
         )
 
@@ -704,7 +853,7 @@ class ListSwitch(Segmented):
         groups, used = [], 0
         for key, button in self.buttons.items():
             size = button.minimumWidth()
-            if not groups or used + size > self.wrap_width - 4:
+            if not groups or used + size > self.wrap_width - 2 * self.MARGIN:
                 groups.append([])
                 used = 0
             groups[-1].append(key)
@@ -731,16 +880,72 @@ class ListSwitch(Segmented):
             self.rows.addLayout(line)
             self._lines.append(line)
         height = max(b.sizeHint().height() for b in self.buttons.values())
-        self.setFixedHeight(len(self._lines) * height + 4)
+        self.setFixedHeight(len(self._lines) * height + 2 * self.MARGIN)
         self.setMaximumWidth(self.wrap_width)
         self.layout().activate()
         self.updateGeometry()
         self._move_pill(animate=False)
 
 
+@dataclass
+class Dismissal:
+    """One Not interested on its way: the fade and the write finish in either order."""
+
+    profile_id: str
+    title: str
+    tile: QWidget | None
+    faded: bool = False
+    error: str | None = None  # None while the write runs, "" once it committed
+    tab: QWidget | None = None  # the list the tile was in
+
+    def tile_gone(self) -> bool:
+        """A redraw replaced the tile while it faded; its fade ended with it, so the
+        fade's own callback never comes."""
+        if self.tab is None or self.tile is None:
+            return False
+        return self.tile not in self.tab.tiles
+
+    def restore_tile(self) -> None:
+        """The write failed: the faded tile shows again (it stays in the grid)."""
+        if self.tile is not None:
+            with contextlib.suppress(RuntimeError):  # rebuilt meanwhile
+                self.tile.setGraphicsEffect(None)
+
+
+def read_lists(conn) -> SimpleNamespace:
+    """The latest saved list of each kind, with the notes' numbers (no Qt: it runs on a
+    worker's thread)."""
+    lists = {}
+    for kind, _title in LISTS:
+        recs, metrics, created = recommend.latest(conn, kind)
+        accuracy = None
+        if created is not None and kind in ("anime", "film", "tv", "book"):
+            model = metrics.get("selected_model", {}).get("name", "usual")
+            accuracy = comparison.saved_accuracy(conn, kind, model)
+        lists[kind] = (recs, metrics, created, accuracy)
+    return SimpleNamespace(
+        lists=lists,
+        withheld=any(recommend.withheld(conn, k) for k in ("anime", "everything")),
+        scope=settings.lastfm_scope_note(conn),
+        tz_name=settings.get(conn, "timezone"),
+    )
+
+
+def _read_lists_at(path: Path, generation: int, profile_id: str):
+    """On the worker's thread, with its own connection."""
+    if not path.is_file():  # deleted since: connecting would create an empty database
+        raise profiles.ProfileError("the profile was deleted")
+    conn = db.connect(path, setup=False)
+    try:
+        return generation, profile_id, read_lists(conn)
+    finally:
+        conn.close()
+
+
 class ForYouPage(LazyPage, QWidget):
     refresh_started = Signal()
     refresh_finished = Signal(dict)
+    hidden_changed = Signal()  # "Not interested" hid something
 
     def __init__(self, ctx: AppContext) -> None:
         super().__init__()
@@ -750,13 +955,16 @@ class ForYouPage(LazyPage, QWidget):
         self.fetching = False  # True while a refresh calls the APIs (minutes, not a second)
         self.is_blocked = lambda: False  # the main window points this at "is a sync running?"
         self.withheld = False  # a saved list is held back until it's recomputed
+        self.read_worker: CallWorker | None = None  # the lists being read
+        self._generation = 0  # moves on whenever a read answers for an older request
+        self._prebuilding = False
         self._rebuilt: set[str] = set()  # profiles whose held-back lists were recomputed
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(28, 24, 28, 24)
         layout.setSpacing(12)
         top = QHBoxLayout()
-        top.addWidget(heading("For You", 28))
+        top.addWidget(page_title("For You"))
         top.addStretch()
         self.updated = label("", role="muted")
         top.addWidget(self.updated)
@@ -812,49 +1020,84 @@ class ForYouPage(LazyPage, QWidget):
         self.say("")
         self.reload()
 
-    def lazy_refresh(self) -> None:  # LazyPage: after a sync, when shown
+    def lazy_refresh(self) -> None:  # LazyPage: after a sync, when it is the page in front
         self.reload()
 
+    def refresh_in_front(self) -> None:  # LazyPage: after a sync, or stale and just shown
+        if self.reload_async() is None:
+            self.reload()
+
+    @profile_guard
     def reload(self) -> None:
-        """Read the latest saved lists. Cards are rebuilt when their tab is shown."""
+        """Read the latest saved lists and show them now, on this thread. Cards are rebuilt
+        when their tab is shown."""
         if not self.profile_id:
             return
+        self._generation += 1  # an answer still on its way is older than this
         conn = self.ctx.connect(self.profile_id)
         try:
-            newest = None
-            for kind, title in LISTS:
-                recs, metrics, created = recommend.latest(conn, kind)
-                self.lists[kind].set_recs(recs, created is not None)
-                index = self.tabs.indexOf(self.lists[kind])
-                # "Anime · 30": the count after a dot, like the rest of the app (2.4).
-                text = f"{title} · {len(recs)}" if created else title
-                self.tabs.setTabText(index, text)
-                self.switch.set_text(kind, text)
-                if kind in ("anime", "film", "tv", "book"):
-                    model = metrics.get("selected_model", {}).get("name", "usual")
-                    accuracy = comparison.saved_accuracy(conn, kind, model) if created else None
-                    self.lists[kind].note.setText(
-                        model_note(kind, metrics, accuracy) if created else ""
-                    )
-                    self.lists[kind].note.setToolTip(
-                        plain_tip(model_tip(kind, metrics, accuracy)) if created else ""
-                    )
-                if kind == "everything":
-                    self.lists[kind].note.setText(mixed_note(metrics) if created else "")
-                newest = max(filter(None, (newest, created)), default=None)
-            self.withheld = any(recommend.withheld(conn, k) for k in ("anime", "everything"))
-            scope = settings.lastfm_scope_note(conn)
-            tz_name = settings.get(conn, "timezone")
+            data = read_lists(conn)
         finally:
             conn.close()
+        self._apply(data)
+
+    def reload_async(self) -> CallWorker | None:
+        """Read the lists on a worker thread and show them when they arrive. The page keeps
+        what it showed last meanwhile (eight reads and the accuracy checks held the window
+        for a moment on every visit after a sync)."""
+        if not self.profile_id or not self.ctx.may_start_job(self.profile_id):
+            return None
+        self._generation += 1
+        path = profiles.db_path(self.profile_id)  # resolved here, on the UI thread
+        worker = CallWorker(partial(_read_lists_at, path, self._generation, self.profile_id))
+        worker.profile_id = self.profile_id  # deleting the profile waits for it
+        worker.done.connect(self._lists_read)  # a bound method: Qt drops it with the window
+        self.read_worker = worker
+        self.ctx.track(worker)
+        worker.start()
+        return worker
+
+    def _lists_read(self, result, error: str) -> None:
+        if error or result is None:
+            gone = self.profile_id and not profiles.exists(self.profile_id)
+            if gone and self.ctx.on_profile_gone is not None:
+                self.ctx.on_profile_gone(self.profile_id)
+            return  # the page keeps what it shows
+        generation, profile_id, data = result
+        if generation != self._generation or profile_id != self.profile_id:
+            return  # a newer read, or another profile's
+        self._apply(data)
+
+    def _apply(self, data) -> None:
+        newest = None
+        for kind, title in LISTS:
+            recs, metrics, created, accuracy = data.lists[kind]
+            self.lists[kind].set_recs(recs, created is not None)
+            index = self.tabs.indexOf(self.lists[kind])
+            # "Anime · 30": the count after a dot, like the rest of the app (2.4).
+            text = f"{title} · {len(recs)}" if created else title
+            self.tabs.setTabText(index, text)
+            self.switch.set_text(kind, text)
+            if kind in ("anime", "film", "tv", "book"):
+                self.lists[kind].note.setText(
+                    model_note(kind, metrics, accuracy) if created else ""
+                )
+                self.lists[kind].note.setToolTip(
+                    plain_tip(model_tip(kind, metrics, accuracy)) if created else ""
+                )
+            if kind == "everything":
+                self.lists[kind].note.setText(mixed_note(metrics) if created else "")
+            newest = max(filter(None, (newest, created)), default=None)
+        self.withheld = data.withheld
         for kind in ("music_discover", "music_rediscover"):
-            self.lists[kind].note.setText(f"Based on Last.fm plays. {scope}")
+            self.lists[kind].note.setText(f"Based on Last.fm plays. {data.scope}")
         self.updated.setText(
-            f"Updated {local_time.describe(newest, tz_name, self.ctx.now())}"
+            f"Updated {local_time.describe(newest, data.tz_name, self.ctx.now())}"
             if newest
             else "Never refreshed"
         )
         self._render_current()
+        self._prebuild_later()
         self.rebuild_withheld()
 
     def showEvent(self, event) -> None:  # noqa: N802 (Qt naming)
@@ -882,6 +1125,31 @@ class ForYouPage(LazyPage, QWidget):
         tab = self.tabs.currentWidget()
         if isinstance(tab, RecList) and tab.dirty:
             tab.render(self.ctx, self.open_link, self.dismiss)
+        elif isinstance(tab, RecList):
+            tab.ensure_front()
+
+    def _prebuild_later(self) -> None:
+        """The lists that are not in front get their tiles made in the background, a few a
+        tick, so switching to one shows a finished grid at once."""
+        if not self._prebuilding:
+            self._prebuilding = True
+            QTimer.singleShot(0, self, self._prebuild)
+
+    def _prebuild(self) -> None:
+        self._prebuilding = False
+        front = self.tabs.currentWidget()
+        if not isinstance(front, RecList) or front.dirty or self.ctx.closing:
+            return
+        for tab in self.lists.values():
+            if tab is front or not tab.dirty:
+                continue
+            # They take the front list's size, so their pictures are asked for at the size
+            # they will be shown at and nothing is resized when the tab opens.
+            if not tab.tile_width and front.tile_width:
+                tab.tile_width = front.tile_width
+                tab.view = QSize(front.view)
+                tab.columns = front.columns
+            tab.render(self.ctx, self.open_link, self.dismiss, first=0, eager=False)
 
     # -- actions ------------------------------------------------------------
 
@@ -892,22 +1160,53 @@ class ForYouPage(LazyPage, QWidget):
         return link is not None
 
     def dismiss(self, list_kind: str, item_key: str) -> None:
-        """Hide a suggestion for good. Its tile fades out, then the grid closes up."""
+        """Hide a suggestion for good. Its tile fades out at once; the write runs off the
+        UI thread (a sync may hold the database), and the grid closes up once both the
+        fade and the write are done. A failed write brings the tile back."""
+        if not self.profile_id:
+            return
         kind = list_kind if list_kind in ("anime", "film", "tv", "book", "everything") else "artist"
-        conn = self.ctx.connect(self.profile_id)
-        try:
-            recommend.dismiss(conn, kind, item_key)
-        finally:
-            conn.close()
         tab = self.lists[list_kind]
         pool = tab.all_recs if isinstance(tab, MixedList) else tab.recs
         hidden = next((r.title for r in pool if r.item_key == item_key), "")
-        self.say(f"Hidden {hidden}. It won't be suggested again.")
-        tile = tab.tile_for(item_key)
-        if tile is None:
-            self.reload()
+        state = Dismissal(self.profile_id, hidden, tab.tile_for(item_key), tab=tab)
+        # The title as shown, so Settings' Hidden picks can name it later.
+        self.ctx.writes.submit(
+            self.profile_id,
+            partial(recommend.dismiss, kind=kind, item_key=item_key, title=hidden),
+            partial(self._dismiss_written, state),
+            owner=self,
+            failure=f"Couldn't hide {hidden or 'that pick'}.",
+        )
+        if state.error is not None:
+            return  # refused at once; the follow-up already put things back
+        if state.tile is None:
+            state.faded = True
         else:
-            motion.fade_out(tile, self.reload)
+            motion.fade_out(state.tile, partial(self._dismiss_faded, state))
+
+    def _dismiss_faded(self, state: Dismissal) -> None:
+        state.faded = True
+        if state.error:
+            state.restore_tile()  # the write failed while it faded
+        self._close_up(state)
+
+    def _dismiss_written(self, state: Dismissal, _result, error: str) -> None:
+        state.error = error
+        if error:
+            state.restore_tile()
+            return
+        self.hidden_changed.emit()
+        if state.tile_gone():
+            state.faded = True  # a refresh redrew the list mid-fade
+        if state.profile_id == self.profile_id:
+            self.say(f"Hidden {state.title}. It won't be suggested again.")
+        self._close_up(state)
+
+    def _close_up(self, state: Dismissal) -> None:
+        """Reload once the tile is gone from view and the hide is saved."""
+        if state.faded and state.error == "" and state.profile_id == self.profile_id:
+            self.reload()
 
     # -- refreshing ---------------------------------------------------------
 
@@ -927,11 +1226,13 @@ class ForYouPage(LazyPage, QWidget):
     def start_refresh(self, fetch: bool = True) -> RecsWorker | None:
         if not self.profile_id or self.is_refreshing() or self.is_blocked():
             return None
+        if not self.ctx.may_start_job(self.profile_id):
+            return None  # closing (a thread started now would outlive the window), or gone
         self.refresh_button.setEnabled(False)
         self.progress.setRange(0, 0)
         self.progress.setVisible(True)
         self.say(
-            "Fetching what recommendations need. The first time takes about five minutes."
+            "Fetching what recommendations need. The first time can take 10 minutes or more."
             if fetch
             else "Recomputing recommendations."
         )
@@ -948,14 +1249,20 @@ class ForYouPage(LazyPage, QWidget):
 
     def _on_message(self, message: str) -> None:
         self.say(message.removeprefix("Recommendations: "))
-        match = PROGRESS.search(message)
-        if match:
-            done, total = int(match.group(1)), int(match.group(2))
+        counts = progress_counts(message)
+        if counts:
+            done, total = counts
             self.progress.setRange(0, total)
             self.progress.setValue(done)
 
     def _on_done(self, counts: dict) -> None:
-        self.worker.wait()
+        worker = self.sender() or self.worker
+        worker.wait()
+        if worker is not self.worker:
+            # A refresh that ended just before another one started: the thread was done,
+            # so is_refreshing let the next one in before this result arrived. Waiting on
+            # self.worker here froze the window until the new refresh finished.
+            return
         self.progress.setVisible(False)
         self.refresh_button.setEnabled(not self.is_blocked())
         if not counts:

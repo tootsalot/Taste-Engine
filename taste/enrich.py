@@ -13,6 +13,7 @@ on its own, so an interrupted run picks up where it stopped.
 
 from __future__ import annotations
 
+import contextlib
 import html
 import math
 import re
@@ -24,7 +25,7 @@ from typing import Any
 from taste import core
 from taste.config import LastfmSettings, MalSettings
 from taste.db import TIMESTAMP_FORMAT, transaction, utc_now
-from taste.http_client import RETRYABLE_HTTP_STATUSES, ApiError, HttpClient
+from taste.http_client import RETRYABLE_HTTP_STATUSES, ApiError, HttpClient, Response
 from taste.raw import store_page
 from taste.sources import deezer, lastfm, mal
 from taste.sync_log import SyncRun
@@ -46,6 +47,7 @@ RELATED_KINDS = {
 }
 HALF_LIFE_DAYS = 90  # a play from 90 days ago counts half as much as one today
 ARTIST_NOT_FOUND = 6  # Last.fm error code
+STOPPED_MESSAGE = "stopped before it finished"
 
 
 def _cutoff(now: datetime) -> str:
@@ -54,6 +56,13 @@ def _cutoff(now: datetime) -> str:
 
 def _stamp(now: datetime) -> str:
     return now.strftime(TIMESTAMP_FORMAT)
+
+
+def _stopped(run: SyncRun) -> None:
+    """Mark a run failed when Ctrl+C or a closing app stops it, so it isn't left
+    'running' for six hours. A database that can't be written keeps the first error."""
+    with contextlib.suppress(sqlite3.Error):
+        run.finish("failed", STOPPED_MESSAGE)
 
 
 def refresh_slice(total: int) -> int:
@@ -303,6 +312,40 @@ def fetch_synopses(
     except Exception as exc:
         run.finish("failed", client.redact(f"{type(exc).__name__}: {exc}"))
         raise
+    except BaseException:
+        _stopped(run)
+        raise
+
+
+def fetch_details_now(
+    conn: sqlite3.Connection,
+    client: HttpClient,
+    cfg: MalSettings,
+    anime_id: int,
+    *,
+    now: datetime | None = None,
+) -> None:
+    """Details for one show, asked for when its details sheet opens: the same request and
+    the same cached row as the enrichment above (so enrichment skips it afterwards), with
+    the synopsis. A show MAL no longer has is noted, as in enrichment. Any other failure
+    raises ApiError and records nothing, so the next open asks again. The client gives up
+    after one retry: a sheet doesn't wait through MAL's long back-off."""
+    now = now or datetime.now(timezone.utc)
+    client.min_interval = max(client.min_interval, MAL_MIN_INTERVAL)
+    client.max_retries = min(client.max_retries, 1)
+    run = SyncRun(conn, mal.SOURCE, "enrich")
+    try:
+        _fetch_details(conn, client, cfg, run, [anime_id], "one show", lambda _text: None, now)
+        run.finish("success")
+    except ApiError as exc:
+        run.finish("failed", str(exc))
+        raise
+    except Exception as exc:
+        run.finish("failed", client.redact(f"{type(exc).__name__}: {exc}"))
+        raise
+    except BaseException:
+        _stopped(run)
+        raise
 
 
 def enrich_mal(
@@ -336,6 +379,9 @@ def enrich_mal(
         return 0
     except Exception as exc:
         run.finish("failed", client.redact(f"{type(exc).__name__}: {exc}"))
+        raise
+    except BaseException:
+        _stopped(run)
         raise
 
 
@@ -372,14 +418,6 @@ def artist_weights(
     return {k: tuple(v) for k, v in result.items()}
 
 
-def _fresh(conn: sqlite3.Connection, key: str, method: str, now: datetime) -> bool:
-    row = conn.execute(
-        "SELECT fetched_at FROM stg_lastfm_artist_fetches WHERE artist_key = ? AND method = ?",
-        (key, method),
-    ).fetchone()
-    return row is not None and row[0] >= _cutoff(now)
-
-
 def _mark_fetched(conn: sqlite3.Connection, key: str, method: str, now: datetime) -> None:
     conn.execute(
         "INSERT INTO stg_lastfm_artist_fetches (artist_key, method, fetched_at) VALUES (?, ?, ?) "
@@ -388,16 +426,45 @@ def _mark_fetched(conn: sqlite3.Connection, key: str, method: str, now: datetime
     )
 
 
-def _lastfm_call(
-    conn: sqlite3.Connection,
+def _lastfm_todo(conn: sqlite3.Connection, seeds: list[str], now: datetime) -> list[str]:
+    """Seed artists to ask Last.fm about: every one never fetched (in the given order), then
+    a slice of the stale ones, stalest first. Artists fetched on the same night (a first
+    run does a few hundred) go stale on the same day, so refreshing every stale one at
+    once would repeat that burst every 30 days; a slice a run spreads it out, as with MAL."""
+    fetched: dict[str, dict[str, str]] = {}
+    for key, method, fetched_at in conn.execute(
+        "SELECT artist_key, method, fetched_at FROM stg_lastfm_artist_fetches "
+        "WHERE method IN ('artist.getsimilar', 'artist.gettoptags')"
+    ):
+        fetched.setdefault(key, {})[method] = fetched_at
+    cutoff = _cutoff(now)
+    missing: list[str] = []
+    stale: list[tuple[str, str]] = []
+    for key in seeds:
+        done = fetched.get(key, {})
+        if len(done) < 2:  # a method with no record at all
+            missing.append(key)
+        elif min(done.values()) < cutoff:
+            stale.append((min(done.values()), key))
+    stale.sort()
+    return missing + [key for _, key in stale[: refresh_slice(len(seeds))]]
+
+
+LastfmAnswer = tuple[dict[str, Any], Response] | None  # (params, response); None: no such artist
+
+
+def _lastfm_fetch(
     client: HttpClient,
     cfg: LastfmSettings,
-    run: SyncRun,
     method: str,
     artist: str,
     extra: dict[str, Any],
-) -> dict[str, Any] | None:
-    """Call one artist.* method, store the raw page. None if Last.fm doesn't know the artist."""
+) -> LastfmAnswer:
+    """Call one artist.* method. None if Last.fm doesn't know the artist.
+
+    I make the request before any write transaction opens: a transaction holds the
+    write lock, and the other sources' syncs shouldn't wait on this one's network.
+    """
     params = {"method": method, "artist": artist, "api_key": cfg.api_key, "format": "json"}
     params.update(extra)
     try:
@@ -406,6 +473,27 @@ def _lastfm_call(
         if str(exc).startswith(f"Last.fm error {ARTIST_NOT_FOUND}:"):
             return None
         raise  # a bad key or an outage stops the run instead of caching "no data" for a month
+    return params, response
+
+
+def _entries(data: dict[str, Any] | None, outer: str, inner: str) -> list[dict[str, Any]]:
+    """The list under data[outer][inner] (similar artists, tags, albums). Last.fm sends a
+    bare object instead of a one-item list when there's only one, and nothing when there
+    are none; entries that aren't objects are left out."""
+    found = ((data or {}).get(outer) or {}) if isinstance(data, dict) else {}
+    entries = found.get(inner) if isinstance(found, dict) else None
+    if isinstance(entries, dict):
+        entries = [entries]
+    return [e for e in entries or [] if isinstance(e, dict)]
+
+
+def _lastfm_store(
+    conn: sqlite3.Connection, run: SyncRun, method: str, answer: LastfmAnswer
+) -> dict[str, Any] | None:
+    """Store the raw page of one _lastfm_fetch answer and return its data (None stays None)."""
+    if answer is None:
+        return None
+    params, response = answer
     store_page(
         conn,
         sync_run_id=run.run_id,
@@ -431,6 +519,7 @@ def enrich_lastfm(
 ) -> int:
     """Similar artists and top tags for my top artists. Returns how many were fetched."""
     now = now or datetime.now(timezone.utc)
+    lastfm.limit_retries(client)
     run = SyncRun(conn, lastfm.SOURCE, "enrich")
     fetched = 0
     try:
@@ -438,22 +527,18 @@ def enrich_lastfm(
             lastfm.backfill_images(conn)
         weights = artist_weights(conn, int(now.timestamp()))
         seeds = sorted(weights, key=lambda k: -weights[k][1])[:seed_count]
-        todo = [
-            k
-            for k in seeds
-            if not (
-                _fresh(conn, k, "artist.getsimilar", now)
-                and _fresh(conn, k, "artist.gettoptags", now)
-            )
-        ]
+        todo = _lastfm_todo(conn, seeds, now)
         for i, key in enumerate(todo, 1):
             name = weights[key][0]
+            # Both answers first: the artist's rows are written together or not at all.
+            similar_answer = _lastfm_fetch(client, cfg, "artist.getsimilar", name, {"limit": 30})
+            tags_answer = _lastfm_fetch(client, cfg, "artist.gettoptags", name, {})
             with transaction(conn):
-                similar = _lastfm_call(
-                    conn, client, cfg, run, "artist.getsimilar", name, {"limit": 30}
-                )
+                similar = _lastfm_store(conn, run, "artist.getsimilar", similar_answer)
                 conn.execute("DELETE FROM stg_lastfm_similar_artists WHERE artist_key = ?", (key,))
-                for a in ((similar or {}).get("similarartists") or {}).get("artist") or []:
+                for a in _entries(similar, "similarartists", "artist"):
+                    if not a.get("name"):
+                        continue
                     conn.execute(
                         "INSERT INTO stg_lastfm_similar_artists (artist_key, similar_key, "
                         "similar_name, similar_mbid, match) VALUES (?, ?, ?, ?, ?) "
@@ -467,9 +552,9 @@ def enrich_lastfm(
                         ),
                     )
                 _mark_fetched(conn, key, "artist.getsimilar", now)
-                tags = _lastfm_call(conn, client, cfg, run, "artist.gettoptags", name, {})
+                tags = _lastfm_store(conn, run, "artist.gettoptags", tags_answer)
                 conn.execute("DELETE FROM stg_lastfm_artist_tags WHERE artist_key = ?", (key,))
-                for t in (((tags or {}).get("toptags") or {}).get("tag") or [])[:10]:
+                for t in [t for t in _entries(tags, "toptags", "tag") if t.get("name")][:10]:
                     conn.execute(
                         "INSERT INTO stg_lastfm_artist_tags (artist_key, tag, tag_count) "
                         "VALUES (?, ?, ?) ON CONFLICT (artist_key, tag) DO NOTHING",
@@ -484,9 +569,13 @@ def enrich_lastfm(
         run.finish("success")
     except ApiError as exc:
         run.finish("failed", str(exc))
-        out(f"Recommendations: Last.fm details stopped, will continue next time: {exc}")
+        reason = lastfm.plain_failure(exc)
+        out(f"Recommendations: {reason} Suggestions use what is saved; the rest follows next time.")
     except Exception as exc:
         run.finish("failed", client.redact(f"{type(exc).__name__}: {exc}"))
+        raise
+    except BaseException:
+        _stopped(run)
         raise
     return fetched
 
@@ -520,15 +609,15 @@ def fetch_artist_covers(
     todo = _to_fetch(names, fresh)
     if not todo:
         return 0
+    lastfm.limit_retries(client)
     run = SyncRun(conn, lastfm.SOURCE, "enrich")
     count = 0
     try:
         for key, name in todo.items():
+            answer = _lastfm_fetch(client, cfg, "artist.gettopalbums", name, {"limit": 1})
             with transaction(conn):
-                data = _lastfm_call(
-                    conn, client, cfg, run, "artist.gettopalbums", name, {"limit": 1}
-                )
-                albums = ((data or {}).get("topalbums") or {}).get("album") or []
+                data = _lastfm_store(conn, run, "artist.gettopalbums", answer)
+                albums = _entries(data, "topalbums", "album")
                 album = albums[0] if albums else {}
                 conn.execute(
                     "INSERT INTO stg_lastfm_artist_top_album (artist_key, album_name, image_url, "
@@ -548,6 +637,9 @@ def fetch_artist_covers(
         run.finish("failed", str(exc))
     except Exception as exc:
         run.finish("failed", client.redact(f"{type(exc).__name__}: {exc}"))
+        raise
+    except BaseException:
+        _stopped(run)
         raise
     return count
 
@@ -592,12 +684,14 @@ def fetch_artist_info(
     todo = _to_fetch(names, fresh)  # each artist once, whatever the capitals
     if not todo:
         return 0
+    lastfm.limit_retries(client)
     run = SyncRun(conn, lastfm.SOURCE, "enrich")
     count = 0
     try:
         for name in todo.values():
+            answer = _lastfm_fetch(client, cfg, "artist.getinfo", name, {})
             with transaction(conn):
-                data = _lastfm_call(conn, client, cfg, run, "artist.getinfo", name, {})
+                data = _lastfm_store(conn, run, "artist.getinfo", answer)
                 artist = (data or {}).get("artist") or {}
                 stats = artist.get("stats") or {}
                 conn.execute(
@@ -619,6 +713,9 @@ def fetch_artist_info(
         run.finish("failed", str(exc))
     except Exception as exc:
         run.finish("failed", client.redact(f"{type(exc).__name__}: {exc}"))
+        raise
+    except BaseException:
+        _stopped(run)
         raise
     return count
 
@@ -687,6 +784,7 @@ def fetch_track_lengths(
     todo = todo[:limit]
     if not todo:
         return 0
+    lastfm.limit_retries(client)
     run = SyncRun(conn, lastfm.SOURCE, "enrich")
     count = 0
     try:
@@ -699,16 +797,18 @@ def fetch_track_lengths(
                 "api_key": cfg.api_key,
                 "format": "json",
             }
+            # The request comes before the transaction, so no write lock waits on it.
+            try:
+                response = client.get_json(
+                    lastfm.API_URL, params=params, checker=lastfm.check_error
+                )
+            except ApiError as exc:
+                if not str(exc).startswith(f"Last.fm error {TRACK_NOT_FOUND}:"):
+                    raise
+                response = None
             with transaction(conn):
-                try:
-                    response = client.get_json(
-                        lastfm.API_URL, params=params, checker=lastfm.check_error
-                    )
-                except ApiError as exc:
-                    if not str(exc).startswith(f"Last.fm error {TRACK_NOT_FOUND}:"):
-                        raise
-                    data = None
-                else:
+                data = None
+                if response is not None:
                     data = response.data
                     store_page(
                         conn,
@@ -736,11 +836,86 @@ def fetch_track_lengths(
         run.finish("success")
     except ApiError as exc:
         run.finish("failed", str(exc))
-        out(f"Last.fm: track lengths stopped, will continue next time: {exc}")
+        out(f"Last.fm: track lengths stopped, will continue next time. {lastfm.plain_failure(exc)}")
     except Exception as exc:
         run.finish("failed", client.redact(f"{type(exc).__name__}: {exc}"))
         raise
+    except BaseException:
+        _stopped(run)
+        raise
     return count
+
+
+def fetch_track_wiki(
+    conn: sqlite3.Connection,
+    client: HttpClient,
+    cfg: LastfmSettings,
+    track_key: str,
+    artist: str,
+    track: str,
+    *,
+    now: datetime | None = None,
+) -> None:
+    """Last.fm's short description of one track (track.getinfo's wiki summary), asked for
+    when the track's details sheet opens. The answer is saved even when there is none (a
+    track Last.fm doesn't know, or one with no wiki), with when it was asked, so it isn't
+    asked again for 30 days. An error other than "no such track" raises ApiError and
+    records nothing. The track's length comes with the answer and is kept if it had none."""
+    now = now or datetime.now(timezone.utc)
+    lastfm.limit_retries(client)
+    params = {
+        "method": "track.getinfo",
+        "artist": artist,
+        "track": track,
+        "autocorrect": 0,
+        "api_key": cfg.api_key,
+        "format": "json",
+    }
+    run = SyncRun(conn, lastfm.SOURCE, "enrich")
+    try:
+        # The request comes before the transaction, so no write lock waits on it.
+        try:
+            response = client.get_json(lastfm.API_URL, params=params, checker=lastfm.check_error)
+        except ApiError as exc:
+            if not str(exc).startswith(f"Last.fm error {TRACK_NOT_FOUND}:"):
+                raise
+            response = None
+        with transaction(conn):
+            data = None
+            if response is not None:
+                data = response.data
+                store_page(
+                    conn,
+                    sync_run_id=run.run_id,
+                    source=lastfm.SOURCE,
+                    endpoint="track.getinfo",
+                    params=params,
+                    page_number=None,
+                    http_status=response.status,
+                    payload=data,
+                )
+                run.pages_fetched += 1
+            wiki = plain_bio((((data or {}).get("track") or {}).get("wiki") or {}).get("summary"))
+            conn.execute(
+                "INSERT INTO stg_lastfm_track_info (track_key, artist_name, track_name, "
+                "duration_ms, fetched_at, wiki, wiki_checked_at) VALUES (?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT (track_key) DO UPDATE SET "
+                "duration_ms = COALESCE(stg_lastfm_track_info.duration_ms, excluded.duration_ms), "
+                "wiki = excluded.wiki, wiki_checked_at = excluded.wiki_checked_at",
+                (track_key, artist, track, duration_ms(data), _stamp(now), wiki, _stamp(now)),
+            )
+            run.rows_fetched += 1
+            run.save()
+        run.finish("success")
+    except ApiError as exc:
+        run.finish("failed", str(exc))
+        raise
+    except Exception as exc:
+        run.finish("failed", client.redact(f"{type(exc).__name__}: {exc}"))
+        raise
+    except BaseException:
+        _stopped(run)
+        raise
 
 
 def fetch_deezer_pictures(
@@ -769,10 +944,9 @@ def fetch_deezer_pictures(
     try:
         for key, name in todo.items():
             params = {"q": name, "limit": 5}
+            # The request comes before the transaction, so no write lock waits on it.
+            response = client.get_json(deezer.SEARCH_URL, params=params, checker=deezer.check_error)
             with transaction(conn):
-                response = client.get_json(
-                    deezer.SEARCH_URL, params=params, checker=deezer.check_error
-                )
                 store_page(
                     conn,
                     sync_run_id=run.run_id,
@@ -806,5 +980,8 @@ def fetch_deezer_pictures(
         run.finish("failed", str(exc))
     except Exception as exc:
         run.finish("failed", client.redact(f"{type(exc).__name__}: {exc}"))
+        raise
+    except BaseException:
+        _stopped(run)
         raise
     return count

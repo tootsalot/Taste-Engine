@@ -8,15 +8,20 @@ TMDB keeps when I rated something, not when I watched it, and the page says "rat
 
 from __future__ import annotations
 
+from functools import partial
+
 from PySide6.QtCore import QSize
 from PySide6.QtWidgets import QGridLayout, QHBoxLayout, QWidget
 
 from taste import charts, screenstats, settings
-from taste.desktop import motion, theme
+from taste.desktop import theme
 from taste.desktop.books_view import CoverWall, PersonCard, ShareList, SpanBar, WallItem
-from taste.desktop.cards import StatTile, chart_card, tile_row
-from taste.desktop.context import AppContext
+from taste.desktop.cards import StatRow, chart_card
+from taste.desktop.context import AppContext, profile_guard
+from taste.desktop.details_dialog import open_details
+from taste.desktop.hot_takes import HotTakesCard, open_take
 from taste.desktop.plots import BandChart, BarChart
+from taste.desktop.span_load import SpanLoading
 from taste.desktop.widgets import Segmented, label
 from taste.screenstats import Rated, ScreenStats
 
@@ -34,7 +39,7 @@ def rated_item(r: Rated) -> WallItem:
     return WallItem(r.title, r.poster, "\n".join(lines), f"{r.rating:g}")
 
 
-class ScreenView(QWidget):
+class ScreenView(SpanLoading, QWidget):
     """Everything on the Films and TV page under its title."""
 
     def __init__(self, ctx: AppContext) -> None:
@@ -57,22 +62,30 @@ class ScreenView(QWidget):
         top.addWidget(label("Counted by the day you rated them on TMDB.", role="muted"))
         grid.addLayout(top, 0, 0, 1, 6)
 
-        self.tiles = [StatTile() for _ in range(6)]
-        grid.addLayout(tile_row(self.tiles), 1, 0, 1, 6)
+        # The first three numbers on a bold screen hero tile, the other three on small
+        # cards (the overhaul's mockups). `tiles` is still all six, in order.
+        self.stat_row = StatRow("screen")
+        self.tiles = self.stat_row.tiles
+        grid.addWidget(self.stat_row, 1, 0, 1, 6)
 
         self.wall = CoverWall(ctx, POSTER, theme.TEAL, "screen")
         self.wall_card = chart_card("Rated", self.wall, " ")
         grid.addWidget(self.wall_card, 2, 0, 1, 4)
         self.spread = BarChart(theme.TEAL, empty_text="No ratings yet", value_labels=True)
+        self.spread.set_clickable(True)
+        self.spread.index_clicked.connect(self._open_rating)
         self.kind_switch = Segmented([("movie", "Films"), ("tv", "TV")], accent="screen")
         self.kind_switch.changed.connect(self.set_kind)
         self.spread_card = chart_card("Your ratings", self.spread, " ", side=self.kind_switch)
         grid.addWidget(self.spread_card, 2, 4, 1, 2)
 
-        self.genres = ShareList("No genres yet", theme.TEAL)
+        self.genres = ShareList("No genres yet", theme.TEAL, clickable=True)
+        self.genres.picked.connect(self._open_genre)
         self.genres_card = chart_card("Genres you rate most", self.genres, " ")
         grid.addWidget(self.genres_card, 3, 0, 1, 2)
         self.decades = BarChart(theme.TEAL, empty_text="No release years yet", value_labels=True)
+        self.decades.set_clickable(True)
+        self.decades.index_clicked.connect(self._open_decade)
         self.decades_card = chart_card("Decades", self.decades, " ")
         grid.addWidget(self.decades_card, 3, 2, 1, 2)
         # The chart Anime has against MAL (approved 2026-10-16; it took "Rated each year"'s
@@ -95,14 +108,40 @@ class ScreenView(QWidget):
             self.people_grid.addWidget(card, i // PEOPLE_COLUMNS, i % PEOPLE_COLUMNS)
         for column in range(PEOPLE_COLUMNS):
             self.people_grid.setColumnStretch(column, 1)
-        self.people_card = chart_card("Directors you keep coming back to", people_box, " ")
-        grid.addWidget(self.people_card, 4, 0, 1, 6)
+        self.hot = HotTakesCard(ctx, "screen")
+        self.hot.picked.connect(self._open_take)
+        grid.addWidget(self.hot, 4, 0, 1, 6)
 
-        for row, weight in enumerate((0, 0, 4, 2, 2)):
+        self.people_card = chart_card("Directors you keep coming back to", people_box, " ")
+        grid.addWidget(self.people_card, 5, 0, 1, 6)
+
+        for row, weight in enumerate((0, 0, 4, 2, 0, 2)):
             grid.setRowStretch(row, weight)
         for column in range(6):
             grid.setColumnStretch(column, 1)
         self.kind_switch.set_value("movie")
+
+    # -- what is behind a bar ----------------------------------------------
+
+    def _open(self, query) -> None:
+        open_details(self.ctx, self.window(), self.profile_id, query, "screen")
+
+    def _open_take(self, row) -> None:
+        open_take(self.ctx, self.window(), self.profile_id, row)
+
+    def _open_rating(self, index: int) -> None:
+        if self.stats is not None:
+            rating, span = (index + 1) / 2, self.stats.span
+            self._open(partial(screenstats.rated_with, kind=self.kind, rating=rating, span=span))
+
+    def _open_decade(self, index: int) -> None:
+        if self.stats is not None and index < len(self.stats.decades):
+            decade = self.stats.decades[index][0]
+            self._open(partial(screenstats.rated_in_decade, decade=decade, span=self.stats.span))
+
+    def _open_genre(self, genre: str) -> None:
+        if self.stats is not None:
+            self._open(partial(screenstats.rated_in_genre, genre=genre, span=self.stats.span))
 
     # -- data ---------------------------------------------------------------
 
@@ -111,9 +150,11 @@ class ScreenView(QWidget):
         self.span = None  # "Report pages open on", once its years are known
         self.refresh()
 
+    @profile_guard
     def refresh(self) -> None:
         if not self.profile_id:
             return
+        self.generation += 1  # a span still being read is older than this
         conn = self.ctx.connect(self.profile_id)
         try:
             years = screenstats.years(conn)
@@ -128,19 +169,8 @@ class ScreenView(QWidget):
         self.span_bar.set_years(years)
         self.show_stats(stats)
 
-    def set_span(self, span: str) -> None:
-        if not self.profile_id:
-            return
-        self.span = span
-        conn = self.ctx.connect(self.profile_id)
-        try:
-            stats = screenstats.load(conn, span)
-        finally:
-            conn.close()
-        if self.isVisible():
-            motion.crossfade(self, lambda: self.show_stats(stats))
-        else:
-            self.show_stats(stats)
+    def loader(self, conn, span: str) -> ScreenStats:
+        return screenstats.load(conn, span)
 
     def set_kind(self, kind: str) -> None:
         self.kind = kind
@@ -172,6 +202,7 @@ class ScreenView(QWidget):
     def show_stats(self, s: ScreenStats) -> None:
         self.stats = s
         self.span_bar.show_span(s.span)
+        self.hot.set_takes(s.hot, s.span)
 
         def tile(value: str, caption: str, detail: str = "") -> charts.Tile:
             return charts.Tile(value, caption, "screen", detail=detail)
@@ -197,8 +228,7 @@ class ScreenView(QWidget):
             ),  # fmt: skip
             tile(s.top_decade or "-", "favorite decade", "by release year"),
         ]
-        for widget, value in zip(self.tiles, values, strict=True):
-            widget.set(value)
+        self.stat_row.set(values)
 
         self.wall.set_items([rated_item(r) for r in s.rated])
         self.wall_card.title.setText("Rated" if s.span == "all" else f"Rated in {s.span}")

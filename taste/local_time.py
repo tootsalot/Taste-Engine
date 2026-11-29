@@ -22,13 +22,22 @@ def refresh(conn: sqlite3.Connection) -> int:
     Events without an exact time (date-only MAL events) are skipped.
     """
     tz_name = settings.get(conn, "timezone")
-    conn.execute(
-        "DELETE FROM core_event_local_times WHERE tz_name <> ? OR event_id IN ("
-        "  SELECT l.event_id FROM core_event_local_times l JOIN core_behavior_events e "
-        "  ON e.event_id = l.event_id "
-        "  WHERE e.occurred_at_unix IS NULL OR e.occurred_at_unix <> l.occurred_at_unix)",
-        (tz_name,),
+    zone = ZoneInfo(tz_name)  # before anything is deleted: a zone that can't load keeps the rows
+    # Look before deleting: a DELETE takes the write lock even when nothing matches, and
+    # this runs on every setup, while another process may be syncing.
+    stale = (
+        "SELECT l.event_id FROM core_event_local_times l JOIN core_behavior_events e "
+        "ON e.event_id = l.event_id "
+        "WHERE e.occurred_at_unix IS NULL OR e.occurred_at_unix <> l.occurred_at_unix"
     )
+    if conn.execute(
+        f"SELECT 1 FROM core_event_local_times WHERE tz_name <> ? OR event_id IN ({stale}) LIMIT 1",
+        (tz_name,),
+    ).fetchone():
+        conn.execute(
+            f"DELETE FROM core_event_local_times WHERE tz_name <> ? OR event_id IN ({stale})",
+            (tz_name,),
+        )
     missing = conn.execute(
         "SELECT e.event_id, e.occurred_at_unix FROM core_behavior_events e "
         "WHERE e.occurred_at_unix IS NOT NULL AND NOT EXISTS ("
@@ -36,7 +45,6 @@ def refresh(conn: sqlite3.Connection) -> int:
     ).fetchall()
     if not missing:
         return 0
-    zone = ZoneInfo(tz_name)
     rows = []
     for event_id, unix in missing:
         local = datetime.fromtimestamp(unix, timezone.utc).astimezone(zone)

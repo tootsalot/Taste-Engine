@@ -66,7 +66,9 @@ def _screen_facts(conn: sqlite3.Connection, kind: str = "movie") -> dict[int, di
             "title": row["title"] if kind == "movie" else row["name"],
             "release_date": row["release_date"] if kind == "movie" else row["first_air_date"],
             "runtime": row["runtime"] if kind == "movie" else row["episode_run_time"],
-            "genres": json.loads(row["genres_json"] or "[]"),
+            "genres": [
+                g for g in json.loads(row["genres_json"] or "[]") if g and isinstance(g, str)
+            ],
             "studios": [name for name in people_names if name],
         }
     return facts

@@ -12,6 +12,7 @@ from statistics import mean, pstdev
 from taste import activity, settings, themes
 from taste.recommend.anime import _anime_facts
 from taste.recommend.books import _book_facts
+from taste.recommend.hidden import aliases, dismissals, seasons
 from taste.recommend.model import Rec, _dismissed
 from taste.recommend.screen import _screen_facts
 
@@ -143,26 +144,18 @@ def source_items(conn: sqlite3.Connection) -> dict[tuple[str, str], int]:
 def dismissed_keys(
     conn: sqlite3.Connection, identities: dict | None = None
 ) -> set[tuple[str, str]]:
-    """A dismissal covers recorded aliases, never a related adaptation. Without
-    `identities` (For You's reload), only the dismissed titles' own ids are read."""
-    dismissed = {tuple(row) for row in conn.execute("SELECT kind, item_key FROM rec_dismissed")}
+    """A dismissal covers recorded aliases and an anime's seasons, never a related
+    adaptation. Without `identities` (For You's reload), only the dismissed titles' own
+    ids are read."""
+    dismissed = dismissals(conn)
     if identities is None:
-        kinds = {identity: kind for kind, identity in themes.IDS.items()}
-        identities = {}
-        for kind, key in dismissed:
-            if kind not in themes.IDS:
-                continue
-            for source, id_type, external, item in conn.execute(
-                "SELECT a.source, a.id_type, a.external_id, a.item_id "
-                "FROM core_item_external_ids d JOIN core_item_external_ids a "
-                "ON a.item_id = d.item_id "
-                "WHERE d.source = ? AND d.id_type = ? AND d.external_id = ?",
-                (*themes.IDS[kind], key),
-            ):
-                if (source, id_type) in kinds:
-                    identities[kinds[source, id_type], external] = item
-    items = {identities[key] for key in dismissed if key in identities}
-    return dismissed | {key for key, item in identities.items() if item in items}
+        found = aliases(conn, dismissed)
+    else:
+        items = {identities[key] for key in dismissed if key in identities}
+        found = {key for key, item in identities.items() if item in items}
+    blocked = dismissed | found
+    anime = {key for kind, key in blocked if kind == "anime"}
+    return blocked | {("anime", key) for key in seasons(conn, anime)}
 
 
 def load_cross_data(

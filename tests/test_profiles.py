@@ -51,6 +51,27 @@ def test_delete_removes_database_and_keys():
         profiles.delete("gone")
 
 
+def test_a_held_hardcover_lock_never_leaves_the_keys_behind(monkeypatch):
+    """On Windows the lock file can't be removed while the CLI holds it. The database is
+    gone by then, so the keys must go anyway."""
+    profiles.create("gone")
+    store = SecretStore()
+    store.set("gone", "LASTFM_API_KEY", "fake-key")
+    lock = profiles.profiles_dir() / "gone.hardcover.lock"
+    lock.write_text("")
+    real_unlink = type(lock).unlink
+
+    def unlink(self, missing_ok=False):
+        if self.name == lock.name:
+            raise PermissionError("held by another process")
+        return real_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(type(lock), "unlink", unlink)
+    profiles.delete("gone", store=store)
+    assert not profiles.exists("gone")
+    assert store.get("gone", "LASTFM_API_KEY") is None
+
+
 def test_open_missing_profile_fails():
     with pytest.raises(ProfileError, match="No profile"):
         profiles.open_profile("nobody")
@@ -165,3 +186,27 @@ def test_uninstall_cleanup_deletes_retained_recaps():
     (recaps / "recap.json").write_text("{}", encoding="utf-8")
     assert profiles.delete_all_data(SecretStore(backend=FakeKeyring())) is not None
     assert not (config.data_dir() / "recaps").exists()
+
+
+def test_uninstall_cleanup_leaves_every_backup_alone_and_deletes_the_note(tmp_path):
+    """ "Also delete my profiles..." never touches backups, in the default folder or a
+    chosen one; that is the separate "Also delete my backups" (auto_backup.delete_backups)."""
+    from taste import auto_backup
+
+    profiles.create("me")
+    chosen = tmp_path / "my backups"
+    (chosen / "me").mkdir(parents=True)
+    (chosen / "me" / "backup-20261128-120000.tasteprofile").write_bytes(b"backup")
+    auto_backup.set_folder(chosen)
+    folder = config.data_dir()
+    default = folder / "backups" / "me"
+    default.mkdir(parents=True)
+    (default / "backup-20261128-120000.tasteprofile").write_bytes(b"backup")
+    assert (folder / auto_backup.POINTER_FILE).is_file()
+
+    assert profiles.delete_all_data(SecretStore(backend=FakeKeyring())) == folder
+    assert (chosen / "me" / "backup-20261128-120000.tasteprofile").read_bytes() == b"backup"
+    # The data is gone, but the folder stays while the default backups are in it.
+    assert [p.name for p in folder.iterdir()] == ["backups"]
+    assert (default / "backup-20261128-120000.tasteprofile").read_bytes() == b"backup"
+    assert not (folder / auto_backup.POINTER_FILE).exists()

@@ -538,3 +538,187 @@ def test_the_callback_port_cannot_be_shared():
         assert sign_in.server.allow_reuse_address is False
     finally:
         sign_in.server.server_close()
+
+
+# ---------------------------------------------------------------------------
+# Audit fixes (2026-11-27): odd values, token answers, and the sign-in listener
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "odd",
+    [
+        {"id": "x"},
+        {"id": 2**70},
+        {"book": {"id": "seven"}},
+    ],
+)
+def test_one_unreadable_book_is_skipped_and_never_counts_as_removed(conn, make_client, odd):
+    synced(conn, make_client)
+    library = [dict(e) for e in fake_hardcover.LIBRARY]
+    if "book" in odd:
+        library[0] = dict(library[0], book=dict(library[0]["book"], **odd["book"]))
+    else:
+        library[0] = dict(library[0], **odd)
+    messages = []
+    client, _ = make_client(FakeHardcover(library))
+    result = hardcover.sync(conn, client, ACCESS_TOKEN, messages.append, full=True)
+    assert result.status == "success" and result.removed == 0
+    assert any("skipped 1" in m for m in messages)
+    assert (
+        conn.execute(
+            "SELECT COUNT(*) FROM stg_hardcover_user_books WHERE removed_at IS NULL"
+        ).fetchone()[0]
+        == 8
+    )
+
+
+def test_odd_fields_in_a_book_read_as_missing(conn, make_client):
+    library = [dict(e) for e in fake_hardcover.LIBRARY]
+    first = library[0]
+    library[0] = dict(
+        first,
+        read_count=1e999,
+        book=dict(
+            first["book"],
+            subtitle=12,
+            pages="1e999",
+            rating=float("nan"),
+            contributions=[{"contribution": 5, "author": {"id": 99, "name": "Example Author"}},
+                           {"contribution": "Author", "author": {"id": "x", "name": "Odd"}}],
+        ),
+        user_book_reads=[{"id": "r1", "started_at": None, "finished_at": "2026-01-01"}],
+    )  # fmt: skip
+    result, _, _ = synced(conn, make_client, FakeHardcover(library))
+    assert result.status == "success"
+    row = conn.execute("SELECT * FROM stg_hardcover_books WHERE book_id = ?",
+                       (first["book"]["id"],)).fetchone()  # fmt: skip
+    assert row["subtitle"] is None and row["pages"] is None and row["rating"] is None
+    assert [a["name"] for a in json.loads(row["authors_json"])] == ["Example Author"]
+
+
+def test_similar_ids_and_tags_survive_odd_and_deep_values():
+    assert hardcover.similar_ids([1e999, "2", 3, True, {"id": 2**70}]) == [2, 3]
+    deep = "[" * 100_000 + "]" * 100_000
+    assert hardcover.similar_ids(deep) == []
+    assert hardcover.tag_names(deep, "Genre") == []
+
+
+def test_odd_ids_in_a_details_answer_are_skipped(conn, make_client):
+    synced(conn, make_client)
+
+    class OddBooks(FakeHardcover):
+        def __call__(self, url, params):
+            response = super().__call__(url, params)
+            if "query Books" in (params.get("query") or ""):
+                response._body["data"]["books"].append({"id": "x", "title": "Example Odd"})
+            return response
+
+    client, _ = make_client(OddBooks())
+    hardcover.enrich_recommendations(conn, client, ACCESS_TOKEN, lambda m: None, now=NOW)
+    assert (
+        conn.execute(
+            "SELECT status FROM sync_runs WHERE source = 'hardcover' AND mode = 'enrich' "
+            "ORDER BY sync_run_id DESC"
+        ).fetchone()[0]
+        == "success"
+    )
+
+
+ACCESS_TOKEN = fake_hardcover.ACCESS
+
+
+def token_answer(**body):
+    def handler(url, params):
+        from tests.conftest import FakeResponse
+
+        return FakeResponse(200, {"access_token": "hc_at_fake-new", **body})
+
+    return handler
+
+
+def test_a_refresh_without_a_new_refresh_token_keeps_the_old_one(make_client):
+    client, _ = make_client(token_answer(expires_in=3600))
+    tokens = hardcover_auth.refresh(client, "hc_rt_fake-old", NOW)
+    assert tokens.refresh == "hc_rt_fake-old"
+    assert tokens.expires_at == "2026-10-14 13:00:00"
+
+
+@pytest.mark.parametrize("expires_in", ["soon", 1e999, 10**30, -5, None, [1], "3600"])
+def test_an_odd_expires_in_never_raises(make_client, expires_in):
+    client, _ = make_client(token_answer(refresh_token="hc_rt_fake-new", expires_in=expires_in))
+    tokens = hardcover_auth.refresh(client, "hc_rt_fake-old", NOW)
+    assert tokens.refresh == "hc_rt_fake-new"
+    expires = datetime.strptime(tokens.expires_at, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+    assert NOW < expires <= NOW + hardcover_auth.MAX_EXPIRES
+    if expires_in == "3600":
+        assert tokens.expires_at == "2026-10-14 13:00:00"
+
+
+def test_a_first_sign_in_without_a_refresh_token_is_refused(make_client):
+    sign_in = hardcover_auth.SignIn()
+    try:
+        client, _ = make_client(token_answer(expires_in=3600))
+        with pytest.raises(hardcover_auth.SignInError, match="refresh"):
+            hardcover_auth.exchange(client, sign_in, "code-1", NOW)
+    finally:
+        sign_in.server.server_close()
+
+
+def test_the_exchange_leaves_the_clients_retries_as_they_were(make_client):
+    """Settings goes on to call hardcover.me() with the same client, which should still
+    retry a timeout. Only the one-time code's POST goes without retries."""
+    sign_in = hardcover_auth.SignIn()
+    try:
+        client, _ = make_client(token_answer(refresh_token="hc_rt_fake-new", expires_in=3600))
+        client.max_retries = 4
+        hardcover_auth.exchange(client, sign_in, "code-1", NOW)
+        assert client.max_retries == 4
+        client, _ = make_client(token_answer(expires_in=3600))  # refused: still restored
+        client.max_retries = 4
+        with pytest.raises(hardcover_auth.SignInError):
+            hardcover_auth.exchange(client, sign_in, "code-1", NOW)
+        assert client.max_retries == 4
+    finally:
+        sign_in.server.server_close()
+
+
+def test_a_drip_fed_request_never_holds_the_listener_past_its_deadline(monkeypatch):
+    """A connection sending a byte every second kept the listener (and Stop) busy for
+    as long as it went on: each read waited at most 3 s, but nothing bounded the whole."""
+    import socket
+    import time
+
+    monkeypatch.setattr(hardcover_auth, "CALLBACK_REQUEST_SECONDS", 1.0)
+    sign_in = hardcover_auth.SignIn()
+    drip = socket.create_connection(sign_in.server.server_address)
+    stop = threading.Event()
+
+    def feed():
+        for byte in b"GET /callback?" + b"x" * 200:
+            if stop.is_set():
+                return
+            try:
+                drip.send(bytes([byte]))
+            except OSError:
+                return
+            time.sleep(0.3)
+
+    feeder = threading.Thread(target=feed)
+    feeder.start()
+    found = []
+    try:
+        waiter = threading.Thread(target=lambda: found.append(sign_in.wait(timeout=20)))
+        waiter.start()
+        time.sleep(0.5)
+        thread, _ = browser_returns(
+            sign_in, code="code-1", state=sign_in.state, iss=hardcover_auth.ISSUER
+        )
+        waiter.join(timeout=8)
+        assert not waiter.is_alive() and found == ["code-1"]
+        thread.join(timeout=5)
+    finally:
+        stop.set()
+        sign_in.cancel()
+        drip.close()
+        feeder.join(timeout=5)

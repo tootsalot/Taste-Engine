@@ -312,3 +312,174 @@ def test_finishing_a_rewatch_keeps_the_first_watch_episodes(conn, make_client):
     ]  # fmt: skip
     assert events[f"{prefix}w:4"]["occurred_at_utc"] == "2026-01-02 10:00:00"
     assert events[f"{prefix}r1:4"]["occurred_at_utc"] == "2026-02-03 10:00:00"
+
+
+# ---------------------------------------------------------------------------
+# Audit fixes (2026-11-27): paging, odd values, and episode caps
+# ---------------------------------------------------------------------------
+
+
+def one_entry_page(node, list_status, nxt=None):
+    page = {"data": [{"node": node, "list_status": list_status}], "paging": {}}
+    if nxt:
+        page["paging"]["next"] = nxt
+    return page
+
+
+def fixture_entry(index=0):
+    entry = load_fixture("mal_animelist_page1.json")["data"][index]
+    return entry["node"], entry["list_status"]
+
+
+@pytest.mark.parametrize(
+    "nxt",
+    [
+        "https://example.test/v2/users/example_user/animelist?offset=1",
+        "http://api.myanimelist.net/v2/users/example_user/animelist?offset=1",
+        "https://api.myanimelist.net.example.test/v2/users/example_user/animelist",
+        "https://someone@api.myanimelist.net/v2/users/example_user/animelist",
+        "https://api.myanimelist.net:8443/v2/users/example_user/animelist",
+        "https://api.myanimelist.net/v2/anime/1?offset=1",
+        42,
+    ],
+)
+def test_a_next_page_somewhere_else_is_never_fetched(conn, make_client, nxt):
+    """paging.next was fetched as it came, with the client ID header: a page pointing
+    anywhere else would have sent the ID there."""
+    node, list_status = fixture_entry()
+    page = one_entry_page(node, list_status, nxt)
+    calls = []
+
+    def handler(url, params):
+        calls.append(url)
+        assert len(calls) <= 5, "paging never stopped"
+        return FakeResponse(200, page)
+
+    result, transport = run_sync(conn, make_client, handler)
+    assert result.status == "failed"
+    assert len(transport.calls) == 1
+    assert (
+        conn.execute(
+            "SELECT COUNT(*) FROM stg_mal_list_entries WHERE removed_at IS NULL"
+        ).fetchone()[0]
+        == 0
+    )
+
+
+def test_a_username_is_one_path_segment(conn, make_client):
+    client, transport = make_client(lambda url, params: FakeResponse(200, {"data": []}))
+    mal.sync(conn, client, MalSettings(FAKE_MAL_CLIENT_ID, "a/../b?c"), out=lambda m: None)
+    assert transport.calls[0]["url"].endswith("/users/a%2F..%2Fb%3Fc/animelist")
+
+
+def test_paging_stops_at_max_pages_and_removes_nothing(conn, make_client, monkeypatch):
+    node, list_status = fixture_entry()
+    run_sync(conn, make_client, lambda url, params: FakeResponse(200, one_entry_page(
+        node, list_status)))  # fmt: skip
+    other, other_status = fixture_entry(1)
+    monkeypatch.setattr(mal, "MAX_PAGES", 3)
+    endless = one_entry_page(
+        other, other_status, f"{mal.API_BASE}/users/example_user/animelist?offset=9"
+    )
+    messages = []
+
+    def handler(url, params):
+        assert len(transport.calls) <= 20, "paging never stopped"
+        return FakeResponse(200, endless)
+
+    client, transport = make_client(handler)
+    result = mal.sync(conn, client, SETTINGS, out=messages.append)
+    assert len(transport.calls) <= 2 * mal.MAX_PAGES  # the first read and one to be sure
+    assert result.status == "success" and result.rows_removed == 0
+    assert any("pages" in m for m in messages)
+    assert (
+        conn.execute(
+            "SELECT COUNT(*) FROM stg_mal_list_entries WHERE removed_at IS NULL"
+        ).fetchone()[0]
+        == 2
+    )
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"list_status": {"updated_at": "not a date"}},
+        {"list_status": {"updated_at": 12}},
+        {"list_status": {"num_episodes_watched": "many"}},
+        {"list_status": {"num_episodes_watched": 2**70}},
+        {"node": {"id": "10002"}},
+        {"node": {"id": 1e999}},
+        {"node": {"title": None}},
+        {"list_status": {"status": ["completed"]}},
+    ],
+)
+def test_one_unreadable_entry_is_skipped_and_the_rest_sync(conn, make_client, change):
+    good_node, good_status = fixture_entry(0)
+    bad_node, bad_status = fixture_entry(1)
+    bad_node = {**bad_node, **change.get("node", {})}
+    bad_status = {**bad_status, **change.get("list_status", {})}
+    page = {
+        "data": [
+            {"node": good_node, "list_status": good_status},
+            {"node": bad_node, "list_status": bad_status},
+        ],
+        "paging": {},
+    }
+    messages = []
+    client, _ = make_client(lambda url, params: FakeResponse(200, page))
+    result = mal.sync(conn, client, SETTINGS, out=messages.append)
+    assert result.status == "success"
+    ids = [r[0] for r in conn.execute("SELECT mal_anime_id FROM stg_mal_list_entries")]
+    assert ids == [good_node["id"]]
+    assert any("skipped 1" in m for m in messages)
+
+
+def test_an_unreadable_entry_never_counts_as_removed(conn, make_client):
+    node, list_status = fixture_entry()
+    other, other_status = fixture_entry(1)
+    both = {"data": [{"node": node, "list_status": list_status},
+                     {"node": other, "list_status": other_status}], "paging": {}}  # fmt: skip
+    run_sync(conn, make_client, lambda url, params: FakeResponse(200, both))
+    broken = {**other_status, "updated_at": "not a date"}
+    page = {"data": [{"node": node, "list_status": list_status},
+                     {"node": other, "list_status": broken}], "paging": {}}  # fmt: skip
+    result, _ = run_sync(conn, make_client, lambda url, params: FakeResponse(200, page))
+    assert result.status == "success" and result.rows_removed == 0
+    assert (
+        conn.execute(
+            "SELECT COUNT(*) FROM stg_mal_list_entries WHERE removed_at IS NULL"
+        ).fetchone()[0]
+        == 2
+    )
+
+
+def test_a_start_date_without_a_year_gives_no_release_year(conn, make_client):
+    node, list_status = fixture_entry()
+    node = {**node, "start_season": None, "start_date": "abcd-01-01"}
+    result, _ = run_sync(
+        conn, make_client, lambda url, params: FakeResponse(200, one_entry_page(node, list_status))
+    )
+    assert result.status == "success"
+    assert conn.execute("SELECT release_year FROM core_items").fetchone()[0] is None
+
+
+@pytest.mark.parametrize("episodes, expected", [(12, 12), (0, 50)])
+def test_episode_events_stop_at_the_shows_length(conn, make_client, monkeypatch, episodes,
+                                                 expected):  # fmt: skip
+    """A count of watched episodes far past the show's length made one event per episode:
+    millions of rows from one odd number."""
+    monkeypatch.setattr(mal, "MAX_EPISODE_EVENTS", 50)
+    node, list_status = fixture_entry()
+    node = {**node, "num_episodes": episodes}
+    for watched, updated in ((0, "2026-01-01T10:00:00+00:00"), (500, "2026-01-02T10:00:00+00:00")):
+        status = {**list_status, "status": "watching", "num_episodes_watched": watched,
+                  "updated_at": updated}  # fmt: skip
+        page = one_entry_page(node, status)
+        result, _ = run_sync(
+            conn, make_client, lambda url, params, page=page: FakeResponse(200, page)
+        )
+        assert result.status == "success"
+    count = conn.execute(
+        "SELECT COUNT(*) FROM core_behavior_events WHERE source_event_key LIKE '%:ep:%'"
+    ).fetchone()[0]
+    assert count == expected
