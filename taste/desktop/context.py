@@ -64,9 +64,11 @@ class AppContext:
         Raises ProfileError when the file is gone (deleted by the CLI, say): connecting
         would quietly create an empty database in its place."""
         path = profiles.db_path(profile_id)
-        if not path.is_file():
-            raise profiles.ProfileError(f"The profile {profile_id!r} was deleted.")
-        conn = db.connect(path, setup=str(path) not in self._prepared)
+        try:
+            # Never creates the file, so a profile deleted a moment ago stays deleted.
+            conn = db.connect(path, setup=str(path) not in self._prepared, create=False)
+        except FileNotFoundError:
+            raise profiles.ProfileError(f"The profile {profile_id!r} was deleted.") from None
         self._prepared.add(str(path))
         return conn
 

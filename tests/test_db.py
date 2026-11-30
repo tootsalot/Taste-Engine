@@ -397,3 +397,21 @@ def test_a_failed_commit_rolls_back(tmp_path):
     assert not conn.in_transaction
     assert conn.execute("SELECT COUNT(*) FROM child").fetchone()[0] == 0
     conn.close()
+
+
+def test_opening_an_existing_database_never_creates_a_missing_one(tmp_path):
+    """A background job checked that the profile was there, the profile was deleted, and
+    the job's connect made an empty file in its place (a flaky TMDB sign-in test showed
+    it). Connections to a database that should exist now fail instead."""
+    gone = tmp_path / "profiles" / "gone.db"
+    with pytest.raises(FileNotFoundError):
+        db.connect(gone, setup=False)
+    with pytest.raises(FileNotFoundError):
+        db.connect(gone, create=False)
+    assert not gone.exists() and not gone.parent.exists()
+    made = db.connect(gone)  # setup, as creating a profile does, still makes it
+    made.close()
+    assert gone.is_file()
+    again = db.connect(gone, setup=False)
+    assert again.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+    again.close()

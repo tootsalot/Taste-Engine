@@ -119,7 +119,7 @@ class SyncWorker(QThread):
             self.done.emit({self.source: False})
             return
         try:
-            conn = db.connect(self.path)
+            conn = db.connect(self.path, create=False)
             kwargs: dict[str, Any] = dict(self.sync_kwargs)
             if self.client_factory is not None:
                 kwargs["client_factory"] = self.client_factory
@@ -210,7 +210,7 @@ class RecsWorker(QThread):
             self.done.emit(counts)
             return
         try:
-            conn = db.connect(self.path)
+            conn = db.connect(self.path, create=False)
             kwargs: dict[str, Any] = dict(self.recs_kwargs)
             if self.client_factory is not None:
                 kwargs["client_factory"] = self.client_factory

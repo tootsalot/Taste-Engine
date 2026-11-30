@@ -210,3 +210,22 @@ def test_uninstall_cleanup_leaves_every_backup_alone_and_deletes_the_note(tmp_pa
     assert [p.name for p in folder.iterdir()] == ["backups"]
     assert (default / "backup-20261128-120000.tasteprofile").read_bytes() == b"backup"
     assert not (folder / auto_backup.POINTER_FILE).exists()
+
+
+def test_a_profile_deleted_after_the_check_is_not_made_again(monkeypatch):
+    from taste.desktop.context import AppContext
+
+    profiles.create("me")
+    path = profiles.db_path("me")
+    ctx = AppContext()
+    ctx.connect("me").close()
+    real_connect = profiles.db.connect
+
+    def deleted_first(target, **kwargs):  # the CLI deletes it just before the connect
+        path.unlink(missing_ok=True)
+        return real_connect(target, **kwargs)
+
+    monkeypatch.setattr(profiles.db, "connect", deleted_first)
+    with pytest.raises(profiles.ProfileError):
+        ctx.connect("me")
+    assert not path.exists()

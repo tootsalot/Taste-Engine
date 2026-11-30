@@ -17,6 +17,10 @@ jobs:
       matrix:
         os: [ubuntu-24.04, windows-latest]
     runs-on: ${{ matrix.os }}
+    # Windows takes about 42 minutes and Ubuntu about 16. A hung test ends itself after
+    # 10 minutes (tests/conftest.py); this catches anything that gets past that. GitHub's
+    # default is six hours.
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7

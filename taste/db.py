@@ -23,7 +23,11 @@ SYNC_BUSY_TIMEOUT_MS = 300_000
 
 
 def connect(
-    path: str | Path, *, setup: bool = True, busy_timeout_ms: int = 10_000
+    path: str | Path,
+    *,
+    setup: bool = True,
+    busy_timeout_ms: int = 10_000,
+    create: bool | None = None,
 ) -> sqlite3.Connection:
     """Open a profile database, creating the file, tables, settings, and views if needed.
 
@@ -33,11 +37,28 @@ def connect(
     The connection runs in
     autocommit mode. Use `transaction()` to group writes. `busy_timeout_ms` is how long
     a write waits for another connection's write lock (syncs use SYNC_BUSY_TIMEOUT_MS).
+
+    `create=False` (the default with `setup=False`) opens only a file that is there and
+    raises FileNotFoundError otherwise. Checking first and then connecting left a gap: a
+    profile deleted in between (by the CLI, or by a test) came back as an empty file.
     """
     path = Path(path)
-    if str(path) != ":memory:":
+    if create is None:
+        create = setup
+    if str(path) == ":memory:":
+        conn = sqlite3.connect(path, isolation_level=None)
+    elif create:
         path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(path, isolation_level=None)
+        conn = sqlite3.connect(path, isolation_level=None)
+    else:
+        try:
+            conn = sqlite3.connect(
+                f"{path.resolve().as_uri()}?mode=rw", uri=True, isolation_level=None
+            )
+        except sqlite3.OperationalError as exc:
+            if path.is_file():
+                raise
+            raise FileNotFoundError(f"The database {path.name} is gone.") from exc
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     # Wait instead of failing when another connection holds the write lock, and use

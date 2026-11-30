@@ -105,9 +105,13 @@ def display_name(profile_id: str, root: Path | None = None) -> str:
 def open_profile(profile_id: str, root: Path | None = None, **kwargs) -> sqlite3.Connection:
     """Open an existing profile's database."""
     root = root or profiles_dir()
+    kwargs.setdefault("create", False)  # gone between the check and here: still an error
     if not exists(profile_id, root):
         raise ProfileError(f"No profile named {profile_id!r}.")
-    return db.connect(db_path(profile_id, root), **kwargs)
+    try:
+        return db.connect(db_path(profile_id, root), **kwargs)
+    except FileNotFoundError:
+        raise ProfileError(f"No profile named {profile_id!r}.") from None
 
 
 def create(profile_id: str, name: str = "", root: Path | None = None) -> Profile:

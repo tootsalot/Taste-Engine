@@ -19,6 +19,41 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
+# A test that runs longer than this (fixtures included) has hung: print every thread's
+# stack and end the run. The slowest test, setup included, takes about 25 s here. Without it,
+# 5.0.0's release run sat in one test for five and a half hours with nothing in the log.
+HANG_SECONDS = int(os.environ.get("TASTE_TEST_HANG_SECONDS", "600"))
+
+
+def _hung(config, nodeid: str) -> None:
+    import faulthandler
+    import sys
+
+    capture = config.pluginmanager.getplugin("capturemanager")
+    if capture is not None:
+        capture.suspend_global_capture(in_=True)  # or this goes to pytest's capture, unread
+    sys.stderr.write(f"\n{nodeid} ran over {HANG_SECONDS} s, so it hung. Every thread:\n")
+    sys.stderr.flush()
+    faulthandler.dump_traceback(file=sys.stderr, all_threads=True)
+    sys.stderr.flush()
+    os._exit(3)  # the UI thread is the one stuck, so nothing gentler would get through
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_protocol(item, nextitem):
+    import threading
+
+    # A timer thread: Qt's waits and event loops let it run. Something holding the
+    # interpreter for good would stop it too, and then the CI job's own time limit ends it.
+    watchdog = threading.Timer(HANG_SECONDS, _hung, args=(item.config, item.nodeid))
+    watchdog.daemon = True
+    watchdog.start()
+    try:
+        yield
+    finally:
+        watchdog.cancel()
+
+
 FAKE_MAL_CLIENT_ID = "fake-mal-client-id"
 FAKE_LASTFM_KEY = "fake-lastfm-key-0123456789"
 
