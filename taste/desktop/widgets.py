@@ -6,7 +6,7 @@ import html
 import re
 from collections.abc import Sequence
 
-from PySide6.QtCore import QEvent, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QEvent, QRect, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen
 from PySide6.QtWidgets import (
     QButtonGroup,
@@ -234,11 +234,24 @@ def elided_lines(text: str, font: QFont, width: int, lines: int) -> str:
     word-wrapping label shows exactly these).
     """
     metrics = QFontMetrics(font)
-    wrapped = _wrap(text, metrics, width)
-    fits = all(metrics.horizontalAdvance(line) <= width for line in wrapped)
-    if len(wrapped) <= lines and fits:
+    room = lines * metrics.lineSpacing()
+    # Whether it fits is asked the way a word-wrapping QLabel asks it. Measuring words one
+    # by one in whole pixels said "two lines" for titles Linux then drew on three at 125%
+    # and up (its glyph advances are fractional), and the third line was cut off.
+    if _label_height(metrics, text, width) <= room:
         return text
-    return wrapped_lines(text, font, width, lines)
+    shown = wrapped_lines(text, font, width, lines)
+    narrower = width
+    while _label_height(metrics, shown, width) > room and narrower > max(width - 8, 1):
+        narrower -= 1  # a line a pixel too wide for the label's own wrapping: shorten it
+        shown = wrapped_lines(text, font, narrower, lines)
+    return shown
+
+
+def _label_height(metrics: QFontMetrics, text: str, width: int) -> int:
+    """How tall a word-wrapping QLabel `width` wide draws `text` (what QLabel itself asks)."""
+    bounds = QRect(0, 0, max(width, 1), 1_000_000)
+    return metrics.boundingRect(bounds, Qt.TextFlag.TextWordWrap, text).height()
 
 
 def _wrap(text: str, metrics: QFontMetrics, width: int) -> list[str]:

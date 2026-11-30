@@ -234,6 +234,33 @@ def test_long_names_end_in_an_ellipsis(font):
     assert elided_lines("Monster", font, 104, 2) == "Monster"
 
 
+@pytest.mark.parametrize("size", [12, 13, 14])
+def test_a_two_line_title_never_needs_a_third_line_in_its_label(qapp, size):
+    """5.0.0's first Linux run drew a Dashboard title on three lines in a two-line label at
+    125% and up: the words were measured in whole pixels, the label wraps in fractions.
+    Unhinted text has fractional widths on every platform, so this fails on Windows too
+    with the old measuring."""
+    font = QFont("Inter")
+    font.setPixelSize(size)
+    font.setWeight(QFont.Weight.DemiBold)
+    font.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
+    label = QLabel()
+    label.setFont(font)
+    label.setWordWrap(True)
+    room = 2 * label.fontMetrics().lineSpacing()
+    titles = [
+        "Crimson Academy Book 2",
+        "Velvet Ferry Season 2 Part 1",
+        "That Time I Got Reincarnated as a Slime Season 3",
+        "An Exceedingly Long Single Wordthatnevereverbreaks",
+        "Hollow Parade 12",
+    ]
+    for width in range(60, 200, 3):
+        for title in titles:
+            label.setText(elided_lines(title, font, width, 2))
+            assert label.heightForWidth(width) <= room, (title, width, label.text())
+
+
 def test_tooltips_show_api_text_as_written():
     from taste.desktop.widgets import plain_tip
 
