@@ -236,11 +236,11 @@ def test_music_tabs_build_when_shown_and_carry_the_scope_note(window, qtbot):
     qtbot.waitUntil(lambda: len(discover.tiles) == len(discover.recs) > 0, timeout=3000)
     page.tabs.setCurrentWidget(discover)
     assert [t.rec.title for t in discover.tiles][:2] == ["Example New X", "Example Dismissed Z"]
-    # The closest seed (80%), not the 0.95 sum over both seeds that ranks it.
+    # The closest seed (80%), not the model's match that ranks it (the best is 1.00).
     assert discover.tiles[0].score.text() == "80%"
     assert discover.detail.score.text() == "80%"
     assert discover.detail.caption.text() == "Strong match"
-    assert "Match strength 0.95" in discover.detail.toolTip()
+    assert "Match strength 1.00" in discover.detail.toolTip()
     assert discover.detail.open_button.text() == "Open on Last.fm"
     assert "Desktop listening only" in discover.note.text()
     page.tabs.setCurrentWidget(page.lists["music_rediscover"])
@@ -302,9 +302,12 @@ def test_changing_a_rec_setting_recomputes_without_the_network(window, qtbot):
     synced(window, qtbot)
     refreshed(window, qtbot)
     page = window.for_you
-    window.settings.inputs["rec_include_plan_to_watch"].setChecked(False)
+    # The Tune panel saves a list setting, then asks for the same recompute Settings did.
+    conn = window.ctx.connect("me")
+    settings.set_value(conn, "rec_include_plan_to_watch", False)
+    conn.close()
     with qtbot.waitSignal(page.refresh_finished, timeout=15000) as blocker:
-        assert window.settings.save_settings()
+        page.settings_saved.emit(["rec_include_plan_to_watch"])
     assert blocker.args[0]["anime"] == 3
     assert "104" not in [t.rec.item_key for t in tiles(window, "anime")]
 
@@ -417,14 +420,14 @@ def test_old_everything_run_opens_and_rebuilds_once_from_cache(
         conn.close()
 
 
-def test_rec_settings_sit_under_their_own_heading(window):
+def test_rec_settings_moved_to_the_tune_panel(window):
     window.new_profile(("me", "Me"))
-    page = window.settings
-    assert page.headings == settings.FORM_GROUPS
-    assert all(key in page.inputs for key in recommend.REC_SETTINGS)
-    rec_keys = [k for k in recommend.REC_SETTINGS if k.startswith("rec_")]
-    assert {page.group_of[k] for k in rec_keys} == {"Recommendations"}
-    types = page.inputs["rec_media_types"]
+    panel = window.for_you.panel
+    moved = {k for k in recommend.REC_SETTINGS if k.startswith("rec_") or k == "film_prior_votes"}
+    # Plan to Watch is the panel's own filter now; the old setting only seeds it.
+    assert moved - {"rec_include_plan_to_watch"} <= set(panel.inputs)
+    assert not moved & set(window.settings.inputs)
+    types = panel.inputs["rec_media_types"]
     assert [box.text() for box in types.boxes.values()] == [
         "TV",
         "Movie",
@@ -434,25 +437,27 @@ def test_rec_settings_sit_under_their_own_heading(window):
         "TV special",
         "Music",
     ]
-    assert types.value() == ["tv", "movie", "ona", "ova"]  # the default
 
 
 def test_unticking_an_anime_type_saves_and_recomputes(window, qtbot):
     synced(window, qtbot)
     refreshed(window, qtbot)
     page = window.for_you
-    window.settings.inputs["rec_media_types"].boxes["movie"].setChecked(False)
+    page.show_tuning(True)
+    assert page.panel.inputs["rec_media_types"].value() == ["tv", "movie", "ona", "ova"]
     with qtbot.waitSignal(page.refresh_finished, timeout=15000):
-        assert window.settings.save_settings()
+        page.panel.inputs["rec_media_types"].boxes["movie"].setChecked(False)
     conn = window.ctx.connect("me")
     assert settings.get(conn, "rec_media_types") == "tv,ona,ova"
     conn.close()
 
     # Unticking everything is refused instead of quietly emptying the anime list.
-    for box in window.settings.inputs["rec_media_types"].boxes.values():
+    for box in page.panel.inputs["rec_media_types"].boxes.values():
         box.setChecked(False)
-    assert not window.settings.save_settings()
-    assert "at least one" in window.settings.settings_message.text()
+    qtbot.waitUntil(lambda: "at least one" in page.panel.settings_note.text(), timeout=3000)
+    conn = window.ctx.connect("me")
+    assert settings.get(conn, "rec_media_types") == "tv,ona,ova"
+    conn.close()
 
 
 def test_sync_blocks_refresh(window, qtbot):

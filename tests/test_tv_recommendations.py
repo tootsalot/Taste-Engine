@@ -70,14 +70,14 @@ def test_tv_list_uses_tv_ratings_caution_watchlist_and_dismissal(conn, library, 
     _, client = library
     tmdb.enrich_recommendations(conn, client, CFG, out=lambda m: None, now=NOW)
     models = []
-    original = recommend.build_model
+    original = recommend.screen.usual_model
 
-    def record_model(scored, facts):
-        model = original(scored, facts)
+    def record_model(scored, facts, medium):
+        model = original(scored, facts, medium)
         models.append(model)
         return model
 
-    monkeypatch.setattr(recommend.screen, "build_model", record_model)
+    monkeypatch.setattr(recommend.screen, "usual_model", record_model)
     recs, metrics = recommend.tv_recommendations(conn, date(2026, 10, 24))
     assert models[0].slope == 1 and models[0].intercept is None
     assert set(models[0].studio) == {"Lu Writer", "Mo Writer"}
@@ -290,3 +290,21 @@ def test_tv_upgrade_recovers_origin_from_stored_responses(conn, library):
         "SELECT original_language, origin_country_json FROM stg_tmdb_tv WHERE tmdb_id = 31"
     ).fetchone()
     assert tuple(row) == ("ja", '["JP"]')
+
+
+def test_a_title_tmdb_has_no_overview_for_is_read_back_only_once(conn, library):
+    """Every refresh decoded the stored page of each show with no overview, again."""
+    row = conn.execute("SELECT raw_page_id FROM stg_tmdb_tv WHERE tmdb_id = 31").fetchone()
+    conn.execute("UPDATE stg_tmdb_tv SET overview = NULL WHERE tmdb_id = 31")
+    import json
+
+    conn.execute(
+        "UPDATE raw_api_pages SET payload = ?, payload_encoding = '' WHERE raw_page_id = ?",
+        (json.dumps({"id": 31, "overview": ""}), row[0]),
+    )
+    tmdb.backfill_overviews(conn)
+    assert conn.execute("SELECT overview FROM stg_tmdb_tv WHERE tmdb_id = 31").fetchone()[0] == ""
+    left = conn.execute(
+        "SELECT COUNT(*) FROM stg_tmdb_tv WHERE overview IS NULL AND fetched_at <> ''"
+    ).fetchone()[0]
+    assert left == 0  # the next refresh has nothing to read back

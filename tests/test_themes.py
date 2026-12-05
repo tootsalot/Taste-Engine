@@ -163,7 +163,7 @@ def test_cross_page_shows_medium_colors_and_fits_both_window_sizes(qtbot, monkey
         page.switch.buttons["everything"].click()
         tab = page.lists["everything"]
         assert {r.kind for r in tab.recs} == {"anime", "film", "tv", "book"}
-        assert "Experimental" in tab.note.text()
+        assert "Experimental" not in tab.note.text()
         assert "other media" in tab.note.text()
         pump()
         for tile in tab.tiles:

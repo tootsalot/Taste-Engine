@@ -1,4 +1,5 @@
-"""Experimental model changes are opt-in, with paired holdout metrics."""
+"""Model signals switch on and off, with paired holdout metrics. Learning from Not
+interested is on by default since 5.1; recent ratings stay opt-in."""
 
 import json
 from datetime import datetime, timezone
@@ -14,8 +15,9 @@ NOW = datetime(2026, 10, 14, tzinfo=timezone.utc)
 
 @pytest.mark.usefixtures("anime_world")
 def test_off_returns_the_original_model_and_exact_picks(conn):
-    assert not settings.get(conn, "rec_dismissal_signal")
-    assert not settings.get(conn, "rec_recent_ratings")
+    assert settings.get(conn, "rec_dismissal_signal")  # on by default since 5.1
+    settings.set_value(conn, "rec_dismissal_signal", False)
+    settings.set_value(conn, "rec_recent_ratings", "off")
     scored, facts = recommend._scored(conn), recommend._anime_facts(conn)
     original = recommend.build_model(scored, facts)
     assert experiments.apply(conn, "anime", original, scored, facts, NOW) is original
@@ -63,6 +65,18 @@ def test_recency_weights_recent_scores_and_records_off_on_metrics(conn):
     for name in ("recency", "dismissal"):
         assert metrics["experiments"][name]["off"]["count"] == 40
         assert metrics["experiments"][name]["on"]["mae"] is not None
+    # Auto (the default) turns recency on only where it beats the check by 1%.
+    recency = metrics["experiments"]["recency"]
+    helps = recency["on"]["mae"] < recency["off"]["mae"] * (1 - experiments.HELP_MARGIN)
+    assert recency["setting"] == "auto"
+    assert recency["enabled"] is helps
+    switches, planned = experiments.plan(conn, "anime", scored, facts, NOW)
+    assert switches["recency"] is helps and switches["transfer"] is False
+    assert planned == metrics
+    settings.set_value(conn, "rec_recent_ratings", "off")
+    assert experiments.plan(conn, "anime", scored, facts, NOW)[0]["recency"] is False
+    settings.set_value(conn, "rec_recent_ratings", "on")
+    assert experiments.plan(conn, "anime", scored, facts, NOW)[0]["recency"] is True
     recommend.save_run(conn, "anime", [], metrics)
     saved = json.loads(
         conn.execute(
@@ -79,3 +93,39 @@ def test_every_rated_medium_saves_the_paired_checks(conn):
         metrics = recommend.latest(conn, kind)[1]
         assert set(metrics["experiments"]) == {"dismissal", "recency"}
         assert metrics["experiments"]["recency"]["on"] == {"count": 0, "mae": None}
+
+
+@pytest.mark.usefixtures("anime_world")
+def test_dropped_unrated_titles_count_like_not_interested(conn):
+    scored, facts = recommend._scored(conn), recommend._anime_facts(conn)
+    original = recommend.build_model(scored, facts)
+    assert experiments.dropped(conn, "anime") == set()
+    assert experiments.dropped(conn, "film") == set()  # no dropping on TMDB
+    conn.execute(
+        "UPDATE stg_mal_list_entries SET status = 'dropped', score = NULL "
+        "WHERE mal_anime_id = (SELECT MIN(mal_anime_id) FROM stg_mal_list_entries)"
+    )
+    (key,) = experiments.dropped(conn, "anime")
+    changed = experiments.apply(conn, "anime", original, scored, facts, NOW, dismissal=True)
+    for genre in facts[int(key)]["genres"]:
+        assert changed.genre[genre] < original.genre.get(genre, 0) + 1e-12
+
+
+def test_crowd_check_puts_the_model_beside_the_crowd_on_the_same_titles():
+    from taste.recommend import selection
+
+    scored = [(i, 8.0, 6.0) for i in range(1, 41)]
+    predictions = [(i, 8.0, 7.5) for i in range(1, 41)] + [(99, 5.0, 5.0)]  # 99: not rated
+    check = selection.crowd_check(predictions, scored)
+    assert check == {
+        "count": 40,
+        "model": {"within_one": 1.0, "top_hits": 1.0, "mae": 0.5},
+        "crowd": {"within_one": 0.0, "top_hits": 1.0, "mae": 2.0},
+    }
+    assert selection.crowd_check(predictions[:5], scored) == {"count": 5}
+
+
+def test_every_rated_list_saves_its_crowd_check(conn):
+    recommend.compute_all(conn, NOW, ("anime", "film", "tv", "book"))
+    for kind in ("anime", "film", "tv", "book"):
+        assert "count" in recommend.latest(conn, kind)[1]["check"]

@@ -7,6 +7,7 @@ import math
 import sqlite3
 from datetime import datetime
 from typing import Any
+from urllib.parse import quote
 
 from taste import settings, themes
 from taste.recommend import experiments, selection
@@ -17,9 +18,9 @@ from taste.recommend.model import (
     _dismissed,
     _genre_leans,
     about_text,
-    build_model,
     chance_at_least,
     short_count,
+    usual_model,
 )
 from taste.sources import hardcover
 
@@ -66,10 +67,19 @@ def book_recommendations(
     facts = _book_facts(conn)
     scored = _book_scored(conn)
     choice = cfg["rec_model_book"]
-    theme_taste = themes.profile(conn) if choice == "usual" and cfg["rec_theme_transfer"] else None
-    model = build_model(scored, facts)
+    auto = choice == "auto"
+    if auto:
+        choice = selection.auto_choice(conn, "book", scored, facts)
+    switches, checks = (
+        experiments.plan(conn, "book", scored, facts, now) if choice == "usual" else ({}, {})
+    )
+    theme_taste = themes.profile(conn) if switches.get("transfer") else None
+    model = usual_model(scored, facts, "book")
     if choice == "usual":
-        model = experiments.apply(conn, "book", model, scored, facts, now)
+        model = experiments.apply(
+            conn, "book", model, scored, facts, now,
+            dismissal=switches["dismissal"], recency=switches["recency"],
+        )  # fmt: skip
     mine = hardcover.my_mean_rating(conn)
     support = hardcover.candidate_support(conn)
     dismissed = _dismissed(conn, "book")
@@ -113,15 +123,17 @@ def book_recommendations(
     chosen = None
     if choice == "usual":
         calibration = selection.calibration(conn, "book", "usual", scored, facts)
-        residuals = sorted(mine - guess for _, mine, guess in calibration["selected"])
-        if cfg["rec_dismissal_signal"] or cfg["rec_recent_ratings"] or cfg["rec_theme_transfer"]:
-            residuals = sorted(experiments.residuals(conn, "book", scored, facts, now))
+        held_out = calibration["selected"]
+        if any(switches.values()):
+            held_out = experiments.holdout(conn, "book", scored, facts, now, **switches)
+        residuals = sorted(mine - guess for _, mine, guess in held_out)
     else:
         crowd = {key: f["rating"] * 2 for key, f in facts.items() if f["rating"] is not None}
         chosen = selection.fit_selected(
             conn, "book", choice, scored, facts, crowd, prediction_ids=tuple(eligible)
         )
         residuals = chosen.residuals
+        held_out = selection.calibration(conn, "book", choice, scored, facts)["selected"]
     recs: list[Rec] = []
     for book_id, f in eligible.items():
         predicted = (
@@ -141,7 +153,7 @@ def book_recommendations(
             score=stars,
             support=round(support.get(book_id, 0.0), 3),
             image_url=f["image_url"],
-            url=BOOK_URL.format(f["slug"]) if f.get("slug") else None,
+            url=BOOK_URL.format(quote(f["slug"], safe="")) if f.get("slug") else None,
         )
         parts = [f["studios"][0] if f["studios"] else "", str(f["release_year"] or ""),
                  f"{f['pages']:,} pages" if f["pages"] else ""]  # fmt: skip
@@ -177,18 +189,29 @@ def book_recommendations(
             details.append(f"You rate {genre} books {model.genre[genre] / 2:+.2f}★ vs your usual.")
         if theme_taste is not None:
             details.append(
-                f"Experimental theme adjustment: {theme_shift / 2:+.2f} stars, "
+                f"Theme adjustment: {theme_shift / 2:+.2f} stars, "
                 f"shrunk over {len(scored)} own ratings."
             )
         if chosen:
             details.append(chosen.detail)
         rec.facts["details"] = details
+        rec.facts["tune"] = {
+            "crowd": f["rating"] * 2,
+            "year": f["release_year"] or None,
+            "length": f["pages"],
+            "popularity": f.get("ratings_count"),
+            "genres": list(f["genres"]),
+            "saved": book_id in wanted,
+            "outside": liked is None,
+        }
         recs.append(rec)
     recs.sort(key=lambda r: (-(r.score + 0.08 * math.log1p(r.support)), r.title))
     metrics = {"model_overall_bias": round(model.overall / 2, 3), "rated": len(scored)}
+    if auto:
+        metrics["auto"] = True  # Auto chose this list's model
+    metrics["check"] = selection.crowd_check(held_out, scored)  # shown in Reports
     if chosen:
         metrics["selected_model"] = chosen.metrics
     else:
-        metrics.update(experiments.metrics(conn, "book", scored, facts, now))
-        metrics["theme_transfer"] = experiments.transfer_metrics(conn, "book", scored, facts, now)
+        metrics.update(checks)
     return (recs if full_pool else recs[: cfg["rec_count"]]), metrics

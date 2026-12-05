@@ -431,6 +431,19 @@ QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {{ image: url("{CHEVRON_UP}");
                                                 width: 9px; height: 9px; }}
 QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {{ image: url("{CHEVRON_DOWN}");
                                                     width: 9px; height: 9px; }}
+QSlider::groove:horizontal {{ height: 6px; background: {RAISED}; border-radius: 3px; }}
+QSlider::sub-page:horizontal {{ height: 6px; background: {LINE}; border-radius: 3px; }}
+QSlider::handle:horizontal {{ width: 16px; height: 16px; margin: -6px 0; border-radius: 8px;
+                              background: {LILAC}; }}
+QSlider::handle:horizontal:hover, QSlider::handle:horizontal:focus {{ background: {TEXT}; }}
+QToolButton#TuneMenu {{ background: {RAISED}; border: 1px solid {EDGE}; border-radius: 10px;
+                        padding: 6px 30px 6px 10px; text-align: left; }}
+QToolButton#TuneMenu:hover, QToolButton#TuneMenu:focus {{ border-color: {LILAC}; }}
+QPushButton[role="chip"] {{ background: {RAISED}; border: 1px solid {EDGE}; border-radius: 14px;
+                           padding: 5px 14px; font-size: 12px; font-weight: 700; }}
+QPushButton[role="chip"]:hover, QPushButton[role="chip"]:focus {{ border-color: {LILAC}; }}
+QToolButton#TuneMenu::menu-indicator {{ image: url("{CHEVRON_DOWN}"); width: 10px; height: 10px;
+    subcontrol-origin: padding; subcontrol-position: center right; right: 10px; }}
 QComboBox {{ padding-left: 10px; padding-right: 30px; }}
 QComboBox::drop-down {{ subcontrol-origin: padding; subcontrol-position: center right;
                         width: 30px; border: none; background: transparent; }}

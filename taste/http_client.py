@@ -7,9 +7,11 @@ it's raised.
 
 from __future__ import annotations
 
+import contextlib
 import random
 import re
 import sys
+import threading
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
@@ -103,6 +105,8 @@ class HttpClient:
         clock: Callable[[], float] = time.monotonic,
         jitter: Callable[[], float] = lambda: random.uniform(0, 0.25),
     ) -> None:
+        # A session made here is closed here (close); a transport passed in is the caller's.
+        self._owns_transport = transport is None
         self.transport = transport if transport is not None else load_requests().Session()
         self.secrets = [s for s in secrets if s]
         self.min_interval = min_interval
@@ -112,6 +116,20 @@ class HttpClient:
         self.clock = clock
         self.jitter = jitter
         self._last_request_at: float | None = None
+        self._throttle_lock = threading.Lock()
+
+    def close(self) -> None:
+        """Close the session this client made. Left open, each sync and connection test
+        kept its sockets until the garbage collector got to it."""
+        if self._owns_transport:
+            with contextlib.suppress(Exception):
+                self.transport.close()
+
+    def __enter__(self) -> HttpClient:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
 
     def redact(self, text: str) -> str:
         text = _KEY_IN_URL.sub(r"\1=<redacted>", text)
@@ -125,6 +143,11 @@ class HttpClient:
         return text if len(text) <= MAX_ERROR_CHARS else text[: MAX_ERROR_CHARS - 3] + "..."
 
     def _throttle(self) -> None:
+        # Held through the wait: two threads sharing a client take turns, as one would.
+        with self._throttle_lock:
+            self._space_out()
+
+    def _space_out(self) -> None:
         if self._last_request_at is not None:
             wait = self.min_interval - (self.clock() - self._last_request_at)
             if wait > 0:

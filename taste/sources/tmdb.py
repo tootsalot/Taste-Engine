@@ -784,6 +784,8 @@ def backfill_overviews(conn: sqlite3.Connection) -> int:
             continue
         overview = (data.get("overview") or "").strip() or None
         if overview is None and data.get("popularity") is None:
+            # TMDB has neither: '' marks it as looked at, or every refresh read it again.
+            conn.execute("UPDATE stg_tmdb_movies SET overview = '' WHERE tmdb_id = ?", (tmdb_id,))
             continue
         conn.execute(
             "UPDATE stg_tmdb_movies SET overview = ?, popularity = ? WHERE tmdb_id = ?",
@@ -800,12 +802,10 @@ def backfill_overviews(conn: sqlite3.Connection) -> int:
             data = raw.read_page(payload, encoding)
         except ValueError:
             continue
-        overview = (data.get("overview") or "").strip() or None
-        if overview:
-            conn.execute(
-                "UPDATE stg_tmdb_tv SET overview = ? WHERE tmdb_id = ?", (overview, tmdb_id)
-            )
-            filled += 1
+        overview = (data.get("overview") or "").strip()
+        # '' when TMDB has none marks the show as looked at, or every refresh read it again.
+        conn.execute("UPDATE stg_tmdb_tv SET overview = ? WHERE tmdb_id = ?", (overview, tmdb_id))
+        filled += bool(overview)
     return filled
 
 
@@ -1001,6 +1001,96 @@ def enrich_recommendations(
     )
 
 
+RECOMMENDATION_TABLES = {
+    "movie": "stg_tmdb_movie_recommendations",
+    "tv": "stg_tmdb_tv_recommendations",
+}
+RECOMMENDATION_METHODS = {"movie": "recommendations", "tv": "tv_recommendations"}
+
+
+def _fetch_recommendations(
+    conn: sqlite3.Connection,
+    client: HttpClient,
+    cfg: TmdbSettings,
+    run: SyncRun,
+    kind: str,
+    tmdb_id: int,
+    now: datetime,
+) -> None:
+    """TMDB's recommendations for one title (its first page), saved in one transaction."""
+    table = RECOMMENDATION_TABLES[kind]
+    params = {"page": 1}
+    response = client.get_json(
+        f"{API}/3/{kind}/{tmdb_id}/recommendations",
+        params=params,
+        headers=bearer(cfg.read_token),
+        checker=check_response,
+    )
+    with transaction(conn):
+        raw_id = store_page(
+            conn,
+            sync_run_id=run.run_id,
+            source=SOURCE,
+            endpoint=f"/3/{kind}/{{id}}/recommendations",
+            params={"id": tmdb_id, **params},
+            page_number=1,
+            http_status=response.status,
+            payload=response.data,
+        )
+        conn.execute(f"DELETE FROM {table} WHERE tmdb_id = ?", (tmdb_id,))
+        results = response.data.get("results") if isinstance(response.data, dict) else []
+        for position, item in enumerate(results if isinstance(results, list) else []):
+            if not isinstance(item, dict) or opt_id(item.get("id")) is None:
+                continue
+            columns = "tmdb_id, recommended_id, recommended_title, position"
+            values = (tmdb_id, item["id"], _title(item), position)
+            if kind == "tv":
+                columns += ", raw_page_id"
+                values += (raw_id,)
+            marks = ", ".join("?" for _ in values)
+            conn.execute(
+                f"INSERT INTO {table} ({columns}) VALUES ({marks}) "
+                "ON CONFLICT (tmdb_id, recommended_id) DO NOTHING",
+                values,
+            )
+            _seed_details(conn, kind, item, raw_id)
+        conn.execute(
+            "INSERT INTO stg_tmdb_fetches (tmdb_id, method, fetched_at) VALUES (?, ?, ?) "
+            "ON CONFLICT (tmdb_id, method) DO UPDATE SET fetched_at = excluded.fetched_at",
+            (tmdb_id, RECOMMENDATION_METHODS[kind], now.strftime(TIMESTAMP_FORMAT)),
+        )
+        run.pages_fetched += 1
+        run.save()
+
+
+def fetch_recommendations_now(
+    conn: sqlite3.Connection,
+    client: HttpClient,
+    cfg: TmdbSettings,
+    kind: str,
+    tmdb_id: int,
+    *,
+    now: datetime | None = None,
+) -> None:
+    """TMDB's recommendations for one film or show ("movie" or "tv"), asked for by More
+    like this: the same request and rows as the enrichment above, so it is fetched once.
+    A failure raises ApiError and records nothing, so the next ask tries again."""
+    client.min_interval = min(client.min_interval, MIN_INTERVAL)
+    client.max_retries = min(client.max_retries, 1)
+    run = SyncRun(conn, SOURCE, "enrich")
+    try:
+        _fetch_recommendations(
+            conn, client, cfg, run, kind, tmdb_id, now or datetime.now(timezone.utc)
+        )
+        run.finish("success")
+    except ApiError as exc:
+        run.finish("failed", str(exc))
+        raise
+    except Exception as exc:
+        run.finish("failed", client.redact(f"{type(exc).__name__}: {exc}"))
+        raise
+
+
 def _enrich_recommendations(
     conn: sqlite3.Connection,
     client: HttpClient,
@@ -1012,8 +1102,7 @@ def _enrich_recommendations(
 ) -> int:
     """TMDB's recommendations for liked titles (cached 30 days), then details for
     the strongest candidates. Returns how many lists were fetched."""
-    table = "stg_tmdb_movie_recommendations" if kind == "movie" else "stg_tmdb_tv_recommendations"
-    method = "recommendations" if kind == "movie" else "tv_recommendations"
+    method = RECOMMENDATION_METHODS[kind]
     noun = "films" if kind == "movie" else "TV shows"
     now = now or datetime.now(timezone.utc)
     cutoff = (now - timedelta(days=REFRESH_DAYS)).strftime(TIMESTAMP_FORMAT)
@@ -1026,50 +1115,11 @@ def _enrich_recommendations(
     }
     todo = [i for i in recommendation_seeds(conn, kind) if i not in fresh]
     run = SyncRun(conn, SOURCE, "enrich")
+    fetched = 0
     try:
         for i, tmdb_id in enumerate(todo, 1):
-            params = {"page": 1}
-            response = client.get_json(
-                f"{API}/3/{kind}/{tmdb_id}/recommendations",
-                params=params,
-                headers=bearer(cfg.read_token),
-                checker=check_response,
-            )
-            with transaction(conn):
-                raw_id = store_page(
-                    conn,
-                    sync_run_id=run.run_id,
-                    source=SOURCE,
-                    endpoint=f"/3/{kind}/{{id}}/recommendations",
-                    params={"id": tmdb_id, **params},
-                    page_number=1,
-                    http_status=response.status,
-                    payload=response.data,
-                )
-                conn.execute(f"DELETE FROM {table} WHERE tmdb_id = ?", (tmdb_id,))
-                results = response.data.get("results") if isinstance(response.data, dict) else []
-                for position, item in enumerate(results if isinstance(results, list) else []):
-                    if not isinstance(item, dict) or opt_id(item.get("id")) is None:
-                        continue
-                    columns = "tmdb_id, recommended_id, recommended_title, position"
-                    values = (tmdb_id, item["id"], _title(item), position)
-                    if kind == "tv":
-                        columns += ", raw_page_id"
-                        values += (raw_id,)
-                    marks = ", ".join("?" for _ in values)
-                    conn.execute(
-                        f"INSERT INTO {table} ({columns}) VALUES ({marks}) "
-                        "ON CONFLICT (tmdb_id, recommended_id) DO NOTHING",
-                        values,
-                    )
-                    _seed_details(conn, kind, item, raw_id)
-                conn.execute(
-                    "INSERT INTO stg_tmdb_fetches (tmdb_id, method, fetched_at) VALUES (?, ?, ?) "
-                    "ON CONFLICT (tmdb_id, method) DO UPDATE SET fetched_at = excluded.fetched_at",
-                    (tmdb_id, method, now.strftime(TIMESTAMP_FORMAT)),
-                )
-                run.pages_fetched += 1
-                run.save()
+            _fetch_recommendations(conn, client, cfg, run, kind, tmdb_id, now)
+            fetched += 1
             if i % 10 == 0 or i == len(todo):
                 out(f"Recommendations: {noun} like the ones you liked, {i} of {len(todo)}")
         support = candidate_support(conn, kind)
@@ -1086,4 +1136,4 @@ def _enrich_recommendations(
     except Exception as exc:
         run.finish("failed", client.redact(f"{type(exc).__name__}: {exc}"))
         raise
-    return len(todo)
+    return fetched  # not len(todo): TMDB stopping partway leaves the rest for next time

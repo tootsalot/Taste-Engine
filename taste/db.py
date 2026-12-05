@@ -7,7 +7,7 @@ import hashlib
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 SQL_DIR = Path(__file__).resolve().parent / "sql"
@@ -286,9 +286,11 @@ def apply_schema(conn: sqlite3.Connection) -> None:
         tmdb.backfill_origins(conn)
     settings.apply_source_notes(conn)
     # One transaction, so another connection reading a report while this one starts
-    # sees the old views or the new ones, never a moment with the view missing.
+    # sees the old views or the new ones, never a moment with the view missing. It takes
+    # the write lock first (see `transaction`): a deferred BEGIN read the schema, then
+    # failed at once with "database is locked" if another connection wrote meanwhile.
     views = (SQL_DIR / "views.sql").read_text(encoding="utf-8")
-    conn.executescript("BEGIN;\n" + views + "\nCOMMIT;")
+    conn.executescript("BEGIN IMMEDIATE;\n" + views + "\nCOMMIT;")
     local_time.refresh(conn)
     optimize(conn)
     # Last, so a setup that stopped partway runs again on the next open, and after the
@@ -360,8 +362,18 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).strftime(TIMESTAMP_FORMAT)
 
 
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+def from_unix(seconds: float) -> datetime:
+    """Unix seconds as an aware UTC datetime, worked out by adding to the epoch.
+    datetime.fromtimestamp asks the OS, and Windows refuses anything after the year 3000
+    (OSError) though the stored text format holds dates to 9999."""
+    return _EPOCH + timedelta(seconds=seconds)
+
+
 def unix_to_utc(seconds: int) -> str:
-    return datetime.fromtimestamp(seconds, timezone.utc).strftime(TIMESTAMP_FORMAT)
+    return from_unix(seconds).strftime(TIMESTAMP_FORMAT)
 
 
 def iso_to_utc(value: str) -> str:

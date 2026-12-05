@@ -18,11 +18,11 @@ from taste.recommend.model import (
     _dismissed,
     _genre_leans,
     about_text,
-    build_model,
     chance_at_least,
     holdout_check,
     short_count,
     shrunk,
+    usual_model,
 )
 from taste.sources import tmdb
 
@@ -148,14 +148,19 @@ def _screen_recommendations(
     scored = _screen_scored(conn, typical, prior, kind)
     raw = {tmdb_id: facts[tmdb_id]["vote_average"] for tmdb_id, _, _ in scored}
     choice = cfg[f"rec_model_{item_kind}"]
-    theme_taste = (
-        themes.profile(conn)
-        if choice == "usual" and cfg["rec_theme_transfer"] and kind == "tv"
-        else None
+    auto = choice == "auto"
+    if auto:
+        choice = selection.auto_choice(conn, item_kind, scored, facts)
+    switches, checks = (
+        experiments.plan(conn, item_kind, scored, facts, today) if choice == "usual" else ({}, {})
     )
-    model = build_model(scored, facts)
+    theme_taste = themes.profile(conn) if switches.get("transfer") else None
+    model = usual_model(scored, facts, item_kind)
     if choice == "usual":
-        model = experiments.apply(conn, item_kind, model, scored, facts, today)
+        model = experiments.apply(
+            conn, item_kind, model, scored, facts, today,
+            dismissal=switches["dismissal"], recency=switches["recency"],
+        )  # fmt: skip
     mine = tmdb.my_rating_mean(conn, kind)
     support = tmdb.candidate_support(conn, kind)
     dismissed = _dismissed(conn, item_kind)
@@ -224,13 +229,10 @@ def _screen_recommendations(
     chosen = None
     if choice == "usual":
         calibration = selection.calibration(conn, item_kind, "usual", scored, facts)
-        residuals = sorted(mine - guess for _, mine, guess in calibration["selected"])
-        if (
-            cfg["rec_dismissal_signal"]
-            or cfg["rec_recent_ratings"]
-            or (cfg["rec_theme_transfer"] and kind == "tv")
-        ):
-            residuals = sorted(experiments.residuals(conn, item_kind, scored, facts, today))
+        held_out = calibration["selected"]
+        if any(switches.values()):
+            held_out = experiments.holdout(conn, item_kind, scored, facts, today, **switches)
+        residuals = sorted(mine - guess for _, mine, guess in held_out)
     else:
         crowd_values = {
             key: shrunk(f["vote_average"], f["vote_count"], typical, prior)
@@ -241,6 +243,7 @@ def _screen_recommendations(
             conn, item_kind, choice, scored, facts, crowd_values, prediction_ids=tuple(eligible)
         )
         residuals = chosen.residuals
+        held_out = selection.calibration(conn, item_kind, choice, scored, facts)["selected"]
     recs: list[Rec] = []
     for tmdb_id, f in eligible.items():
         crowd = shrunk(f["vote_average"], f["vote_count"], typical, prior)
@@ -293,12 +296,22 @@ def _screen_recommendations(
             details.append(f"You rate {genre} {noun} {model.genre[genre]:+.2f} vs your usual.")
         if theme_taste is not None:
             details.append(
-                f"Experimental theme adjustment: {theme_shift:+.2f} points, "
+                f"Theme adjustment: {theme_shift:+.2f} points, "
                 f"shrunk over {len(scored)} own ratings."
             )
         if chosen:
             details.append(chosen.detail)
         rec.facts["details"] = details
+        year = (f["release_date"] or "")[:4]
+        rec.facts["tune"] = {
+            "crowd": crowd,
+            "year": int(year) if year.isdigit() else None,
+            "length": f["runtime"] if kind == "movie" else f.get("episodes"),
+            "popularity": f.get("vote_count"),
+            "genres": list(f["genres"]),
+            "saved": tmdb_id in watchlist,
+            "outside": liked is None,
+        }
         recs.append(rec)
     recs.sort(key=lambda r: (-(r.score + 0.15 * math.log1p(r.support)), r.title))
     metrics = {
@@ -307,12 +320,11 @@ def _screen_recommendations(
         "typical_tmdb_average": round(typical, 2),
         **holdout_check(scored, residuals, raw),
     }
+    if auto:
+        metrics["auto"] = True  # Auto chose this list's model
+    metrics["check"] = selection.crowd_check(held_out, scored)  # shown in Reports
     if chosen:
         metrics["selected_model"] = chosen.metrics
     else:
-        metrics.update(experiments.metrics(conn, item_kind, scored, facts, today))
-        if kind == "tv":
-            metrics["theme_transfer"] = experiments.transfer_metrics(
-                conn, item_kind, scored, facts, today
-            )
+        metrics.update(checks)
     return (recs if full_pool else recs[: cfg["rec_count"]]), metrics

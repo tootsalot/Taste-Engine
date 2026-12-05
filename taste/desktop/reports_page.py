@@ -22,7 +22,7 @@ from PySide6.QtWidgets import (
 )
 
 from taste import charts, db, profiles, reports
-from taste.desktop import motion, sheets, theme, ui_state
+from taste.desktop import motion, rec_check, sheets, theme, ui_state
 from taste.desktop.anime_view import AnimeView
 from taste.desktop.books_view import BooksView
 from taste.desktop.context import AppContext, profile_guard
@@ -141,6 +141,7 @@ class ReportsPage(LazyPage, QWidget):
         self.profile_id: str | None = None
         self.current = "anime"
         self.sections_stale: set[str] = set()  # sections to redraw when next opened
+        self.checks_stale: set[str] = set()  # For You checks to redraw when next opened
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(28, 20, 28, 20)
@@ -283,6 +284,8 @@ class ReportsPage(LazyPage, QWidget):
         self._build(key)  # the first time this medium is opened
         if key == self.current and self.stack.currentWidget() is self.pages[key]:
             self.refresh_if_stale()
+            if key in self.checks_stale:
+                self._show_check(key)
             return
         self.current = key
         if self.stale:
@@ -290,6 +293,8 @@ class ReportsPage(LazyPage, QWidget):
         else:
             self._refresh_section(key)
         self.title.setText(SECTIONS[key])
+        if key in self.checks_stale:
+            self._show_check(key)
 
         self.stack.setCurrentWidget(self.pages[key])  # its last drawn state, at once
 
@@ -366,6 +371,7 @@ class ReportsPage(LazyPage, QWidget):
             return
         self.sections_stale.discard(key)
         data = self.data
+        self._show_check(key)
         if key in ("anime", "music"):
             view = self._view(key)
             if view.profile_id != self.profile_id:
@@ -386,6 +392,24 @@ class ReportsPage(LazyPage, QWidget):
                 view.set_profile(self.profile_id)
             else:
                 view.refresh()
+
+    def refresh_checks(self) -> None:
+        """After For You recomputed: the checks at the foot of the built pages, the one
+        in front now and each other one when it's next opened."""
+        self.checks_stale = set(self.built)
+        if self.current in self.built and self.isVisible():
+            self._show_check(self.current)
+
+    def _show_check(self, key: str) -> None:
+        """The For You check at the foot of the page, from the latest saved lists."""
+        self.checks_stale.discard(key)
+        if not self.profile_id:
+            return
+        conn = self.ctx.connect(self.profile_id)
+        try:
+            rec_check.show_check(self._view(key).check_card, conn, key)
+        finally:
+            conn.close()
 
     def lazy_refresh(self) -> None:  # LazyPage: after a sync, when shown
         self.refresh()

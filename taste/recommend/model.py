@@ -75,6 +75,31 @@ def about_text(text: str | None) -> str:
     return cut[: stop + 1] if stop > ABOUT_MAX // 2 else cut.rstrip() + "…"
 
 
+@dataclass(frozen=True)
+class Shrinkage:
+    """How much evidence a genre or credited person needs before its lean counts, and how
+    much a person's lean counts next to a genre's. Anime uses these defaults, chosen on
+    anime; films, TV, and books fit their own (fit_shrinkage)."""
+
+    genre: float = GENRE_SHRINK
+    people: float = STUDIO_SHRINK
+    people_weight: float = STUDIO_WEIGHT
+
+
+DEFAULT_SHRINKAGE = Shrinkage()
+# The choices fit_shrinkage tries: lighter and heavier shrinkage, and people counting a
+# quarter, half, or as much as genres. Directors, creators, and authors may matter more
+# to a film, show, or book than a studio does to an anime.
+SHRINKAGE_GRID = tuple(
+    Shrinkage(genre, people, weight)
+    for genre in (2.0, 5.0, 10.0)
+    for people in (1.0, 3.0, 8.0)
+    for weight in (0.25, 0.5, 1.0)
+)
+OWN_FIT_MEDIA = ("film", "tv", "book")
+OWN_FIT_MARGIN = 0.01  # another choice must beat the defaults by 1% of their error
+
+
 @dataclass
 class TasteModel:
     overall: float  # my average (score - community mean), "my usual difference"
@@ -85,6 +110,8 @@ class TasteModel:
     # intercept = overall) until there are enough scored shows to fit a slope.
     intercept: float | None = None
     slope: float = 1.0
+    people_weight: float = STUDIO_WEIGHT
+    shrinkage: Shrinkage = DEFAULT_SHRINKAGE
 
     def base(self, community_mean: float) -> float:
         intercept = self.overall if self.intercept is None else self.intercept
@@ -94,14 +121,73 @@ class TasteModel:
         # Plain sums: statistics.mean is exact but slow, and this runs for every candidate.
         g = sum(self.genre.get(x, 0.0) for x in genres) / len(genres) if genres else 0.0
         s = sum(self.studio.get(x, 0.0) for x in studios) / len(studios) if studios else 0.0
-        return g + STUDIO_WEIGHT * s
+        return g + self.people_weight * s
 
     def predict(self, community_mean: float, genres: list[str], studios: list[str]) -> float:
         value = self.base(community_mean) + self.adjustment(genres, studios)
         return min(max(value, 1.0), 10.0)
 
 
-def build_model(scored: list[tuple[int, float, float]], facts: dict[int, dict]) -> TasteModel:
+@dataclass(frozen=True)
+class _Fit:
+    """What build_model learns before shrinking: the base line, and each genre's and
+    studio's leftover (sum, count). Shrinking is then a division, so trying a grid of
+    shrinkage choices costs one pass over the ratings, not one per choice."""
+
+    overall: float
+    intercept: float | None
+    slope: float
+    genres: dict[str, tuple[float, int]]
+    people: dict[str, tuple[float, int]]
+
+
+def _fit(scored: list[tuple[int, float, float]], facts: dict[int, dict]) -> _Fit:
+    overall = mean(s - c for _, s, c in scored)
+    intercept, slope = None, 1.0
+    if len(scored) >= SLOPE_MIN_SHOWS:
+        xs = [c for _, _, c in scored]
+        ys = [s for _, s, _ in scored]
+        mx, my = mean(xs), mean(ys)
+        spread = sum((x - mx) ** 2 for x in xs)
+        if spread > 0:
+            slope = sum((x - mx) * (y - my) for x, y in zip(xs, ys, strict=True)) / spread
+            intercept = my - slope * mx
+    base = overall if intercept is None else intercept
+    sums: dict[str, list[float]] = {}
+    studio_sums: dict[str, list[float]] = {}
+    for anime_id, score, community in scored:
+        extra = score - (base + slope * community)
+        for g in facts.get(anime_id, {}).get("genres", []):
+            sums.setdefault(g, []).append(extra)
+        for s in facts.get(anime_id, {}).get("studios", []):
+            studio_sums.setdefault(s, []).append(extra)
+    return _Fit(
+        overall,
+        intercept,
+        slope,
+        {g: (sum(v), len(v)) for g, v in sums.items()},
+        {s: (sum(v), len(v)) for s, v in studio_sums.items()},
+    )
+
+
+def _shrunk(fit: _Fit, shrinkage: Shrinkage) -> TasteModel:
+    return TasteModel(
+        fit.overall,
+        {g: total / (n + shrinkage.genre) for g, (total, n) in fit.genres.items()},
+        {g: n for g, (_, n) in fit.genres.items()},
+        {s: total / (n + shrinkage.people) for s, (total, n) in fit.people.items()},
+        fit.intercept,
+        fit.slope,
+        shrinkage.people_weight,
+        shrinkage,
+    )
+
+
+def build_model(
+    scored: list[tuple[int, float, float]],
+    facts: dict[int, dict],
+    shrinkage: Shrinkage = DEFAULT_SHRINKAGE,
+) -> TasteModel:
     """My score from the MAL mean, then shrunk genre and studio leans on what's left.
 
     With enough scored shows the MAL mean is scaled, not just shifted: a harsh critic
@@ -109,29 +195,67 @@ def build_model(scored: list[tuple[int, float, float]], facts: dict[int, dict]) 
     before adopting it). Below SLOPE_MIN_SHOWS it's a plain shift.
     """
     if not scored:
-        return TasteModel(0.0, {}, {}, {})
-    overall = mean(s - c for _, s, c in scored)
-    model = TasteModel(overall, {}, {}, {})
-    if len(scored) >= SLOPE_MIN_SHOWS:
-        xs = [c for _, _, c in scored]
-        ys = [s for _, s, _ in scored]
-        mx, my = mean(xs), mean(ys)
-        spread = sum((x - mx) ** 2 for x in xs)
-        if spread > 0:
-            model.slope = sum((x - mx) * (y - my) for x, y in zip(xs, ys, strict=True)) / spread
-            model.intercept = my - model.slope * mx
-    sums: dict[str, list[float]] = {}
-    studio_sums: dict[str, list[float]] = {}
-    for anime_id, score, community in scored:
-        extra = score - model.base(community)
-        for g in facts.get(anime_id, {}).get("genres", []):
-            sums.setdefault(g, []).append(extra)
-        for s in facts.get(anime_id, {}).get("studios", []):
-            studio_sums.setdefault(s, []).append(extra)
-    model.genre = {g: sum(v) / (len(v) + GENRE_SHRINK) for g, v in sums.items()}
-    model.genre_counts = {g: len(v) for g, v in sums.items()}
-    model.studio = {s: sum(v) / (len(v) + STUDIO_SHRINK) for s, v in studio_sums.items()}
-    return model
+        return TasteModel(0.0, {}, {}, {}, people_weight=shrinkage.people_weight,
+                          shrinkage=shrinkage)  # fmt: skip
+    return _shrunk(_fit(scored, facts), shrinkage)
+
+
+# Recent fit_shrinkage answers. One recompute asks for the same training folds several
+# times (the list, then each experiment's check); the facts are kept here too, so their
+# id can't be reused by other facts while an answer for them is remembered.
+_SHRINKAGE_MEMO: dict[tuple, tuple[dict, Shrinkage]] = {}
+_SHRINKAGE_MEMO_SIZE = 32
+
+
+def fit_shrinkage(scored: list[tuple[int, float, float]], facts: dict[int, dict]) -> Shrinkage:
+    """A medium's own shrinkage, chosen inside the ratings given (five folds by id % 5):
+    the grid choice with the lowest held-out error, if it beats the defaults by
+    OWN_FIT_MARGIN; else the defaults. Under MIN_RESIDUALS ratings, the defaults."""
+    if len(scored) < MIN_RESIDUALS:
+        return DEFAULT_SHRINKAGE
+    key = (id(facts), tuple(scored))
+    known = _SHRINKAGE_MEMO.get(key)
+    if known is not None and known[0] is facts:
+        return known[1]
+    folds = [
+        ([x for x in scored if x[0] % 5 != fold], [x for x in scored if x[0] % 5 == fold])
+        for fold in range(5)
+    ]
+    fits = [
+        (_fit(train, facts), [(mine, crowd, facts.get(key, {})) for key, mine, crowd in test])
+        for train, test in folds
+        if train and test
+    ]
+
+    def error(shrinkage: Shrinkage) -> float:
+        total = 0.0
+        for fit, test in fits:
+            model = _shrunk(fit, shrinkage)
+            for mine, crowd, f in test:
+                total += abs(mine - model.predict(crowd, f.get("genres", []), f.get("studios", [])))
+        return total
+
+    baseline = error(DEFAULT_SHRINKAGE)
+    best, best_error = DEFAULT_SHRINKAGE, baseline * (1 - OWN_FIT_MARGIN)
+    for choice in SHRINKAGE_GRID:
+        if choice == DEFAULT_SHRINKAGE:
+            continue
+        value = error(choice)
+        if value < best_error:
+            best, best_error = choice, value
+    if len(_SHRINKAGE_MEMO) >= _SHRINKAGE_MEMO_SIZE:
+        del _SHRINKAGE_MEMO[next(iter(_SHRINKAGE_MEMO))]
+    _SHRINKAGE_MEMO[key] = (facts, best)
+    return best
+
+
+def usual_model(
+    scored: list[tuple[int, float, float]], facts: dict[int, dict], medium: str
+) -> TasteModel:
+    """Usual for one medium: anime with the defaults, films, TV, and books with their own
+    shrinkage fitted to the ratings given."""
+    shrinkage = fit_shrinkage(scored, facts) if medium in OWN_FIT_MEDIA else DEFAULT_SHRINKAGE
+    return build_model(scored, facts, shrinkage)
 
 
 def whole_score(predicted: float) -> int:
@@ -197,7 +321,7 @@ def _because(
 
 
 def holdout_residuals(
-    scored: list[tuple[int, float, float]], facts: dict[int, dict]
+    scored: list[tuple[int, float, float]], facts: dict[int, dict], medium: str = "anime"
 ) -> list[float]:
     """How far my real scores landed from predictions made without them (5 folds).
 
@@ -209,7 +333,7 @@ def holdout_residuals(
     residuals = []
     for fold in range(5):
         train = [x for x in scored if x[0] % 5 != fold]
-        model = build_model(train, facts)
+        model = usual_model(train, facts, medium)
         for anime_id, score, community in scored:
             if anime_id % 5 == fold:
                 f = facts.get(anime_id, {})

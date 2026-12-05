@@ -250,3 +250,11 @@ def test_a_list_another_process_saved_meanwhile_stays_the_latest(conn, anime_wor
     assert latest == '{"example": 1}'
     assert any("kept the newer anime list" in m for m in messages)
     assert conn.execute("SELECT 1 FROM rec_runs WHERE kind = 'music_discover'").fetchone()
+
+
+def test_a_connection_test_with_an_unreadable_store_says_so(conn):
+    """It reported "Test failed (SecretStoreError)." instead of the store's own words."""
+    store = SecretStore(backend=BrokenKeyring())
+    ok, message = runner.check_connection(conn, "me", "mal", store=store)
+    assert not ok
+    assert message.startswith("MyAnimeList: Couldn't read the credential store")

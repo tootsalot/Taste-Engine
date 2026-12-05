@@ -946,3 +946,81 @@ def fetch_book_now(
     except Exception as exc:
         run.finish("failed", client.redact(f"{type(exc).__name__}: {exc}"))
         raise
+
+
+# The details query, plus the book's similar books: More like this for one book.
+SIMILAR = BOOKS.replace("    cached_tags\n", "    cached_tags\n    cached_similar_book_ids\n", 1)
+
+
+def fetch_similar_now(
+    conn: sqlite3.Connection,
+    client: HttpClient,
+    access_token: str,
+    book_id: int,
+    *,
+    now: datetime | None = None,
+) -> None:
+    """One book's details and similar books, asked for by More like this, then details for
+    those similar books not looked up yet (one more query, at most SIMILAR_KEPT books). The
+    same rows as the suggestions' details, so nothing is asked twice. A failure raises
+    ApiError and records nothing for the books it didn't reach."""
+    client_for(client)
+    client.max_retries = min(client.max_retries, 1)
+    stamp = (now or datetime.now(timezone.utc)).strftime(TIMESTAMP_FORMAT)
+    run = SyncRun(conn, SOURCE, "enrich")
+    try:
+        status, data = query(client, access_token, SIMILAR, {"ids": [book_id]})
+        books = data["data"].get("books")
+        book = (
+            next((b for b in books if isinstance(b, dict) and _int(b.get("id")) == book_id), None)
+            if isinstance(books, list)
+            else None
+        )
+        similar = similar_ids(book.get("cached_similar_book_ids")) if book else []
+        with transaction(conn):
+            raw_id = store_page(
+                conn,
+                sync_run_id=run.run_id,
+                source=SOURCE,
+                endpoint="graphql:Similar",
+                params={"ids": [book_id]},
+                page_number=1,
+                http_status=status,
+                payload=data,
+            )
+            if book is not None:
+                save_book(conn, book, raw_id, stamp)
+                conn.execute(
+                    "UPDATE stg_hardcover_books SET similar_json = ? WHERE book_id = ?",
+                    (json.dumps(similar), book_id),
+                )
+            else:  # removed or merged: noted, as in the details lookup
+                conn.execute(
+                    "INSERT INTO stg_hardcover_books (book_id, title, updated_at, details_at, "
+                    "unavailable_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (book_id) DO UPDATE "
+                    "SET details_at = excluded.details_at, "
+                    "unavailable_at = excluded.unavailable_at",
+                    (book_id, f"Hardcover book {book_id}", stamp, stamp, stamp),
+                )
+            run.pages_fetched += 1
+            run.save()
+        if similar:
+            marks = ", ".join("?" for _ in similar)
+            known = {
+                r[0]
+                for r in conn.execute(
+                    f"SELECT book_id FROM stg_hardcover_books WHERE book_id IN ({marks}) "
+                    "AND details_at IS NOT NULL",
+                    similar,
+                )
+            }
+            todo = [i for i in similar if i not in known]
+            if todo:
+                _details_batch(conn, client, access_token, run, todo, stamp, 2)
+        run.finish("success")
+    except ApiError as exc:
+        run.finish("failed", str(exc))
+        raise
+    except Exception as exc:
+        run.finish("failed", client.redact(f"{type(exc).__name__}: {exc}"))
+        raise

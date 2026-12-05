@@ -280,8 +280,9 @@ def test_two_threads_writing_both_finish(tmp_path):
         thread.join()
     assert errors == []
     check = db.connect(path, setup=False)
-    rows = check.execute(  # the setup's own "card offered" markers aren't the threads' rows
-        "SELECT COUNT(*) FROM app_state WHERE state_key NOT LIKE 'dashboard_card_%'"
+    rows = check.execute(  # the setup's own markers aren't the threads' rows
+        "SELECT COUNT(*) FROM app_state WHERE state_key NOT LIKE 'dashboard_card_%' "
+        "AND state_key != 'rec_models_auto'"
     ).fetchone()[0]
     assert rows == 400
     check.close()
@@ -415,3 +416,11 @@ def test_opening_an_existing_database_never_creates_a_missing_one(tmp_path):
     again = db.connect(gone, setup=False)
     assert again.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     again.close()
+
+
+def test_unix_times_convert_without_asking_the_os():
+    """datetime.fromtimestamp raises OSError on Windows past the year 3000, and a play's
+    time is allowed up to 9999 (the last time the text format holds)."""
+    assert db.unix_to_utc(253402300799) == "9999-12-31 23:59:59"
+    assert db.unix_to_utc(32535215999 + 1) == "3001-01-01 00:00:00"
+    assert db.from_unix(1_700_000_000).tzinfo is not None

@@ -50,7 +50,7 @@ def test_dialog_uses_shared_descriptions_plain_accuracy_and_one_choice(qtbot):
     assert all(
         widget.textFormat() == Qt.TextFormat.PlainText for widget in dialog.findChildren(QLabel)
     )
-    assert dialog.choices["usual"].isChecked()
+    assert dialog.choices["auto"].isChecked()  # the default, which picks per list
     dialog.choices["blend"].setChecked(True)
     assert [name for name, radio in dialog.choices.items() if radio.isChecked()] == ["blend"]
     assert dialog.choice() is None
@@ -59,7 +59,7 @@ def test_dialog_uses_shared_descriptions_plain_accuracy_and_one_choice(qtbot):
     assert dialog.choice() == "blend"
 
 
-@pytest.mark.parametrize("selected", ("usual", "details", "similar", "blend"))
+@pytest.mark.parametrize("selected", ("auto", "usual", "details", "similar", "blend"))
 def test_dialog_keeps_the_current_shared_choice_and_decide_later_returns_none(qtbot, selected):
     dialog = ModelChoiceDialog(checks(), selected=selected)
     qtbot.addWidget(dialog)

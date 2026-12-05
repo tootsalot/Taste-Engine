@@ -245,6 +245,9 @@ def fetch(
     store = store or SecretStore()
     factory = client_factory or runner._default_client
     # The sheet says so quietly; nothing was recorded, so a later open asks again.
-    with contextlib.suppress(ConfigError, ApiError, SecretStoreError):
-        _FETCH[medium](conn, profile_id, key, store, factory, now)
+    with (
+        runner.closing_clients(factory) as make,
+        contextlib.suppress(ConfigError, ApiError, SecretStoreError),
+    ):
+        _FETCH[medium](conn, profile_id, key, store, make, now)
     return cached(conn, medium, key, now)

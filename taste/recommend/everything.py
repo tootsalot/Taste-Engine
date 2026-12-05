@@ -326,9 +326,9 @@ def _order(rec: Rec) -> tuple:
     )
 
 
-def balance(picks: list[Rec], mode: str, prefix: tuple[Rec, ...] = ()) -> list[Rec]:
+def balance(picks: list[Rec], mode: str, prefix: tuple[Rec, ...] = (), order=None) -> list[Rec]:
     """Count the separate surprise card in the first ten; Best first opts out."""
-    remaining = sorted(picks, key=_order)
+    remaining = sorted(picks, key=order or _order)
     result = list(prefix)
     cycle = list(dict.fromkeys(rec.kind for rec in remaining))
     cursor = (
@@ -367,15 +367,16 @@ def balance(picks: list[Rec], mode: str, prefix: tuple[Rec, ...] = ()) -> list[R
     return result
 
 
-def _surprise(picks: list[Rec], baselines: dict) -> Rec | None:
+def _surprise(picks: list[Rec], counts: dict[str, int], order=None) -> Rec | None:
     """Best supported pick in the least-rated available medium, with ranking ties.
 
     Keep it separate only when another pick remains in the regular list.
     """
     if len(picks) < 2:
         return None
-    rec = min(picks, key=lambda r: (baselines[r.kind]["count"], *_order(r)))
-    count = baselines[rec.kind]["count"]
+    order = order or _order
+    rec = min(picks, key=lambda r: (counts[r.kind], *order(r)))
+    count = counts[rec.kind]
     noun = "rating" if count == 1 else "ratings"
     reason = (
         f"Among these picks, you have rated {themes.LABELS[rec.kind]} least "
@@ -406,7 +407,7 @@ def _join(words: list[str]) -> str:
 
 
 def everything_recommendations(
-    conn: sqlite3.Connection, saved: dict[str, tuple[list, dict]]
+    conn: sqlite3.Connection, saved: dict[str, tuple[list, dict]], *, full_pool: bool = False
 ) -> tuple[list, dict]:
     """Cross-media picks from whole eligible pools, preserving their native scores."""
     pools = {kind: saved.get(kind, ([], {}))[0] for kind in POOLS}
@@ -470,23 +471,9 @@ def everything_recommendations(
                 )
             )
     ranked.sort(key=_order)
-    count = settings.get(conn, "rec_count")
-    outside = _surprise(ranked, index.baselines)
-    # Balancing takes each medium's picks in ranked order, so only a medium's top `count`
-    # can reach the list. Trimming first keeps balancing fast on whole pools.
-    taken, regular = Counter(), []
     for rec in ranked:
-        if (outside is None or rec.item_key != outside.item_key) and taken[rec.kind] < count:
-            taken[rec.kind] += 1
-            regular.append(rec)
+        rec.facts["medium_ratings"] = index.baselines[rec.kind]["count"]
     mode = settings.get(conn, "mix_balance")
-    ordered = balance(regular, mode, (outside,) if outside else ())[:count]
-    for rank, rec in enumerate(sorted(ordered, key=_order), 1):
-        label = _match_label(rank, len(ordered))
-        rec.facts["match_label"] = label
-        rec.facts["usual_comparison"] = (
-            f"{label} · {_versus_usual(rec.facts['relative_score'], rec.kind)}"
-        )
     metrics = {
         "cross_media": 1,
         "experimental": True,
@@ -495,4 +482,43 @@ def everything_recommendations(
         "balance": mode,
         "max_seeds": MAX_SEEDS,
     }
-    return ordered, metrics
+    if full_pool:
+        return ranked, metrics
+    return arrange(ranked, settings.get(conn, "rec_count"), mode), metrics
+
+
+def arrange(
+    ranked: list[Rec], count: int, mode: str, surprise: bool = True, order=_order
+) -> list[Rec]:
+    """The cards Across media shows: a surprise card (unless turned off), then each
+    medium's best picks balanced by `mode`, labeled by thirds of cross support.
+
+    `ranked` is the pool best first by `order`; For You's tuning passes its own order."""
+    ranked = sorted(ranked, key=order)
+    counts = {rec.kind: rec.facts.get("medium_ratings", 0) for rec in ranked}
+    outside = _surprise(ranked, counts, order) if surprise else None
+    # Balancing takes each medium's picks in ranked order, so only a medium's top `count`
+    # can reach the list. Trimming first keeps balancing fast on whole pools.
+    taken, regular = Counter(), []
+    for rec in ranked:
+        if (outside is None or rec.item_key != outside.item_key) and taken[rec.kind] < count:
+            taken[rec.kind] += 1
+            regular.append(rec)
+    ordered = balance(regular, mode, (outside,) if outside else (), order)[:count]
+    result = []
+    for rank, rec in enumerate(sorted(ordered, key=_order), 1):
+        label = _match_label(rank, len(ordered))
+        result.append(
+            replace(
+                rec,
+                facts={
+                    **rec.facts,
+                    "match_label": label,
+                    "usual_comparison": (
+                        f"{label} · {_versus_usual(rec.facts['relative_score'], rec.kind)}"
+                    ),
+                },
+            )
+        )
+    by_key = {rec.item_key: rec for rec in result}
+    return [by_key[rec.item_key] for rec in ordered]

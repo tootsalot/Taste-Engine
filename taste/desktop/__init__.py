@@ -352,7 +352,11 @@ def main(argv: list[str] | None = None) -> int:
     app.setApplicationName("Taste Engine")
     app.setApplicationVersion(__version__)
     if "--smoke-test" in argv[1:]:
-        return smoke_test(app, argv[argv.index("--smoke-test") + 1])
+        at = argv.index("--smoke-test") + 1
+        if at >= len(argv):
+            print("--smoke-test needs the path of the report to write.", file=sys.stderr)
+            return 1
+        return smoke_test(app, argv[at])
     name = instance_name()
     if notify_running_instance(name):
         return 0

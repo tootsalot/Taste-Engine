@@ -38,6 +38,28 @@ def _default_client(secrets: list[str]) -> HttpClient:
     return HttpClient(secrets=secrets)
 
 
+@contextmanager
+def closing_clients(factory: ClientFactory) -> Iterator[ClientFactory]:
+    """A factory that makes clients like `factory` and closes each one when the block
+    ends. A sync, a connection test or a recommendations refresh used to leave every
+    client's session (and its sockets) open until the garbage collector found it."""
+    made: list[Any] = []
+
+    def make(secrets: list[str]) -> HttpClient:
+        client = factory(secrets)
+        made.append(client)
+        return client
+
+    try:
+        yield make
+    finally:
+        for client in made:
+            close = getattr(client, "close", None)
+            if close is not None:
+                with contextlib.suppress(Exception):
+                    close()
+
+
 Result = TypeVar("Result")
 
 
@@ -255,40 +277,41 @@ def _sync_one(
 ) -> bool:
     """Sync one source. A missing key, a failed sign-in refresh, or a credential store
     that can't be read gives a line and False instead of stopping the others."""
-    try:
-        if name == "hardcover":
-            tokens = hardcover_tokens(profile_id, store, client_factory, sync_kwargs.get("now"))
-            client = client_factory([tokens.access, tokens.refresh])
-            return hardcover.sync(conn, client, tokens.access, out).status == "success"
-        if name == "tmdb":
-            cfg = credentials.tmdb(conn, profile_id, store)
-            if not cfg.user_token or not cfg.account_id:
-                raise ConfigError("connect your TMDB account on the Settings page first.")
-            client = client_factory([cfg.read_token, cfg.user_token])
-            return tmdb.sync(conn, client, cfg, out=out, quick=quick).status == "success"
-        if name == "mal":
-            cfg = credentials.mal(conn, profile_id, store)
-            client = client_factory([cfg.client_id])
-            return mal.sync(conn, client, cfg, out=out).status == "success"
-        cfg = credentials.lastfm(conn, profile_id, store)
-        client = client_factory([cfg.api_key])
-        ok = lastfm.sync(conn, client, cfg, out=out, **sync_kwargs).status == "success"
-        if ok and not quick:
-            # Lengths for "about how many hours": the recaps still open first,
-            # then all time until enough plays have one.
-            clock = sync_kwargs.get("now")
-            now = datetime.fromtimestamp(clock(), timezone.utc) if clock else None
-            enrich.fetch_track_lengths(
-                conn, client, cfg, activity.length_spans(conn, now), out, now=now
-            )
-        return ok
-    except ConfigError as exc:
-        out(f"{SOURCE_LABELS[name]}: {exc}")
-    except ApiError as exc:  # only Hardcover's sign-in refresh gets here
-        out(f"{SOURCE_LABELS[name]}: {exc}")
-    except SecretStoreError as exc:  # the credential store failed: the others still run
-        out(f"{SOURCE_LABELS[name]}: {exc}")
-    return False
+    with closing_clients(client_factory) as client_factory:
+        try:
+            if name == "hardcover":
+                tokens = hardcover_tokens(profile_id, store, client_factory, sync_kwargs.get("now"))
+                client = client_factory([tokens.access, tokens.refresh])
+                return hardcover.sync(conn, client, tokens.access, out).status == "success"
+            if name == "tmdb":
+                cfg = credentials.tmdb(conn, profile_id, store)
+                if not cfg.user_token or not cfg.account_id:
+                    raise ConfigError("connect your TMDB account on the Settings page first.")
+                client = client_factory([cfg.read_token, cfg.user_token])
+                return tmdb.sync(conn, client, cfg, out=out, quick=quick).status == "success"
+            if name == "mal":
+                cfg = credentials.mal(conn, profile_id, store)
+                client = client_factory([cfg.client_id])
+                return mal.sync(conn, client, cfg, out=out).status == "success"
+            cfg = credentials.lastfm(conn, profile_id, store)
+            client = client_factory([cfg.api_key])
+            ok = lastfm.sync(conn, client, cfg, out=out, **sync_kwargs).status == "success"
+            if ok and not quick:
+                # Lengths for "about how many hours": the recaps still open first,
+                # then all time until enough plays have one.
+                clock = sync_kwargs.get("now")
+                now = datetime.fromtimestamp(clock(), timezone.utc) if clock else None
+                enrich.fetch_track_lengths(
+                    conn, client, cfg, activity.length_spans(conn, now), out, now=now
+                )
+            return ok
+        except ConfigError as exc:
+            out(f"{SOURCE_LABELS[name]}: {exc}")
+        except ApiError as exc:  # only Hardcover's sign-in refresh gets here
+            out(f"{SOURCE_LABELS[name]}: {exc}")
+        except SecretStoreError as exc:  # the credential store failed: the others still run
+            out(f"{SOURCE_LABELS[name]}: {exc}")
+        return False
 
 
 def _connected(check: Callable[[str, SecretStore], bool], profile_id: str, store) -> bool:
@@ -309,49 +332,50 @@ def check_connection(
     client_factory: ClientFactory = _default_client,
 ) -> tuple[bool, str]:
     """Make one cheap API call to check the key and username. Returns (ok, message)."""
-    store = store or SecretStore()
-    label = SOURCE_LABELS[source]
-    try:
-        if source == "hardcover":
-            tokens = hardcover_tokens(profile_id, store, client_factory)
-            client = client_factory([tokens.access, tokens.refresh])
-            client.max_retries = 1
-            name = hardcover.me(client, tokens.access)[1]
-            return True, f"{label}: connected as {name}." if name else f"{label}: connected."
-        if source == "tmdb":
-            cfg = credentials.tmdb(conn, profile_id, store)
-            client = client_factory([cfg.read_token])
-            client.max_retries = 1
-            tmdb.check_token(client, cfg.read_token)
-            account = " Your account is connected." if cfg.user_token else ""
-            return True, f"{label}: the read access token works.{account}"
-        if source == "mal":
-            cfg = credentials.mal(conn, profile_id, store)
-            client = client_factory([cfg.client_id])
-            client.max_retries = 1
-            client.get_json(
-                f"{mal.API_BASE}/users/{quote(cfg.username, safe='')}/animelist",
-                params={"limit": 1},
-                headers={"X-MAL-CLIENT-ID": cfg.client_id},
-                checker=mal.check_response,
-            )
-        else:
-            cfg = credentials.lastfm(conn, profile_id, store)
-            client = client_factory([cfg.api_key])
-            client.max_retries = 1
-            client.get_json(
-                lastfm.API_URL,
-                params={
-                    "method": "user.getinfo",
-                    "user": cfg.username,
-                    "api_key": cfg.api_key,
-                    "format": "json",
-                },
-                checker=lastfm.check_error,
-            )
-    except (ConfigError, ApiError) as exc:
-        return False, f"{label}: {exc}"
-    return True, f"{label}: connected as {cfg.username}."
+    with closing_clients(client_factory) as client_factory:
+        store = store or SecretStore()
+        label = SOURCE_LABELS[source]
+        try:
+            if source == "hardcover":
+                tokens = hardcover_tokens(profile_id, store, client_factory)
+                client = client_factory([tokens.access, tokens.refresh])
+                client.max_retries = 1
+                name = hardcover.me(client, tokens.access)[1]
+                return True, f"{label}: connected as {name}." if name else f"{label}: connected."
+            if source == "tmdb":
+                cfg = credentials.tmdb(conn, profile_id, store)
+                client = client_factory([cfg.read_token])
+                client.max_retries = 1
+                tmdb.check_token(client, cfg.read_token)
+                account = " Your account is connected." if cfg.user_token else ""
+                return True, f"{label}: the read access token works.{account}"
+            if source == "mal":
+                cfg = credentials.mal(conn, profile_id, store)
+                client = client_factory([cfg.client_id])
+                client.max_retries = 1
+                client.get_json(
+                    f"{mal.API_BASE}/users/{quote(cfg.username, safe='')}/animelist",
+                    params={"limit": 1},
+                    headers={"X-MAL-CLIENT-ID": cfg.client_id},
+                    checker=mal.check_response,
+                )
+            else:
+                cfg = credentials.lastfm(conn, profile_id, store)
+                client = client_factory([cfg.api_key])
+                client.max_retries = 1
+                client.get_json(
+                    lastfm.API_URL,
+                    params={
+                        "method": "user.getinfo",
+                        "user": cfg.username,
+                        "api_key": cfg.api_key,
+                        "format": "json",
+                    },
+                    checker=lastfm.check_error,
+                )
+        except (ConfigError, ApiError, SecretStoreError) as exc:
+            return False, f"{label}: {exc}"
+        return True, f"{label}: connected as {cfg.username}."
 
 
 @_patient
@@ -372,6 +396,30 @@ def refresh_recommendations(
     The anime list is saved as soon as the MAL part is done, so it can be shown
     while Last.fm is still fetching. `on_update` is called after each save.
     """
+    with closing_clients(client_factory) as make:
+        return _refresh_recommendations(
+            conn,
+            profile_id,
+            store=store,
+            out=out,
+            client_factory=make,
+            fetch=fetch,
+            now=now,
+            on_update=on_update,
+        )
+
+
+def _refresh_recommendations(
+    conn: sqlite3.Connection,
+    profile_id: str,
+    *,
+    store: SecretStore | None,
+    out: Callable[[str], None],
+    client_factory: ClientFactory,
+    fetch: bool,
+    now: datetime | None,
+    on_update: Callable[[], None] | None,
+) -> dict[str, int]:
 
     pool_cache = {}
 
@@ -463,6 +511,14 @@ def refresh_recommendations(
         except (ConfigError, ApiError, SecretStoreError) as exc:
             out(f"Recommendations: skipping Hardcover ({exc}).")
     counts = compute(*pending)
+    if fetch and lastfm_cfg is not None:
+        # Tags for the best suggested artists, so their fit to my tags counts (30 days).
+        pool, _, _ = recommend.latest_pool(conn, "music_discover")
+        names = [r.title for r in pool[: enrich.TAGGED_SUGGESTIONS]]
+        if names and enrich.fetch_artist_tags(
+            conn, client_factory([lastfm_cfg.api_key]), lastfm_cfg, names, now
+        ):
+            counts = compute("music")
     if lastfm_cfg is not None:
         # Covers for suggested artists I've never played, then recompute so they show.
         discover, _, _ = recommend.latest(conn, "music_discover")
@@ -590,7 +646,8 @@ def hardcover_tokens(
         with _file_lock(hardcover_lock_path(profile_id, store)):
             tokens = credentials.hardcover(profile_id, store)  # another process may have
             if tokens.due(now):
-                client = client_factory([tokens.access, tokens.refresh])
-                tokens = hardcover_auth.refresh(client, tokens.refresh, now)
+                with closing_clients(client_factory) as make:
+                    client = make([tokens.access, tokens.refresh])
+                    tokens = hardcover_auth.refresh(client, tokens.refresh, now)
                 credentials.save_hardcover(profile_id, store, tokens)
     return tokens

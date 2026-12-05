@@ -262,3 +262,17 @@ def test_a_hardcover_sign_in_for_a_deleted_profile_saves_nothing(window, qtbot, 
     qtbot.wait(100)
     assert saved == []
     assert not window.dashboard.is_syncing()
+
+
+def test_switching_profiles_mid_sign_in_gives_the_new_profile_its_connect_button_back(
+    window, qtbot
+):
+    """The switch stopped the sign-in, but its end skipped the refresh: Connect stayed off."""
+    from taste import profiles
+
+    profiles.create("beta", "Beta")
+    card = window.settings.sources
+    worker = card.connect_hardcover(browser=lambda url: window.reload_profiles(select="beta"))
+    qtbot.waitUntil(worker.isFinished, timeout=15000)
+    qtbot.waitUntil(lambda: card.rows["hardcover"].connect.isEnabled(), timeout=5000)
+    assert window.current_profile() == "beta" and card.sign_in is None

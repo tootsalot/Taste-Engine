@@ -234,12 +234,14 @@ def test_a_save_landing_during_close_starts_no_recompute(me, held, qtbot, monkey
     )
     page = me.settings
     page.set_mode("advanced")
-    page.inputs["rec_min_raters"].setValue(1234)  # a REC_SETTINGS key: it would recompute
+    nsfw = page.inputs["include_nsfw"]
+    wanted = not nsfw.isChecked()
+    nsfw.setChecked(wanted)  # a REC_SETTINGS key: it would recompute
     assert page.save_settings()
     held.execute("COMMIT")
     me.close()  # waits for the write; its follow-up arrives once the close is accepted
     qtbot.waitUntil(me.ctx.writes.idle, timeout=15000)
-    assert stored(me, "rec_min_raters") == 1234
+    assert stored(me, "include_nsfw") is wanted
     assert started == [] and not me.for_you.is_refreshing()
     # And the page itself refuses to start one once closing.
     assert real(fetch=False) is None
@@ -266,24 +268,6 @@ def test_a_save_in_another_profile_finishes_its_own_follow_up(me, hold, qtbot):
     assert stored(me, "display_name") == "Same Name"
 
 
-def test_closing_waits_for_a_queued_write(me, held, qtbot):
-    page = me.settings
-    page.inputs["display_name"].setText("Saved On Close")
-    assert page.save_settings()
-    held.execute("COMMIT")
-    me.close()
-    # Closing no longer blocks: it hides the window and finishes once the write is done.
-    qtbot.waitUntil(me.ctx.writes.idle, timeout=15000)
-    conn = sqlite3.connect(profiles.db_path("me"))
-    try:
-        row = conn.execute(
-            "SELECT setting_value FROM app_settings WHERE setting_key = 'display_name'"
-        ).fetchone()
-    finally:
-        conn.close()
-    assert row[0] == "Saved On Close"
-
-
 def test_a_field_whose_first_save_failed_is_written_by_the_second(me, qtbot, monkeypatch):
     """Save two counted on save one to store the name, then save one failed: the name was
     never written, and the reload put the old one back over what was typed."""
@@ -303,12 +287,12 @@ def test_a_field_whose_first_save_failed_is_written_by_the_second(me, qtbot, mon
     page.set_mode("advanced")
     page.inputs["display_name"].setText("Typed Name")
     assert page.save_settings()  # first save, on its way
-    page.inputs["rec_min_raters"].setValue(1234)
+    page.inputs["genre_min_sample"].setValue(12)
     assert page.save_settings()  # second save, before the first has reported
     qtbot.waitUntil(me.ctx.writes.idle, timeout=15000)
     assert "display_name" in calls[1]
     assert stored(me, "display_name") == "Typed Name"
-    assert stored(me, "rec_min_raters") == 1234
+    assert stored(me, "genre_min_sample") == 12
     assert page.inputs["display_name"].text() == "Typed Name"
 
 

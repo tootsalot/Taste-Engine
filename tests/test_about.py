@@ -288,3 +288,8 @@ def test_the_older_database_gets_the_new_columns(tmp_path):
     columns = {r[1] for r in conn.execute("PRAGMA table_info(stg_lastfm_track_info)")}
     assert {"wiki", "wiki_checked_at"} <= columns
     conn.close()
+
+
+def test_a_tracks_sheet_says_it_is_a_track(world):
+    card = sheet(world.conn, "track", track_id(world.conn, "signal"))
+    assert card.medium == "track"  # it said "artist"; both are drawn in music's color

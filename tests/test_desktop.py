@@ -357,7 +357,8 @@ def test_settings_open_in_simple_mode_with_descriptions(window):
     # Groups with nothing simple in them fold away, headings included.
     assert page.heading_widgets["Reports"].isHidden()
     assert not page.heading_widgets["Profile"].isHidden()
-    advanced = len(settings.SETTINGS) - len(SIMPLE_SETTINGS)
+    # Recommendations' settings are on For You's Tune panel, not in this form (5.1).
+    advanced = sum(setting.advanced for setting in FORM_SETTINGS)
     assert page.hidden_note.text() == f"{advanced} more settings in Advanced."
 
 
@@ -377,14 +378,14 @@ def test_saving_in_simple_mode_keeps_the_hidden_settings(window):
     window.new_profile(("me", "Me"))
     page = window.settings
     page.set_mode("advanced")
-    page.inputs["rec_min_raters"].setValue(1234)
+    page.inputs["genre_min_sample"].setValue(12)
     assert page.save_settings()
     page.set_mode("simple")
     page.inputs["display_name"].setText("Me Again")
     assert page.save_settings()
     wait_for_writes(window.ctx)
     conn = window.ctx.connect("me")
-    assert settings.get(conn, "rec_min_raters") == 1234
+    assert settings.get(conn, "genre_min_sample") == 12
     assert settings.get(conn, "display_name") == "Me Again"
     conn.close()
 

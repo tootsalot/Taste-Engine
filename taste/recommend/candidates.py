@@ -1,4 +1,4 @@
-"""Experimental rating fits, with all learning restricted to the supplied training rows.
+"""The other rating fits (More details, Similar titles, Blend), learning only from training rows.
 
 Details and Similar correct the usual crowd line. Blend combines their clamped
 predictions with Usual. Inner folds always use source id % 5, including the
@@ -16,7 +16,7 @@ from dataclasses import dataclass, field, replace
 from datetime import date
 from typing import Any
 
-from taste.recommend.model import MIN_RESIDUALS, TasteModel, build_model
+from taste.recommend.model import MIN_RESIDUALS, TasteModel, build_model, usual_model
 
 Rows = list[tuple[int, float, float]]
 Facts = dict[int, dict[str, Any]]
@@ -65,7 +65,7 @@ def _clamp(value: float) -> float:
 
 def fit_usual(train_rows: Rows, facts: Facts, context: Context) -> Callable[[int], float]:
     """Fit the plain crowd line and leans, without optional recommendation signals."""
-    model = build_model(train_rows, facts)
+    model = usual_model(train_rows, facts, context.medium)
 
     def predict(title_id: int) -> float:
         fact = facts.get(title_id, {})

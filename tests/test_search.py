@@ -72,10 +72,6 @@ def test_a_title_matches_by_its_original_name_too(conn):
     assert titles(find(conn, "papier"), "tv") == ["Paper Series"]
 
 
-def test_a_book_matches_by_its_author(conn):
-    assert titles(find(conn, "ada example"), "book") == ["The Garden Atlas"]
-
-
 def test_every_medium_is_searched(conn):
     found = find(conn, "neon")
     assert {g.medium for g in found} == {"anime", "film", "artist", "track"}

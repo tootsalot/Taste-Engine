@@ -32,6 +32,7 @@ from taste.desktop.context import AppContext, profile_guard
 from taste.desktop.details_dialog import open_details
 from taste.desktop.hot_takes import HotTakesCard, open_take
 from taste.desktop.plots import BandChart, BarChart, LeanBar, Sparkline
+from taste.desktop.rec_check import check_card
 from taste.desktop.span_load import SpanLoading
 from taste.desktop.widgets import Card, ClickLabel, Segmented, elided, label, plain_tip
 
@@ -599,8 +600,10 @@ class BooksView(SpanLoading, QWidget):
 
         self.authors_card = chart_card("Most read authors", authors_box, " ")
         grid.addWidget(self.authors_card, 6, 0, 1, 6)
+        self.check_card = check_card("books")
+        grid.addWidget(self.check_card, 7, 0, 1, 6)
 
-        for row, weight in enumerate((0, 0, 4, 2, 2, 0, 2)):
+        for row, weight in enumerate((0, 0, 4, 2, 2, 0, 2, 0)):
             grid.setRowStretch(row, weight)
         for column in range(6):
             grid.setColumnStretch(column, 1)

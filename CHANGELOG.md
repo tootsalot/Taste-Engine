@@ -2,6 +2,52 @@
 
 Each release's notes on GitHub come from its section here.
 
+## [5.0.1]
+
+Recommendations I can tune: a Tune panel on For You reorders and filters each list at once, from what's saved, and every list's model is now its own. Also fixes from an audit of 5.0.0: a profile deleted while the app is open, pictures and connections left open, and a few slow or fragile corners.
+
+Tune
+- A Tune button on For You opens a panel for the list in front: sliders for the crowd or my own taste, well known or lesser known, and older or newer, plus wild cards (off, 1 in 10, or 1 in 5), genres to boost or never show, a lowest crowd score, a longest length (episodes, minutes, or pages), sequels, and my Plan to Watch, watchlist, or Want to Read. Across media gets the same controls and its order of media
+- The cards reorder as a slider moves, with no network and no recompute: each list keeps its whole pool of picks (up to 400). A card a control moved says so ("Moved up because you asked for newer titles"). Each list remembers its controls, and Reset puts them back
+- Wild cards: by default every fifth card is a pick outside the genres I usually lean toward, still with a fair chance I'd give it an 8 or more, marked "Wild card"
+- The recommendation settings moved from Settings into the panel, beside the list they change (the rating model, anime types, minimum raters, vote trust, seed artists, how many cards). Settings' Recommendations tab points there
+
+Models
+- Each rated list (anime, films, TV, books) picks its own model on Auto, the new default: Usual unless another model is clearly better on my own held-out ratings. A list I set to a model by hand keeps it
+- Films, TV and books fit their own genre and creator leans to my ratings instead of borrowing anime's settings
+- Discover music has its own model: similar artists weighted by how much I play each artist (by its square root, so one artist on repeat doesn't decide the list), how recently, and how well their Last.fm tags match what I play. Suggested artists' tags are fetched once and kept for 30 days
+- Learning from Not interested is on by default, gently, and anime and books I dropped without rating count too
+- Giving recent ratings more weight and borrowing themes for TV and books are Auto by default: on only for a list where they predict my held-out ratings better. If I had turned one on, it stays on
+- The rating models, the theme adjustment and Across media are finished, so For You, Behind the score and Across media no longer call them experimental
+
+More like this
+- A pick's panel on For You, and a title's or artist's details sheet, have More like this: the medium's tab shows what MyAnimeList, TMDB, Hardcover or Last.fm links to it, most similar first, with the crowd's score (or Last.fm's match) on each card. What I've rated, finished, played or hidden stays out. Back to For You brings the list back
+- When nothing is saved for that title, the app asks the service once, and not again for 30 days if it has nothing
+
+Reports
+- Each Reports page ends with how well For You predicts me: on ratings it never saw, how often it lands within a point (half a star for books) and how many of my favorites it ranks near the top, beside the crowd score alone. Music checks Discover against the artists I started playing in the last 90 days
+
+Reliability
+- A profile deleted elsewhere while it is open (by the command line, say) no longer stops a page, Settings, a backup, a scheduled sync or the past recaps question with an error. The app moves off it, as it does when it notices any other way
+- A poster shown at two sizes downloads once, not twice. Closing the app cuts off picture downloads still under way, so a stalled one never holds up quitting, and pictures already on disk still show
+- Every connection a sync, a connection test, a token refresh or About makes is closed when it is done, instead of waiting for Python to tidy it up. Requests to one site from several threads keep their spacing
+- Waiting on one profile's key file (when there is no credential store) no longer holds up every other profile's
+- A Unix time past the year 3000 converts instead of failing on Windows
+- The database's views are rebuilt in one step, so another window never reads a half-built set
+- A connection test with an unreadable key file says so instead of failing
+- After switching profiles during a Hardcover sign-in, the new profile's Connect button comes back
+
+Speed
+- Fitting films', TV's and books' own leans reuses its work across a recompute, so a refresh stays within a fraction of a second of before
+- A film or TV title with no overview is read once, not again on every sync, and the number of recommendation lists fetched is counted right
+- Finished shows and episodes for a span of dates are picked out by the database instead of reading every watch
+
+Fixes
+- Deleting backups never follows a backup folder that is a link
+- Deleting a profile waits for a Rev save in progress to finish
+- A book's Hardcover link works when its slug holds a character a link can't, a track's details are a track's, and a MAL entry can't show fewer than zero episodes watched
+- `--smoke-test` with no report path says so instead of failing
+
 ## [5.0.0]
 
 A new look, search across everything I've logged, charts I can click into, backups that go where I choose, and a window that opens, switches pages and syncs without freezing. The same ratings still give the same predicted scores, but hidden seasons and titles recorded under another source now drop out of the lists.

@@ -29,6 +29,9 @@ class AppContext:
     # What a page refresh does when the profile's file is gone (see profile_guard). The
     # main window sets it; without it the ProfileError goes on up.
     on_profile_gone: Callable[[str | None], None] | None = None
+    # More like this from a details sheet: (medium, key, title). The main window sets it to
+    # show the results in For You; without it the sheets don't offer it.
+    on_more_like: Callable[[str, str, str], None] | None = None
 
     def now(self) -> datetime:
         return self.clock() if self.clock is not None else datetime.now(timezone.utc)

@@ -46,12 +46,23 @@ STORED_NAMES = KEY_NAMES + ACCOUNT_NAMES
 
 # Key file changes read the whole file, change one name, and write it back. Two at once
 # (a token refresh on a sync thread, a save on the UI thread) would each write back
-# the other's old value, so each change holds this lock from the read to the write.
-# The CLI next to the app is another process, so the lock is also taken on a lock file
-# beside the key file (`_locked`).
-_FILE_LOCK = threading.RLock()
-_HELD: dict[Path, list[Any]] = {}  # lock file -> [open handle, depth], under _FILE_LOCK
+# the other's old value, so each change holds its profile's lock from the read to the
+# write. The CLI next to the app is another process, so the lock is also taken on a lock
+# file beside the key file (`_locked`). One lock per lock file: a single lock for every
+# profile made a wait on one profile's file (up to LOCK_WAIT_SECONDS) stall all the others.
+_LOCKS_GUARD = threading.Lock()  # only while looking up or adding an entry below
+_LOCKS: dict[Path, _HeldLock] = {}
 LOCK_WAIT_SECONDS = 30.0  # how long a change waits for another process to finish its own
+
+
+class _HeldLock:
+    """One lock file: the threads in this process take turns on `lock`, and whichever
+    holds it keeps the OS lock on the file (`handle`) while `depth` is above zero."""
+
+    def __init__(self) -> None:
+        self.lock = threading.RLock()
+        self.handle: Any = None
+        self.depth = 0
 
 
 class SecretStoreError(RuntimeError):
@@ -181,9 +192,10 @@ class SecretStore:
         """Hold the key file for one read, or one read-change-write, against other threads
         and other processes. Taken again by the same thread, it just counts."""
         path = self._lock_file(profile_id)
-        with _FILE_LOCK:
-            held = _HELD.get(path)
-            if held is None:
+        with _LOCKS_GUARD:
+            held = _LOCKS.setdefault(path, _HeldLock())
+        with held.lock:
+            if held.depth == 0:
                 self.root.mkdir(parents=True, exist_ok=True)
                 handle = open(path, "a+b")  # noqa: SIM115 (closed in the finally below)
                 try:
@@ -191,18 +203,18 @@ class SecretStore:
                 except BaseException:
                     handle.close()
                     raise
-                held = _HELD[path] = [handle, 0]
-            held[1] += 1
+                held.handle = handle
+            held.depth += 1
             try:
                 yield
             finally:
-                held[1] -= 1
-                if held[1] == 0:
-                    del _HELD[path]
+                held.depth -= 1
+                if held.depth == 0:
+                    handle, held.handle = held.handle, None
                     try:
-                        _unlock_handle(held[0])
+                        _unlock_handle(handle)
                     finally:
-                        held[0].close()
+                        handle.close()
 
     def _read_file(self, profile_id: str) -> dict[str, str]:
         path = self._file(profile_id)

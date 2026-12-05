@@ -68,7 +68,11 @@ from taste.desktop.workers import BackupWorker, CallWorker
 from taste.settings import SettingError
 
 CACHE_SIZES = ((100, "100 MB"), (300, "300 MB"), (1000, "1 GB"))
-FORM_SETTINGS = [f for f in settings.SETTINGS if f.group in settings.FORM_GROUPS]
+# Recommendations moved to For You's Tune panel (5.1): its section is one card saying so.
+MOVED_GROUP = "Recommendations"
+FORM_SETTINGS = [
+    f for f in settings.SETTINGS if f.group in settings.FORM_GROUPS and f.group != MOVED_GROUP
+]
 TMDB_LOGO_HEIGHT = 14  # the app's own logo is 30 px in the top bar
 SAVED_TEXT = "Settings saved."
 SAVED_MS = 6000  # how long it stays beside the Save button
@@ -135,6 +139,7 @@ class SettingsPage(QWidget):
     backup_now = Signal()  # Back up now was clicked (the main window runs it)
     profile_deleted = Signal(str)
     settings_saved = Signal(list)  # keys that changed
+    open_tuning = Signal()  # the Recommendations card's button: For You's Tune panel
 
     def __init__(self, ctx: AppContext) -> None:
         super().__init__()
@@ -222,6 +227,9 @@ class SettingsPage(QWidget):
         self.form_cards: list[FormCard] = []  # the registry's cards
         self.tile_cards: list[FormCard] = []  # every card of tiles, those too
         for group in settings.FORM_GROUPS:
+            if group == MOVED_GROUP:
+                self._add_section(section_key(group), [self._moved_card()])
+                continue
             fields = [f for f in FORM_SETTINGS if f.group == group]
             if not fields:
                 continue
@@ -294,6 +302,23 @@ class SettingsPage(QWidget):
         """A card of tiles; `arrange` gives every one the same number of columns."""
         card = FormCard(title, rows)
         self.tile_cards.append(card)
+        return card
+
+    def _moved_card(self) -> Card:
+        card = Card()
+        card.body.addWidget(card_title("Recommendations"))
+        card.body.addWidget(
+            label(
+                "Recommendation settings are on the For You page now, under Tune, beside "
+                "the sliders and filters for each list.",
+                role="muted",
+                wrap=True,
+            )
+        )
+        button = QPushButton("Open Tune on For You")
+        button.clicked.connect(self.open_tuning)
+        card.body.addWidget(button, 0, Qt.AlignmentFlag.AlignLeft)
+        self.moved_button = button
         return card
 
     def _display_card(self) -> Card:
@@ -487,8 +512,8 @@ class SettingsPage(QWidget):
     def section_has_content(self, key: str) -> bool:
         """Whether the current mode leaves anything in a section."""
         group = next((g for g in settings.FORM_GROUPS if section_key(g) == key), None)
-        if group is None:
-            return True  # Sources, Display, Hidden picks, Backups, About
+        if group is None or group == MOVED_GROUP:
+            return True  # Sources, Display, Hidden picks, Backups, About, Recommendations
         return any(
             not f.advanced or self.mode == "advanced" for f in FORM_SETTINGS if f.group == group
         )
@@ -621,8 +646,10 @@ class SettingsPage(QWidget):
         self.hidden_picks.set_profile(profile_id)
         self.refresh()
 
+    @profile_guard
     def refresh(self, keep: frozenset[str] = frozenset()) -> None:
-        """Load the form from the database; fields named in `keep` hold what's in them."""
+        """Load the form from the database; fields named in `keep` hold what's in them. A
+        profile deleted meanwhile goes to ctx.on_profile_gone."""
         if not self.profile_id:
             return
         conn = self.ctx.connect(self.profile_id)
@@ -840,8 +867,13 @@ class SettingsPage(QWidget):
         # The form as Save found it: the reload after the write leaves alone any field
         # changed since, which a sync holding the database can make a 10 s window.
         clicked = {field.key: self._read_input(self.inputs[field.key]) for field in FORM_SETTINGS}
+        try:
+            conn = self.ctx.connect(self.profile_id)
+        except profiles.ProfileError:  # deleted meanwhile (by the CLI, say)
+            if self.ctx.on_profile_gone is not None:
+                self.ctx.on_profile_gone(self.profile_id)
+            return False
         pending = self._saving.setdefault(self.profile_id, {})
-        conn = self.ctx.connect(self.profile_id)
         try:
             for field in FORM_SETTINGS:
                 value = clicked[field.key]

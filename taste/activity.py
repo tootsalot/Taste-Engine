@@ -354,7 +354,13 @@ def finished_shows(
         "LEFT JOIN core_item_external_ids x "
         "  ON x.item_id = e.item_id AND x.source = e.source AND x.id_type = 'mal_anime_id' "
         "LEFT JOIN stg_mal_anime s ON s.mal_anime_id = CAST(x.external_id AS INTEGER) "
-        "WHERE e.source = 'mal' AND e.event_type = 'watch_finished'"
+        "WHERE e.source = 'mal' AND e.event_type = 'watch_finished' "
+        # Only finishes that can land in the period: by their local day (a guess counts
+        # there) or their UTC day (a date I typed). The exact choice is made below. A UTC
+        # time 'YYYY-MM-DD HH:MM:SS' sorts against a 'YYYY-MM-DD' bound by its day.
+        "AND ((l.local_date >= ? AND l.local_date < ?) "
+        "  OR (e.occurred_at_utc >= ? AND e.occurred_at_utc < ?))",
+        (start, end, start, end),
     ).fetchall()
     found = []
     for row in rows:
@@ -417,7 +423,8 @@ def episodes_watched(
         "LEFT JOIN core_item_external_ids x "
         "  ON x.item_id = e.item_id AND x.source = e.source AND x.id_type = 'mal_anime_id' "
         "LEFT JOIN stg_mal_anime s ON s.mal_anime_id = CAST(x.external_id AS INTEGER) "
-        "WHERE e.source = 'mal' AND e.event_type = 'episode_watched'"
+        "WHERE e.source = 'mal' AND e.event_type = 'episode_watched' AND l.local_date < ?",
+        (end,),  # nothing after the period counts, below or in `tracked`
     ):
         if local_date < end:
             tracked.add(item_id)

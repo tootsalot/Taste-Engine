@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 from taste import settings
+from taste.db import from_unix
 
 
 def refresh(conn: sqlite3.Connection) -> int:
@@ -47,7 +48,7 @@ def refresh(conn: sqlite3.Connection) -> int:
         return 0
     rows = []
     for event_id, unix in missing:
-        local = datetime.fromtimestamp(unix, timezone.utc).astimezone(zone)
+        local = from_unix(unix).astimezone(zone)
         rows.append(
             (
                 event_id,

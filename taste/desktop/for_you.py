@@ -31,7 +31,7 @@ from PySide6.QtWidgets import (
 )
 
 from taste import db, local_time, profiles, recommend, settings
-from taste.desktop import motion, theme, ui_state
+from taste.desktop import motion, theme, tuning_panel, ui_state
 from taste.desktop.art import ArtTile
 from taste.desktop.context import AppContext, profile_guard
 from taste.desktop.widgets import (
@@ -48,7 +48,7 @@ from taste.desktop.widgets import (
     section,
 )
 from taste.desktop.workers import CallWorker, RecsWorker
-from taste.recommend import Rec, comparison, whole_score
+from taste.recommend import Rec, comparison, more_like, tuning, whole_score
 
 LISTS = (
     ("anime", "Anime"),
@@ -57,7 +57,7 @@ LISTS = (
     ("film", "Films"),
     ("tv", "TV"),
     ("book", "Books"),
-    ("everything", "Across media · Experimental"),
+    ("everything", "Across media"),
 )
 LINK_HOSTS = {
     "myanimelist.net": "MyAnimeList",
@@ -164,6 +164,8 @@ def score_text(kind: str, rec: Rec) -> tuple[str, str]:
     """(big number or label, caption) for a card. Runs saved before facts existed still read."""
     if kind == "everything":
         return score_text(rec.facts.get("list_kind", rec.kind), rec)
+    if rec.facts.get("like"):
+        return like_score_text(kind, rec)
     if rec.score is None:
         return "-", ""
     if kind == "anime":
@@ -190,6 +192,28 @@ def score_text(kind: str, rec: Rec) -> tuple[str, str]:
         best = rec.facts.get("best_match")
         return (f"{best:.0%}", words) if best is not None else (words, "")
     return f"{int(rec.score):,}", "plays"
+
+
+LIKE_CAPTIONS = {
+    "anime": "MAL score",
+    "film": "TMDB score",
+    "tv": "TMDB score",
+    "book": "Hardcover average",
+}
+
+
+def like_score_text(kind: str, rec: Rec) -> tuple[str, str]:
+    """A More like this card: the crowd's score (Last.fm's match for an artist), never a
+    prediction, since these follow the service's order, not my model."""
+    if kind == "music_discover":
+        best = rec.facts.get("best_match")
+        return (f"{best:.0%}", "Last.fm match") if best is not None else ("-", "")
+    if rec.score is None:
+        return "-", "no crowd score yet"
+    if kind == "book":
+        return f"{rec.score:.2f}★", LIKE_CAPTIONS[kind]
+    number = f"{rec.score:.2f}" if kind == "anime" else f"{rec.score:.1f}"
+    return number, LIKE_CAPTIONS.get(kind, "")
 
 
 def chance_text(chance: float, kind: str = "anime") -> str:
@@ -310,6 +334,7 @@ class RecCard(Card):
 
     dismissed = Signal(str, str)  # list kind, item key
     opened = Signal(str)  # url
+    more_like = Signal(str, str, str)  # medium, key, title
 
     def __init__(self, ctx: AppContext, list_kind: str, rec: Rec, eager: bool = True) -> None:
         super().__init__()
@@ -423,9 +448,23 @@ class RecCard(Card):
             lambda: self.dismissed.emit(self.list_kind, self.rec.item_key)
         )
         buttons.addWidget(self.open_button)
-        buttons.addWidget(self.dismiss_button)
+        # More like this sits beside Open; Not interested goes under them, since three
+        # buttons don't fit the panel's width side by side.
+        target = more_like.medium_of(list_kind, rec)
+        self.more_button: QPushButton | None = None
+        if target is not None:
+            self.more_button = QPushButton("More like this")
+            self.more_button.setToolTip(
+                plain_tip(f"Show what {more_like.SERVICE[target[0]]} links to {rec.title}.")
+            )
+            self.more_button.clicked.connect(lambda: self.more_like.emit(*target, rec.title))
+            buttons.addWidget(self.more_button)
         buttons.addStretch()
         self.body.addLayout(buttons)
+        under = QHBoxLayout()
+        under.addWidget(self.dismiss_button)
+        under.addStretch()
+        self.body.addLayout(under)
         self.body.addStretch(1)
         # Only now do the labels have a parent. Showing a widget without one opens it
         # as its own window, which flashed up on screen for every card.
@@ -439,11 +478,21 @@ def columns_for(width: int) -> int:
 
 
 class RecList(QWidget):
-    """One tab: a note line, a grid of suggestions, and the selected one in full."""
+    """One tab: a note line, a grid of suggestions, and the selected one in full.
+
+    More like this shows its results in the tab in place of the list, under a bar with
+    "More like X" and a Back to For You chip; the list itself is kept (and kept up to date
+    by reloads) and comes back with Back."""
+
+    back = Signal()  # Back to For You was pressed
 
     def __init__(self, list_kind: str) -> None:
         super().__init__()
         self.list_kind = list_kind
+        self.like: str | None = None  # the seed's title while More like this is shown
+        self.like_empty = ""
+        self._normal: tuple[list[Rec], bool, str, str] | None = None  # recs, has_run, note, tip
+        self.on_more_like = None  # (medium, key, title): the page sets it
         self.recs: list[Rec] = []
         self.has_run = False
         self.dirty = True
@@ -464,6 +513,19 @@ class RecList(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 12, 0, 0)
         layout.setSpacing(10)
+        self.like_bar = QWidget()
+        bar = QHBoxLayout(self.like_bar)
+        bar.setContentsMargins(0, 0, 0, 0)
+        bar.setSpacing(12)
+        self.back_button = QPushButton("Back to For You")
+        self.back_button.setProperty("role", "chip")
+        self.back_button.clicked.connect(self.back.emit)
+        bar.addWidget(self.back_button)
+        self.like_title = label("", wrap=True)
+        self.like_title.setFont(theme.title_font(18))
+        bar.addWidget(self.like_title, 1)
+        layout.addWidget(self.like_bar)
+        self.like_bar.setVisible(False)
         self.note = label("", role="muted", wrap=True)  # every tab's note alike
         layout.addWidget(self.note)
         body = QHBoxLayout()
@@ -499,11 +561,61 @@ class RecList(QWidget):
         self.scroll.viewport_size.connect(self._fit)
 
     def set_recs(self, recs: list[Rec], has_run: bool) -> None:
+        if self._normal is not None:  # More like this is in front: the list waits behind it
+            self._normal = (recs, has_run, *self._normal[2:])
+            return
         if recs == self.recs and has_run == self.has_run and not self.dirty:
             return  # the same list again: its tiles stay as they are, nothing is rebuilt
         self.recs = recs
         self.has_run = has_run
         self.dirty = True
+
+    def set_note(self, text: str, tip: str = "") -> None:
+        """The list's own note (kept aside while More like this is in front)."""
+        if self._normal is not None:
+            self._normal = (*self._normal[:2], text, tip)
+            return
+        self.note.setText(text)
+        self.note.setToolTip(tip)
+
+    def start_like(self, title: str, looking: str) -> None:
+        """More like `title` takes the tab's place: empty until its results arrive."""
+        if self._normal is None:
+            self._normal = (self.recs, self.has_run, self.note.text(), self.note.toolTip())
+        self.like = title
+        self.like_title.setText(f"More like {title}")
+        self.like_bar.setVisible(True)
+        self.note.setText(looking)
+        self.note.setToolTip("")
+        self.like_empty = ""
+        self.recs, self.has_run, self.selected, self.dirty = [], True, 0, True
+
+    def show_like(self, recs: list[Rec], note: str) -> None:
+        """More like this's results, best first."""
+        self.note.setText(note)
+        self.like_empty = note
+        self.recs, self.selected, self.dirty = recs, 0, True
+
+    def drop(self, item_key: str) -> None:
+        """A result hidden with Not interested leaves the More like this list."""
+        self.recs = [r for r in self.recs if r.item_key != item_key]
+        self.dirty = True
+
+    def end_like(self) -> bool:
+        """Back to the list. False when More like this wasn't in front."""
+        if self._normal is None:
+            return False
+        recs, has_run, text, tip = self._normal
+        self._normal, self.like, self.like_empty = None, None, ""
+        self.like_bar.setVisible(False)
+        self.note.setText(text)
+        self.note.setToolTip(tip)
+        self.recs, self.has_run, self.selected, self.dirty = recs, has_run, 0, True
+        return True
+
+    def shown_recs(self) -> list[Rec]:
+        """The picks this list shows (the Tune panel counts them)."""
+        return self.recs
 
     def render(
         self, ctx: AppContext, on_open, on_dismiss, first: int | None = None, eager: bool = True
@@ -524,7 +636,8 @@ class RecList(QWidget):
         self.tiles = []
         self._make(FIRST_BATCH if first is None else first)
         texts = EMPTY_AFTER_RUN if self.has_run else EMPTY
-        self.empty.setText("" if self.recs else texts[self.list_kind])
+        empty = self.like_empty if self.like is not None else texts[self.list_kind]
+        self.empty.setText("" if self.recs else empty)
         self.empty.setVisible(not self.recs)
         self.panel.setVisible(bool(self.recs))
         self.dirty = False
@@ -609,10 +722,15 @@ class RecList(QWidget):
         card = RecCard(self._ctx, self.list_kind, self.recs[index], self._eager)
         card.opened.connect(self._on_open)
         card.dismissed.connect(self._on_dismiss)
+        card.more_like.connect(self._more_like)
         self.panel_layout.addWidget(card)
         self.detail = card
         if animate:
             motion.fade_in([card], stagger=False)
+
+    def _more_like(self, medium: str, key: str, title: str) -> None:
+        if self.on_more_like is not None:
+            self.on_more_like(medium, key, title)
 
     def tile_for(self, item_key: str) -> PosterTile | None:
         return next((t for t in self.tiles if t.rec.item_key == item_key), None)
@@ -777,6 +895,9 @@ class MixedList(RecList):
         self.has_run = has_run
         self._apply_filter()
 
+    def shown_recs(self) -> list[Rec]:
+        return self.all_recs
+
     def _filter_changed(self, choice: str) -> None:
         ui_state.set_mix_filter(self.profile_id, choice)
         self._apply_filter()
@@ -897,6 +1018,7 @@ class Dismissal:
     faded: bool = False
     error: str | None = None  # None while the write runs, "" once it committed
     tab: QWidget | None = None  # the list the tile was in
+    item_key: str = ""
 
     def tile_gone(self) -> bool:
         """A redraw replaced the tile while it faded; its fade ended with it, so the
@@ -915,9 +1037,13 @@ class Dismissal:
 def read_lists(conn) -> SimpleNamespace:
     """The latest saved list of each kind, with the notes' numbers (no Qt: it runs on a
     worker's thread)."""
-    lists = {}
+    lists, pools, tunings = {}, {}, {}
+    count = settings.get(conn, "rec_count")
     for kind, _title in LISTS:
-        recs, metrics, created = recommend.latest(conn, kind)
+        pool, metrics, created = recommend.latest_pool(conn, kind)
+        tunings[kind] = tuning.load(conn, kind)
+        pools[kind] = pool
+        recs = tuning.apply(kind, pool, tunings[kind], count) if created is not None else pool
         accuracy = None
         if created is not None and kind in ("anime", "film", "tv", "book"):
             model = metrics.get("selected_model", {}).get("name", "usual")
@@ -925,10 +1051,32 @@ def read_lists(conn) -> SimpleNamespace:
         lists[kind] = (recs, metrics, created, accuracy)
     return SimpleNamespace(
         lists=lists,
+        pools=pools,
+        tunings=tunings,
+        count=count,
+        stored=tuning_panel.stored_settings(conn),
         withheld=any(recommend.withheld(conn, k) for k in ("anime", "everything")),
         scope=settings.lastfm_scope_note(conn),
         tz_name=settings.get(conn, "timezone"),
     )
+
+
+def _find_like_at(
+    path: Path, profile_id: str, generation: int, medium: str, key: str, title: str,
+    store, client_factory, now,
+):  # fmt: skip
+    """On the worker's thread, with its own connection: More like this for one seed."""
+    if not path.is_file():  # deleted since: connecting would create an empty database
+        raise profiles.ProfileError("the profile was deleted")
+    conn = db.connect(path, setup=False)
+    try:
+        found = more_like.find(
+            conn, profile_id, medium, key, title,
+            store=store, client_factory=client_factory, now=now,
+        )  # fmt: skip
+        return generation, profile_id, found
+    finally:
+        conn.close()
 
 
 def _read_lists_at(path: Path, generation: int, profile_id: str):
@@ -946,6 +1094,7 @@ class ForYouPage(LazyPage, QWidget):
     refresh_started = Signal()
     refresh_finished = Signal(dict)
     hidden_changed = Signal()  # "Not interested" hid something
+    settings_saved = Signal(list)  # the Tune panel saved list settings: recompute
 
     def __init__(self, ctx: AppContext) -> None:
         super().__init__()
@@ -959,6 +1108,13 @@ class ForYouPage(LazyPage, QWidget):
         self._generation = 0  # moves on whenever a read answers for an older request
         self._prebuilding = False
         self._rebuilt: set[str] = set()  # profiles whose held-back lists were recomputed
+        self.pools: dict[str, list[Rec]] = {}  # each list's saved pool, for the Tune panel
+        self.tunings: dict[str, tuning.Tuning] = {}
+        self.count = 0  # cards per list
+        self.stored: dict[str, object] = {}  # the panel's list settings as saved
+        self._tuned_kinds: set[str] = set()  # lists whose controls wait to be saved
+        self._like_generation = 0  # moves on with each More like this, so a late one is dropped
+        self.like_worker: CallWorker | None = None
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(28, 24, 28, 24)
@@ -968,6 +1124,13 @@ class ForYouPage(LazyPage, QWidget):
         top.addStretch()
         self.updated = label("", role="muted")
         top.addWidget(self.updated)
+        self.tune_button = QPushButton("Tune")
+        self.tune_button.setCheckable(True)
+        self.tune_button.setToolTip(
+            plain_tip("Reorder and filter this list, and change its settings.")
+        )
+        self.tune_button.toggled.connect(self.show_tuning)
+        top.addWidget(self.tune_button)
         self.refresh_button = QPushButton("Refresh recommendations")
         self.refresh_button.setProperty("role", "primary")
         self.refresh_button.clicked.connect(lambda: self.start_refresh())
@@ -987,9 +1150,12 @@ class ForYouPage(LazyPage, QWidget):
         self.lists: dict[str, RecList] = {}
         for kind, title in LISTS:
             tab = MixedList() if kind == "everything" else RecList(kind)
+            tab.on_more_like = self.more_like
+            tab.back.connect(partial(self.end_more_like, kind))
             self.lists[kind] = tab
             self.tabs.addTab(tab, title)
         self.tabs.currentChanged.connect(lambda _: self._render_current())
+        self.tabs.currentChanged.connect(lambda _: self._fill_panel())
         # The lists switch with the app's pill switch (2.4), lit in each medium's color;
         # the tab bar stays hidden and the two follow each other.
         self.tabs.tabBar().hide()
@@ -998,7 +1164,20 @@ class ForYouPage(LazyPage, QWidget):
         self.tabs.currentChanged.connect(self._follow_tab)
         self.switch.set_value(LISTS[0][0])
         layout.addWidget(self.switch, 0, Qt.AlignmentFlag.AlignLeft)
+        self.panel = tuning_panel.TuningPanel()
+        self.panel.setVisible(False)  # until Tune is pressed
+        self.panel.tuned.connect(self._tuned)
+        self.panel.settings_changed.connect(self._settings_from_panel)
+        layout.addWidget(self.panel)
         layout.addWidget(self.tabs, 1)
+        self._apply_timer = QTimer(self)  # a slider's reorders wait for its next move
+        self._apply_timer.setSingleShot(True)
+        self._apply_timer.setInterval(tuning_panel.APPLY_MS)
+        self._apply_timer.timeout.connect(self._show_tuned)
+        self._save_timer = QTimer(self)  # and are saved a moment after the last one
+        self._save_timer.setSingleShot(True)
+        self._save_timer.setInterval(600)
+        self._save_timer.timeout.connect(self._save_tuning)
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
@@ -1006,6 +1185,10 @@ class ForYouPage(LazyPage, QWidget):
 
     def _switch_to(self, kind: str) -> None:
         self.tabs.setCurrentWidget(self.lists[kind])
+
+    def current_kind(self) -> str:
+        index = self.tabs.currentIndex()
+        return LISTS[index][0] if 0 <= index < len(LISTS) else LISTS[0][0]
 
     def _follow_tab(self, index: int) -> None:
         kind = LISTS[index][0] if 0 <= index < len(LISTS) else None
@@ -1016,6 +1199,9 @@ class ForYouPage(LazyPage, QWidget):
 
     def set_profile(self, profile_id: str | None) -> None:
         self.profile_id = profile_id
+        self._like_generation += 1  # another profile's More like this never lands here
+        for tab in self.lists.values():
+            tab.end_like()
         self.lists["everything"].set_profile(profile_id)
         self.say("")
         self.reload()
@@ -1069,9 +1255,16 @@ class ForYouPage(LazyPage, QWidget):
         self._apply(data)
 
     def _apply(self, data) -> None:
+        # Controls moved since the read began are the newest word: they stay, and are saved.
+        pending = {k: self.tunings[k] for k in self._tuned_kinds if k in self.tunings}
+        self._save_tuning()
+        self.pools, self.count, self.stored = data.pools, data.count, data.stored
+        self.tunings = {**data.tunings, **pending}
         newest = None
         for kind, title in LISTS:
             recs, metrics, created, accuracy = data.lists[kind]
+            if kind in pending and created is not None:
+                recs = tuning.apply(kind, self.pools[kind], pending[kind], self.count)
             self.lists[kind].set_recs(recs, created is not None)
             index = self.tabs.indexOf(self.lists[kind])
             # "Anime · 30": the count after a dot, like the rest of the app (2.4).
@@ -1079,24 +1272,23 @@ class ForYouPage(LazyPage, QWidget):
             self.tabs.setTabText(index, text)
             self.switch.set_text(kind, text)
             if kind in ("anime", "film", "tv", "book"):
-                self.lists[kind].note.setText(
-                    model_note(kind, metrics, accuracy) if created else ""
-                )
-                self.lists[kind].note.setToolTip(
-                    plain_tip(model_tip(kind, metrics, accuracy)) if created else ""
+                self.lists[kind].set_note(
+                    model_note(kind, metrics, accuracy) if created else "",
+                    plain_tip(model_tip(kind, metrics, accuracy)) if created else "",
                 )
             if kind == "everything":
-                self.lists[kind].note.setText(mixed_note(metrics) if created else "")
+                self.lists[kind].set_note(mixed_note(metrics) if created else "")
             newest = max(filter(None, (newest, created)), default=None)
         self.withheld = data.withheld
         for kind in ("music_discover", "music_rediscover"):
-            self.lists[kind].note.setText(f"Based on Last.fm plays. {data.scope}")
+            self.lists[kind].set_note(f"Based on Last.fm plays. {data.scope}")
         self.updated.setText(
             f"Updated {local_time.describe(newest, data.tz_name, self.ctx.now())}"
             if newest
             else "Never refreshed"
         )
         self._render_current()
+        self._fill_panel()
         self._prebuild_later()
         self.rebuild_withheld()
 
@@ -1116,6 +1308,85 @@ class ForYouPage(LazyPage, QWidget):
             and self.start_refresh(fetch=False) is not None
         ):
             self._rebuilt.add(self.profile_id)
+
+    # -- tuning -----------------------------------------------------------------
+
+    def show_tuning(self, shown: bool) -> None:
+        """Open or close the Tune panel (the Tune button)."""
+        if self.tune_button.isChecked() != shown:
+            self.tune_button.setChecked(shown)  # comes back here through toggled
+            return
+        if not shown:
+            self.panel.flush()
+        self.panel.setVisible(shown)
+        self._fill_panel()
+
+    def _fill_panel(self) -> None:
+        if not self.panel.isVisibleTo(self):
+            return
+        kind = self.current_kind()
+        title = dict(LISTS)[kind]
+        pool = self.pools.get(kind, [])
+        current = self.tunings.get(kind) or tuning.defaults(kind)
+        self.panel.show_list(kind, title, pool, current, self.stored)
+        self.panel.set_counts(len(self.lists[kind].shown_recs()), len(pool))
+
+    def _tuned(self, kind: str, value: tuning.Tuning) -> None:
+        """A control moved: reorder from the saved pool now, save a moment later."""
+        self.tunings[kind] = value
+        self._tuned_kinds.add(kind)
+        self._apply_timer.start()
+        self._save_timer.start()
+
+    def _show_tuned(self) -> None:
+        kind = self.current_kind()
+        pool = self.pools.get(kind)
+        if pool is None or kind not in self.tunings:
+            return
+        tab = self.lists[kind]
+        has_run = tab.has_run or bool(pool)
+        recs = tuning.apply(kind, pool, self.tunings[kind], self.count)
+        tab.set_recs(recs, has_run)
+        title = dict(LISTS)[kind]
+        text = f"{title} · {len(recs)}" if has_run else title
+        self.tabs.setTabText(self.tabs.indexOf(tab), text)
+        self.switch.set_text(kind, text)
+        self._render_current()
+        self.panel.set_counts(len(tab.shown_recs()), len(pool))
+
+    def _save_tuning(self) -> None:
+        self._save_timer.stop()
+        if not self.profile_id or not self._tuned_kinds:
+            self._tuned_kinds.clear()
+            return
+        for kind in sorted(self._tuned_kinds):
+            self.ctx.writes.submit(
+                self.profile_id,
+                partial(tuning.save, kind=kind, tuning=self.tunings[kind]),
+                owner=self,
+                failure="Couldn't save the Tune controls.",
+            )
+        self._tuned_kinds.clear()
+
+    def _settings_from_panel(self, values: dict) -> None:
+        """List settings changed in the panel: saved, then the lists rebuilt from the
+        cache, as Save in Settings did."""
+        if not self.profile_id:
+            return
+        profile_id = self.profile_id
+        self.ctx.writes.submit(
+            profile_id,
+            partial(tuning_panel.write_settings, values=values),
+            partial(self._panel_settings_written, profile_id, sorted(values)),
+            owner=self,
+            failure="Couldn't save the list settings.",
+        )
+
+    def _panel_settings_written(self, profile_id: str, keys: list, _result, error: str) -> None:
+        if error or profile_id != self.profile_id:
+            return
+        self.say("Rebuilding the lists with your new settings.")
+        self.settings_saved.emit(keys)
 
     def say(self, text: str) -> None:
         self.status.setText(text)
@@ -1151,6 +1422,72 @@ class ForYouPage(LazyPage, QWidget):
                 tab.columns = front.columns
             tab.render(self.ctx, self.open_link, self.dismiss, first=0, eager=False)
 
+    # -- more like this -----------------------------------------------------
+
+    def more_like(self, medium: str, key: str, title: str) -> CallWorker | None:
+        """Show what's like one title or artist in its medium's tab, in place of the list
+        (taste.recommend.more_like). Read, and asked for when nothing is saved, on a worker
+        thread; the tab says it is looking meanwhile."""
+        if medium not in more_like.LIST_KIND or not self.profile_id:
+            return None
+        if not self.ctx.may_start_job(self.profile_id):
+            return None
+        kind = more_like.LIST_KIND[medium]
+        self._like_generation += 1
+        self.show_tuning(False)  # the Tune panel is the list's, not these results'
+        for other, tab in self.lists.items():
+            if other != kind and tab.end_like():
+                tab.dirty = True
+        tab = self.lists[kind]
+        noun = more_like.NOUNS[medium]
+        tab.start_like(title, f"Finding {noun} like {title}…")
+        self._switch_to(kind)
+        self._render_current()
+        worker = CallWorker(
+            partial(
+                _find_like_at,
+                profiles.db_path(self.profile_id),  # resolved here, on the UI thread
+                self.profile_id,
+                self._like_generation,
+                medium,
+                key,
+                title,
+                self.ctx.store,
+                self.ctx.client_factory,
+                self.ctx.now(),
+            )
+        )
+        worker.profile_id = self.profile_id  # deleting the profile waits for it
+        worker.done.connect(self._like_found)  # a bound method: Qt drops it with the window
+        self.like_worker = worker
+        self.ctx.track(worker)
+        worker.start()
+        return worker
+
+    def _like_found(self, answer, error: str) -> None:
+        if answer is None:
+            if not error:
+                return
+            tab = next((t for t in self.lists.values() if t.like is not None), None)
+            if tab is not None:
+                tab.show_like([], "Couldn't look that up. Try again in a moment.")
+                self._render_current()
+            return
+        generation, profile_id, result = answer
+        if generation != self._like_generation or profile_id != self.profile_id:
+            return  # a newer More like this, or another profile's
+        tab = self.lists[result.list_kind]
+        if tab.like is None:
+            return  # Back was pressed meanwhile
+        tab.show_like(result.recs, more_like.note(result))
+        self._render_current()
+
+    def end_more_like(self, kind: str) -> None:
+        """Back to For You: the list as it was (and as reloads kept it)."""
+        self._like_generation += 1
+        if self.lists[kind].end_like():
+            self._render_current()
+
     # -- actions ------------------------------------------------------------
 
     def open_link(self, url: str | None) -> bool:
@@ -1169,7 +1506,9 @@ class ForYouPage(LazyPage, QWidget):
         tab = self.lists[list_kind]
         pool = tab.all_recs if isinstance(tab, MixedList) else tab.recs
         hidden = next((r.title for r in pool if r.item_key == item_key), "")
-        state = Dismissal(self.profile_id, hidden, tab.tile_for(item_key), tab=tab)
+        state = Dismissal(
+            self.profile_id, hidden, tab.tile_for(item_key), tab=tab, item_key=item_key
+        )
         # The title as shown, so Settings' Hidden picks can name it later.
         self.ctx.writes.submit(
             self.profile_id,
@@ -1206,6 +1545,8 @@ class ForYouPage(LazyPage, QWidget):
     def _close_up(self, state: Dismissal) -> None:
         """Reload once the tile is gone from view and the hide is saved."""
         if state.faded and state.error == "" and state.profile_id == self.profile_id:
+            if isinstance(state.tab, RecList) and state.tab.like is not None:
+                state.tab.drop(state.item_key)  # a More like this result: gone from it too
             self.reload()
 
     # -- refreshing ---------------------------------------------------------
@@ -1276,10 +1617,10 @@ class ForYouPage(LazyPage, QWidget):
 
 def mixed_note(metrics: dict) -> str:
     if not metrics.get("cross_media"):
-        return "Experimental. Refresh recommendations to build cross-media picks."
+        return "Refresh recommendations to build cross-media picks."
     mode = settings.MIX_BALANCE.get(metrics.get("balance"), "Balanced")
     return (
-        "Experimental. Picks share tags with titles you liked in other media. "
+        "Picks share tags with titles you liked in other media. "
         f"Each score uses that medium's own model. {mode} order."
     )
 
@@ -1288,7 +1629,7 @@ def model_note(kind: str, metrics: dict, accuracy: dict | None = None) -> str:
     """Describe the saved model using the same held-out words as the startup question."""
     model = metrics.get("selected_model", {}).get("name", "usual")
     title = settings.REC_MODELS.get(model, "Selected model")
-    prefix = title if model == "usual" else f"{title} (experimental)"
+    prefix = f"Auto chose {title}" if metrics.get("auto") else title
     if accuracy is None:
         return f"{prefix}: recompute this list to check its accuracy."
     text = comparison.accuracy_text(kind, accuracy)

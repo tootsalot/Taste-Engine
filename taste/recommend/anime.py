@@ -115,9 +115,18 @@ def anime_recommendations(
     facts = _anime_facts(conn)
     scored = _scored(conn)
     choice = cfg["rec_model_anime"]
+    auto = choice == "auto"
+    if auto:
+        choice = selection.auto_choice(conn, "anime", scored, facts)
+    switches, checks = (
+        experiments.plan(conn, "anime", scored, facts, now) if choice == "usual" else ({}, {})
+    )
     model = build_model(scored, facts)
     if choice == "usual":
-        model = experiments.apply(conn, "anime", model, scored, facts, now)
+        model = experiments.apply(
+            conn, "anime", model, scored, facts, now,
+            dismissal=switches["dismissal"], recency=switches["recency"],
+        )  # fmt: skip
     mine = enrich.my_mean_score(conn)
     support = enrich.candidate_support(conn)
     dismissed = _dismissed(conn, "anime")
@@ -173,6 +182,15 @@ def anime_recommendations(
             for rec_id, found in sources.items()
         }
         related = {k: v for k, v in related.items() if v[1] not in hidden_titles}
+    # Sequels and other seasons of shows on my list, for the "include sequels" filter.
+    sequels = {
+        r[0]
+        for r in conn.execute(
+            "SELECT r.related_id FROM stg_mal_related_anime r "
+            "JOIN stg_mal_list_entries l ON l.mal_anime_id = r.mal_anime_id "
+            "WHERE l.removed_at IS NULL AND r.relation_type IN ('sequel', 'prequel')"
+        )
+    }
     candidates = set(support)
     if cfg["rec_include_plan_to_watch"]:
         candidates |= plan_to_watch
@@ -195,9 +213,10 @@ def anime_recommendations(
     chosen = None
     if choice == "usual":
         calibration = selection.calibration(conn, "anime", "usual", scored, facts)
-        residuals = sorted(mine - guess for _, mine, guess in calibration["selected"])
-        if cfg["rec_dismissal_signal"] or cfg["rec_recent_ratings"]:
-            residuals = sorted(experiments.residuals(conn, "anime", scored, facts, now))
+        held_out = calibration["selected"]
+        if any(switches.values()):
+            held_out = experiments.holdout(conn, "anime", scored, facts, now, **switches)
+        residuals = sorted(mine - guess for _, mine, guess in held_out)
     else:
         crowd = {
             key: f["community_mean"] for key, f in facts.items() if f["community_mean"] is not None
@@ -206,6 +225,7 @@ def anime_recommendations(
             conn, "anime", choice, scored, facts, crowd, prediction_ids=tuple(eligible)
         )
         residuals = chosen.residuals
+        held_out = selection.calibration(conn, "anime", choice, scored, facts)["selected"]
     recs: list[Rec] = []
     predictions: dict[str, float] = {}
     for anime_id, f in eligible.items():
@@ -267,6 +287,17 @@ def anime_recommendations(
         if chosen:
             details.append(chosen.detail)
         rec.facts["details"] = details
+        rec.facts["tune"] = {
+            "crowd": f["community_mean"],
+            "year": f["start_season_year"],
+            "length": f["num_episodes"],
+            "popularity": f.get("num_list_users"),
+            "genres": list(f["genres"]),
+            "type": f["media_type"],
+            "sequel": anime_id in sequels,
+            "saved": anime_id in plan_to_watch,
+            "outside": liked is None,
+        }
         recs.append(rec)
 
     # Best predicted first; how strongly my favorites point at it breaks near-ties.
@@ -278,9 +309,12 @@ def anime_recommendations(
         if chance is not None:
             rec.facts["chance_8_plus"] = round(chance, 3)
     metrics = {"model_overall_bias": round(model.overall, 3)}
+    if auto:
+        metrics["auto"] = True  # Auto chose this list's model
+    metrics["check"] = selection.crowd_check(held_out, scored)  # shown in Reports
     if chosen:
         metrics.update({"rated": len(scored), "selected_model": chosen.metrics})
     else:
         metrics.update(evaluate(conn, facts, scored))
-        metrics.update(experiments.metrics(conn, "anime", scored, facts, now))
+        metrics.update(checks)
     return recs, metrics

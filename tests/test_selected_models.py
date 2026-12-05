@@ -34,6 +34,10 @@ def list_result(conn, medium):
 @pytest.mark.parametrize("name", ("details", "similar", "blend"))
 def test_selected_scores_chances_and_errors_match_the_lab(full_library, medium, name, monkeypatch):
     conn = full_library
+    settings.set_value(conn, f"rec_model_{medium}", "usual")  # Auto may already pick it
+    # A chosen model skips the experiments, so Usual's reasons compare only without them
+    # (learning from Not interested and dropped titles is on by default since 5.1).
+    settings.set_value(conn, "rec_dismissal_signal", False)
     before, _ = list_result(conn, medium)
     before_by_key = {rec.item_key: rec for rec in before}
     rows, facts, context = lab.load_data(conn, medium)
@@ -41,7 +45,7 @@ def test_selected_scores_chances_and_errors_match_the_lab(full_library, medium, 
     predict = candidate.fit(rows, facts, context)
     held_out = lab.holdout_predictions(rows, facts, context, candidate)
     residuals = sorted(mine - guess for _, mine, guess in held_out)
-    usual = holdout_residuals(rows, facts)
+    usual = holdout_residuals(rows, facts, medium)
     expected_check = {
         "name": name,
         "count": len(rows),
@@ -79,9 +83,7 @@ def test_selected_scores_chances_and_errors_match_the_lab(full_library, medium, 
         guess = predict(int(rec.item_key))
         assert rec.score == round(guess / divisor, 2)
         assert rec.facts[chance_key] == round(chance_at_least(guess, residuals, 8), 3)
-        assert rec.facts["details"][-1] == (
-            f"Predicted by {settings.REC_MODELS[name]}, experimental."
-        )
+        assert rec.facts["details"][-1] == f"Predicted by {settings.REC_MODELS[name]}."
         if rec.item_key in before_by_key:
             assert rec.reasons == before_by_key[rec.item_key].reasons
     support_weight = 0.08 if medium == "book" else 0.15
@@ -90,13 +92,14 @@ def test_selected_scores_chances_and_errors_match_the_lab(full_library, medium, 
     )
 
     # The 3.0 switches are inactive for each alternate model, including its notes.
-    for key in ("rec_dismissal_signal", "rec_recent_ratings", "rec_theme_transfer"):
-        settings.set_value(conn, key, True)
+    settings.set_value(conn, "rec_dismissal_signal", True)
+    for key in ("rec_recent_ratings", "rec_theme_transfer"):
+        settings.set_value(conn, key, "on")
 
     def refuse(*args, **kwargs):
         pytest.fail("Selected models must not apply or evaluate Usual's optional signals")
 
-    for function in ("apply", "residuals", "metrics", "transfer_metrics"):
+    for function in ("apply", "residuals", "metrics", "transfer_metrics", "plan"):
         monkeypatch.setattr(experiments, function, refuse)
     monkeypatch.setattr(themes, "profile", refuse)
     monkeypatch.setattr(themes, "transfer", refuse)

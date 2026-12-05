@@ -29,7 +29,7 @@ from taste.recommend.candidates import (
     fit_similar,
     fit_usual,
 )
-from taste.recommend.model import MIN_RESIDUALS, build_model, shrunk, whole_score
+from taste.recommend.model import MIN_RESIDUALS, shrunk, usual_model, whole_score
 from taste.recommend.screen import _screen_facts, _screen_scored, _typical_tmdb_average
 
 MEDIA = ("anime", "film", "tv", "book")
@@ -55,7 +55,7 @@ def _fit(
     model = experiments.apply(
         context.conn,
         context.medium,
-        build_model(train_rows, facts),
+        usual_model(train_rows, facts, context.medium),
         train_rows,
         facts,
         context.now,

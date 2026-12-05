@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -48,32 +49,37 @@ def set_settings_section(key: str) -> None:
 # motion level, so reading the file each time cost two disk reads per picture that
 # arrived and one per tile that faded in. Only this app writes the file.
 _cached: tuple[Path, dict[str, Any]] | None = None
+# Saves come from the UI thread today, but a read-change-write from two threads at once
+# would drop one change, and both would write the same ".part" file.
+_lock = threading.RLock()
 
 
 def load() -> dict[str, Any]:
     global _cached
     path = data_dir() / FILE_NAME
-    if _cached is None or _cached[0] != path:
-        try:
-            value = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError, RecursionError):  # a deeply nested file stopped startup
-            value = {}
-        _cached = (path, value if isinstance(value, dict) else {})
-    return dict(_cached[1])
+    with _lock:
+        if _cached is None or _cached[0] != path:
+            try:
+                value = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError, RecursionError):  # a deeply nested file stopped startup
+                value = {}
+            _cached = (path, value if isinstance(value, dict) else {})
+        return dict(_cached[1])
 
 
 def save(**changes: Any) -> None:
     global _cached
-    state = load()
-    state.update(changes)
-    path = data_dir() / FILE_NAME
-    partial = path.with_name(FILE_NAME + ".part")
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        # Written aside and swapped in, so a save cut short never leaves a broken file
-        # (which reads as empty, losing every preference).
-        partial.write_text(json.dumps(state, indent=2), encoding="utf-8")
-        os.replace(partial, path)
-    except OSError:
-        return  # a preference that can't be saved isn't worth an error dialog
-    _cached = (path, state)
+    with _lock:
+        state = load()
+        state.update(changes)
+        path = data_dir() / FILE_NAME
+        partial = path.with_name(FILE_NAME + ".part")
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            # Written aside and swapped in, so a save cut short never leaves a broken file
+            # (which reads as empty, losing every preference).
+            partial.write_text(json.dumps(state, indent=2), encoding="utf-8")
+            os.replace(partial, path)
+        except OSError:
+            return  # a preference that can't be saved isn't worth an error dialog
+        _cached = (path, state)

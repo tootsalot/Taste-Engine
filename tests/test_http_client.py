@@ -161,3 +161,67 @@ def test_a_deeply_nested_body_reads_as_not_json(make_client):
     with pytest.raises(GaveUpError, match="isn't JSON"):
         client.get_json("https://example.test")
     assert len(transport.calls) == 2
+
+
+def test_close_closes_only_a_session_the_client_made(monkeypatch):
+    closed = []
+
+    class Session:
+        def close(self):
+            closed.append("made here")
+
+    monkeypatch.setattr(
+        "taste.http_client.load_requests", lambda: type("R", (), {"Session": Session})
+    )
+    with HttpClient(secrets=[]):
+        pass
+    assert closed == ["made here"]
+    transport = FakeTransport(lambda u, p: FakeResponse(200, {}))
+    transport.close = lambda: closed.append("passed in")
+    HttpClient(transport).close()
+    assert closed == ["made here"]  # a transport passed in is the caller's to close
+
+
+def test_closing_clients_closes_every_client_it_made():
+    from taste.runner import closing_clients
+
+    made = []
+
+    def factory(secrets):
+        client = HttpClient(FakeTransport(lambda u, p: FakeResponse(200, {})), secrets=secrets)
+        client.closed = False
+        client.close = lambda: setattr(client, "closed", True)
+        made.append(client)
+        return client
+
+    with closing_clients(factory) as make:
+        make(["a"])
+        make(["b"])
+        assert not any(c.closed for c in made)
+    assert [c.closed for c in made] == [True, True]
+
+
+def test_two_threads_sharing_a_client_still_take_turns():
+    import threading
+
+    gaps = []
+    clock_lock = threading.Lock()
+
+    def sleep(seconds):
+        with clock_lock:
+            gaps.append(seconds)
+
+    client = HttpClient(
+        FakeTransport(lambda u, p: FakeResponse(200, {})),
+        sleep=sleep,
+        clock=lambda: 100.0,  # time stands still: every request after the first must wait
+        min_interval=0.3,
+    )
+    threads = [
+        threading.Thread(target=lambda: client.get_json("https://example.test")) for _ in range(8)
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(5)
+    assert len(gaps) == 7 and all(g == pytest.approx(0.3) for g in gaps)

@@ -623,6 +623,9 @@ class RecapPage(LazyPage, QWidget):
         # Which deck these cards came from, so a later Rebuild can match them by card.
         names = (recap.folder(self.profile_id, self.shown), [name for name, _ in self.cards])
         worker = SaveWorker(jobs, names)
+        # Deleting this profile waits for it (SettingsPage.delete_profile matches on it):
+        # the save writes into the profile's recap folder, which the deletion removes.
+        worker.profile_id = self.profile_id
         worker.target = target
         worker.many = len(indices) > 1
         worker.done.connect(self._save_done)  # a bound method: Qt drops it with the page

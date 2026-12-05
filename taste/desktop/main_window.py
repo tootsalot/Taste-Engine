@@ -4,6 +4,7 @@ No top bar and no status bar since 2.4; short messages show as a toast."""
 from __future__ import annotations
 
 import contextlib
+import sqlite3
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path
@@ -178,6 +179,7 @@ class MainWindow(QMainWindow):
         self.ctx = ctx or AppContext()
         # A page refresh that finds the profile's file gone hands it here (profile_guard).
         self.ctx.on_profile_gone = self._profile_gone_later
+        self.ctx.on_more_like = self._more_like
         self._gone_pending: set[str | None] = set()
         self._closing = False  # the close was confirmed; it finishes once threads end
         self.close_timer = QTimer(self)
@@ -324,6 +326,9 @@ class MainWindow(QMainWindow):
             self.for_you.refresh_finished,
         ):
             signal.connect(self._update_busy)
+        self.for_you.refresh_finished.connect(lambda *_: self.reports.refresh_checks())
+        self.for_you.settings_saved.connect(self._after_settings_saved)
+        self.settings.open_tuning.connect(self._open_tuning)
 
         # Short messages ("Created me. ...") float over the bottom of the page for a few
         # seconds. In its parent before it's ever shown, so it never opens as a window.
@@ -453,8 +458,13 @@ class MainWindow(QMainWindow):
         if self.past_worker is not None and self.past_worker.isRunning():
             self.past_worker.cancel()  # another profile's: it goes on when that one's back
         self._past_waiting = None
-        for page in (self.dashboard, self.for_you, self.reports, self.recap, self.settings):
-            page.set_profile(pid)
+        try:
+            for page in (self.dashboard, self.for_you, self.reports, self.recap, self.settings):
+                page.set_profile(pid)
+        except ProfileError:  # deleted (by the CLI, say) while the pages were loading it
+            self.sync_timer.stop()
+            self._profile_gone(pid)
+            return
         self.search_timer.start()  # the index, a moment after the page is up
         self.make_recaps()
         self.offer_past_recaps()
@@ -503,6 +513,16 @@ class MainWindow(QMainWindow):
     def _finish_profile_gone(self, profile_id: str | None) -> None:
         self._gone_pending.discard(profile_id)
         self._profile_gone(profile_id)
+
+    def _connect_or_gone(self, profile_id: str) -> sqlite3.Connection | None:
+        """A connection for a timer or a worker's answer, or None when the profile's file
+        went meanwhile (the CLI deleted it, say): the list is then read again, once the
+        caller has returned, instead of a ProfileError reaching nobody on the event loop."""
+        try:
+            return self.ctx.connect(profile_id)
+        except ProfileError:
+            self._profile_gone_later(profile_id)
+            return None
 
     def _profile_gone(self, profile_id: str | None) -> None:
         """The profile's file went while the app was open (the CLI deleted it, say):
@@ -680,7 +700,9 @@ class MainWindow(QMainWindow):
             self.backup_timer.setInterval(AUTO_BACKUP_RETRY_MS)
             self.backup_timer.start()
             return None
-        conn = self.ctx.connect(pid)
+        conn = self._connect_or_gone(pid)
+        if conn is None:
+            return None
         try:
             enabled = settings.get(conn, "auto_backup")
             every, _keep = auto_backup.schedule(conn)
@@ -829,7 +851,9 @@ class MainWindow(QMainWindow):
             return False
         if self.is_busy():
             return False
-        conn = self.ctx.connect(pid)
+        conn = self._connect_or_gone(pid)
+        if conn is None:
+            return False
         try:
             sources = source_status.load(conn, pid, self.ctx.store)
         finally:
@@ -869,7 +893,9 @@ class MainWindow(QMainWindow):
         pid = self.current_profile()
         if pid is None or (self.past_worker is not None and self.past_worker.isRunning()):
             return
-        conn = self.ctx.connect(pid)
+        conn = self._connect_or_gone(pid)
+        if conn is None:
+            return
         try:
             state = recap.past_state(conn)
             periods = recap.past_periods(conn, self.ctx.now()) if state in ("", "making") else []
@@ -940,7 +966,9 @@ class MainWindow(QMainWindow):
         worker = self.sender()
         if worker is None or worker.profile_id != self.current_profile():
             return  # another profile's batch, stopped by the switch
-        conn = self.ctx.connect(worker.profile_id)
+        conn = self._connect_or_gone(worker.profile_id)
+        if conn is None:
+            return
         try:
             done = recap.past_state(conn) == "done"
         finally:
@@ -982,6 +1010,17 @@ class MainWindow(QMainWindow):
             # The period first, so showing the page doesn't draw another one before it.
             self.recap.show_period(self.banner_period)
             self.show_page("Rev")
+
+    def _more_like(self, medium: str, key: str, title: str) -> None:
+        """A details sheet's More like this: the sheets close and For You shows it."""
+        sheets.close_all(self)
+        self.show_page("For You")
+        self.for_you.more_like(medium, key, title)
+
+    def _open_tuning(self) -> None:
+        """Settings' Recommendations card: For You with its Tune panel open."""
+        self.show_page("For You")
+        self.for_you.show_tuning(True)
 
     def show_page(self, name: str) -> None:
         name = "Anime" if name == "Reports" else name
@@ -1175,7 +1214,7 @@ class MainWindow(QMainWindow):
         if not self._current_model_check(worker):
             self._cancel_model_check()
             return False
-        if answer is not None and answer not in (*settings.REC_MODELS, "later"):
+        if answer is not None and answer not in (*settings.REC_MODEL_CHOICES, "later"):
             raise ValueError("Unknown rating model choice")
         if answer is None:
             if self.model_dialog is not None or self.is_busy():

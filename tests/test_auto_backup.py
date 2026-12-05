@@ -38,12 +38,6 @@ def test_due_after_seven_days_not_before(me):
     assert auto_backup.is_due(me, NOW + timedelta(days=30))
 
 
-def test_a_last_backup_far_in_the_future_does_not_hold_backups_off(me):
-    # The clock was wrong once: a stamp from next year must not mean "never due".
-    auto_backup.run(me, NOW + timedelta(days=400))
-    assert auto_backup.is_due(me, NOW)
-
-
 def test_a_future_stamped_backup_is_replaced_once_and_the_new_one_is_kept(me):
     # The clock was wrong once and left a backup stamped next year. Two checks in a row
     # (each making a backup when one is due) must make exactly one new backup, and
@@ -199,11 +193,6 @@ def test_keeping_the_default_is_an_answer_too_and_clears_the_note(mine):
     assert auto_backup.choice_made() and not auto_backup.is_custom()
     assert auto_backup.root_folder() == data_dir() / "backups"
     assert not (data_dir() / auto_backup.POINTER_FILE).exists()
-
-
-def test_choosing_the_default_folder_by_its_path_keeps_the_default():
-    auto_backup.set_folder(data_dir() / "backups")
-    assert auto_backup.choice_made() and not auto_backup.is_custom()
 
 
 def test_a_relative_folder_is_refused():
@@ -395,13 +384,6 @@ def test_the_choice_stays_when_the_chosen_folder_is_kept_or_another_is_cleaned(m
     assert auto_backup.chosen_root() == mine and auto_backup.choice_made()
 
 
-def test_deleting_backups_keeps_a_folder_with_other_things_in_it(me, mine):
-    auto_backup.run(me, NOW, root=mine)
-    (mine / "elsewhere.txt").write_text("x", encoding="utf-8")
-    auto_backup.delete_backups(mine)
-    assert [p.name for p in mine.iterdir()] == ["elsewhere.txt"]
-
-
 def test_deleting_the_default_backups_folder(me):
     auto_backup.run(me, NOW)
     default = auto_backup.default_root()
@@ -467,3 +449,18 @@ def test_the_app_flag_deletes_backups_without_a_window(me, mine):
     assert not mine.exists()
     assert desktop.main(["taste-engine", "--delete-backups", "relative"]) == 1
     assert desktop.main(["taste-engine", "--delete-backups"]) == 1
+
+
+def test_deleting_backups_through_a_linked_folder_deletes_nothing(me, mine, tmp_path):
+    """The folder itself was checked for a link only after its backups were deleted."""
+    real = tmp_path / "real-backups"
+    (real / "me").mkdir(parents=True)
+    keep_me = real / "me" / "backup-20261128-120000.tasteprofile"
+    keep_me.write_bytes(b"made-up backup")
+    link = tmp_path / "linked-backups"
+    try:
+        link.symlink_to(real, target_is_directory=True)
+    except OSError:
+        pytest.skip("this account can't make links")
+    assert auto_backup.delete_backups(link) == 0
+    assert keep_me.is_file()

@@ -615,7 +615,7 @@ One row per setting. Types, defaults, and validation live in `taste/settings.py`
 
 | Column | Type | Description |
 |---|---|---|
-| setting_key | TEXT PK | Profile: `display_name`, `mal_username`, `lastfm_username`, `timezone`, `include_nsfw`. Last.fm: `lastfm_capture_scope`, `lastfm_scope_note`. Reports: `genre_min_sample`, `in_line_threshold`, `top_n_all_time`, `top_n_per_year`, `top_n_per_month`, `hot_takes_min_mal`, `hot_takes_min_hardcover`, `hot_takes_min_tmdb` (how many people must have rated a title on MAL, Hardcover, or TMDB before it counts in a page's Hot takes; 100, 20, and 100 by default; read from `core_community_ratings.num_raters`). Recommendations: `rec_count`, `rec_min_raters`, `rec_media_types`, `rec_include_plan_to_watch`, `rec_seed_artists`, `rec_model_anime`, `rec_model_film`, `rec_model_tv`, `rec_model_book`, `film_prior_votes` (TMDB votes before an average is trusted; 1000 by default). Recaps: `recap_monthly`, `recap_yearly` (booleans, on by default: make each period's recap by itself). Syncing and storage: `lastfm_history` (`all`, `5`, `2`, or `1` years: where the first Last.fm sync starts; a longer span later adds one window reading the older plays), `lastfm_lookback_days`, `raw_retention_days`, `sync_on_launch` (`off`, `launch`, or `daily`), `sync_while_open` (`off`, `3h`, or `6h`: a timer in the open app starts Sync everything). Backups: `auto_backup` (boolean, on by default: the automatic backup), `backup_every` (`daily`, `weekly`, or `monthly`: 1, 7, or 30 days; `weekly` by default), `backup_keep` (`2`, `4`, `8`, or `12` newest kept per profile; `4` by default). Display: `clock_format`, `week_start`, `report_span`, `dashboard_cards` (comma-separated card names; `trend` is the Taste over time card). A stored value this version can't read (not a number, an unknown choice) is read as the setting's default. |
+| setting_key | TEXT PK | Profile: `display_name`, `mal_username`, `lastfm_username`, `timezone`, `include_nsfw`. Last.fm: `lastfm_capture_scope`, `lastfm_scope_note`. Reports: `genre_min_sample`, `in_line_threshold`, `top_n_all_time`, `top_n_per_year`, `top_n_per_month`, `hot_takes_min_mal`, `hot_takes_min_hardcover`, `hot_takes_min_tmdb` (how many people must have rated a title on MAL, Hardcover, or TMDB before it counts in a page's Hot takes; 100, 20, and 100 by default; read from `core_community_ratings.num_raters`). Recommendations, set in For You's Tune panel since 5.1: `rec_count`, `rec_min_raters`, `rec_media_types`, `rec_include_plan_to_watch`, `rec_seed_artists`, `rec_model_anime`, `rec_model_film`, `rec_model_tv`, `rec_model_book` (`auto` by default), `rec_dismissal_signal` (on by default), `rec_recent_ratings` and `rec_theme_transfer` (`auto`, `on`, or `off`; `auto` by default), `mix_balance`, `film_prior_votes` (TMDB votes before an average is trusted; 1000 by default). Recaps: `recap_monthly`, `recap_yearly` (booleans, on by default: make each period's recap by itself). Syncing and storage: `lastfm_history` (`all`, `5`, `2`, or `1` years: where the first Last.fm sync starts; a longer span later adds one window reading the older plays), `lastfm_lookback_days`, `raw_retention_days`, `sync_on_launch` (`off`, `launch`, or `daily`), `sync_while_open` (`off`, `3h`, or `6h`: a timer in the open app starts Sync everything). Backups: `auto_backup` (boolean, on by default: the automatic backup), `backup_every` (`daily`, `weekly`, or `monthly`: 1, 7, or 30 days; `weekly` by default), `backup_keep` (`2`, `4`, `8`, or `12` newest kept per profile; `4` by default). Display: `clock_format`, `week_start`, `report_span`, `dashboard_cards` (comma-separated card names; `trend` is the Taste over time card). A stored value this version can't read (not a number, an unknown choice) is read as the setting's default. |
 | setting_value | TEXT | The value as text (booleans are `1` / `0`, `rec_media_types` is a comma-separated list such as `tv,movie,ona,ova`). Views `CAST` the numeric ones. |
 | updated_at | TEXT | When it was last changed (UTC). |
 
@@ -626,7 +626,7 @@ One row per setting. Types, defaults, and validation live in `taste/settings.py`
 Every recommendation run is saved with its settings, scores, and reasons, so a list can be explained later and compared with older runs. The For You page shows the newest run of each kind.
 
 ### `rec_runs`
-One row per computed list. After each save, only the newest 20 runs of each kind are kept (older ones and their `rec_items` are deleted); a dismissal saved without a title is given its name first, so the Hidden picks list keeps it.
+One row per computed list. After each save, only the newest 20 runs of each kind are kept (older ones and their `rec_items` are deleted); a dismissal saved without a title is given its name first, so the Hidden picks list keeps it. Since 5.1 the newest run of each kind keeps its whole pool of picks in `rec_items` (see Tuning below); older runs keep only the cards they showed.
 
 | Column | Type | Description |
 |---|---|---|
@@ -634,7 +634,7 @@ One row per computed list. After each save, only the newest 20 runs of each kind
 | kind | TEXT | `anime`, `film`, `tv`, `book`, `music_discover` (artists I've never played), `music_rediscover` (artists I played a lot who have gone quiet), or `everything` (the Across media list; older runs used the mixed-list shape). |
 | created_at | TEXT | When it was computed (UTC). |
 | params_json | TEXT | The recommendation settings used, as JSON. |
-| metrics_json | TEXT | Accuracy and diagnostic numbers. Usual anime retains `model_overall_bias` (my usual difference from the MAL mean), `held_out` (scored shows hidden from the model), and average whole-score errors in `model`, `community` (MAL alone), and `overall` (MAL plus my usual difference). Non-Usual rated lists carry the `selected_model` object described under Rating models and the lab below. `{}` for music. |
+| metrics_json | TEXT | Accuracy and diagnostic numbers. Usual anime retains `model_overall_bias` (my usual difference from the MAL mean), `held_out` (scored shows hidden from the model), and average whole-score errors in `model`, `community` (MAL alone), and `overall` (MAL plus my usual difference). Non-Usual rated lists carry the `selected_model` object described under Rating models and the lab below. Since 5.1 every rated list also stores `check` and, when Auto chose its model, `auto`; `music_discover` stores its own `check` (see Tuning below). `{}` for `music_rediscover`. |
 
 ### `rec_model_calibrations`
 
@@ -694,7 +694,7 @@ The suggestions in a run, best first.
 | facts_json | TEXT | JSON object of extra numbers for the card, `{}` for runs saved before it existed. `mal_mean`: the show's MAL mean, shown next to the prediction. `chance_8_plus`: the chance (0 to 1) that I'd give it an 8 or more, from how far my real scores landed from predictions made without them (5 folds); missing under 20 scored shows. `match_label`: "Strong match", "Good match", or "Worth a try", by thirds of the `music_discover` list. `best_match`: a `music_discover` pick's highest Last.fm similarity to any one artist I play (0 to 1), which the card shows as a percentage; runs saved before 4.0 don't have it and show the label alone. `fallback_image`: a Deezer photo the card switches to if the cover can't be downloaded. `details`: the numbers behind the reasons (vote counts, genre leans, match strength), shown as the card's tooltip. |
 
 ### `rec_dismissed`
-"Not interested". These are never suggested again. App state, not a taste signal unless the experimental "Learn a little from Not interested" setting is on (it reads only the dismissed titles themselves). A dismissal also hides the same item in other lists when `core_item_external_ids` records it there, and for anime every season of the same work (MAL's sequel and prequel links, followed both ways). A pick from the mixed list is stored under its own list.
+"Not interested". These are never suggested again. Also a gentle taste signal while "Learn a little from Not interested" is on, the default since 5.1 (it reads only the dismissed titles themselves). A dismissal also hides the same item in other lists when `core_item_external_ids` records it there, and for anime every season of the same work (MAL's sequel and prequel links, followed both ways). A pick from the mixed list is stored under its own list.
 
 | Column | Type | Description |
 |---|---|---|
@@ -718,6 +718,11 @@ with the four `rec_model_*` settings. A profile with fewer than twenty usable ra
 every medium stores the version silently. Decide later leaves it unanswered for the
 next launch; an in-memory guard prevents repeat offers in the same window. Raising the
 model set version makes the question eligible again without changing saved settings.
+
+Keys `rec_tuning:<kind>` hold each For You list's Tune controls as JSON (see Tuning below).
+Key `rec_models_auto` (value `1`) marks a profile whose rating-model settings were moved to
+5.1's defaults once: `usual` models to `auto`, Not interested learning on, and the recency
+and theme switches to `auto` unless they were on, in which case they became `on`.
 
 ### `recap_runs`
 One row per recap the app made by itself (the Rev page). A month's recap is made on the first launch or sync after the month ends and rebuilt during the next 14 days whenever its numbers change; after that it's final. Years work the same way, in January.
@@ -811,8 +816,10 @@ eight slides; months stay at most seven. `drift` follows the combined clock/year
 
 ## Optional recommendation experiments (3.0)
 
-`rec_dismissal_signal` and `rec_recent_ratings` are Advanced app_settings booleans, both false
-by default and included in rec_runs.params_json. They apply only to lists set to Usual.
+`rec_dismissal_signal` is an app_settings boolean, true by default since 5.1, and
+`rec_recent_ratings` a choice of `auto` (the default since 5.1), `on`, or `off`. Both are
+included in rec_runs.params_json and set in For You's Tune panel. They apply only to lists
+using Usual.
 The first subtracts 0.3 times a dismissed
 feature's count divided by count + shrinkage (genres 5, people 3), with the existing half
 weight on people. Studios, directors, creators, and authors use the same feature slot.
@@ -821,8 +828,10 @@ two calendar years weight 1.25 in the same slope, shift, and feature fit. Future
 unknown dates keep weight 1. MAL uses its last list edit as a proxy; TMDB uses its rating
 date; Hardcover's core source_updated_at is absent, so it is not assigned a made-up date.
 
-Each list set to Usual saves `experiments.dismissal` and `experiments.recency` in metrics_json, each
-with `enabled`, `off`, and `on`. Each check records `count` and `mae` on the existing 1 to 10
+Each list using Usual saves `experiments.dismissal` and `experiments.recency` in metrics_json, each
+with `setting`, `enabled`, `off`, and `on`. `setting` is the stored value; `enabled` says
+whether this run used the signal. On `auto` it is used only when `on`'s mae is at least
+0.01 below `off`'s. Each check records `count` and `mae` on the existing 1 to 10
 model scale, including doubled book stars. Each experiment is compared independently against
 both off. All use the same five folds by source id, fitting without held-out ratings. Under
 20 ratings, count is 0 and mae is null, rather than an invented accuracy. The ordinary
@@ -832,19 +841,21 @@ Music has no personal rating holdout and keeps its listening model.
 
 ## Rating models and the lab (3.1)
 
-Four Advanced choice settings in the Recommendations group select a model independently
-for each rated list. They live in `app_settings` and are included in
+Four choice settings, in each rated list's Tune panel since 5.1, select a model
+independently for each rated list. They live in `app_settings` and are included in
 `rec_runs.params_json`; changing one recomputes recommendations from the cache.
 
 | Setting | List | Default |
 |---|---|---|
-| `rec_model_anime` | Anime | `usual` |
-| `rec_model_film` | Films | `usual` |
-| `rec_model_tv` | TV | `usual` |
-| `rec_model_book` | Books | `usual` |
+| `rec_model_anime` | Anime | `auto` |
+| `rec_model_film` | Films | `auto` |
+| `rec_model_tv` | TV | `auto` |
+| `rec_model_book` | Books | `auto` |
 
-Each accepts `usual` (Usual), `details` (More details), `similar` (Similar titles), or
-`blend` (Blend). The latter three are experimental. Usual keeps the existing scores,
+Each accepts `auto` (Auto), `usual` (Usual), `details` (More details), `similar` (Similar
+titles), or `blend` (Blend). Auto, the default since 5.1, uses the model with the lowest
+held-out error among those whose paired check says it beats Usual, else Usual, from the
+same cached calibrations; below twenty ratings it is Usual. Usual keeps the existing scores,
 reasons, chances, and accuracy fields. The 3.0 dismissal, recency, and theme-transfer
 switches apply to Usual only.
 
@@ -870,8 +881,8 @@ request a recompute. Saved 3.1 runs that used an object under `model` are
 translated to `selected_model` when read, without rewriting the run. An old anime
 comparison without a cached summary also requests a recompute.
 
-`rec_items.facts_json.details` gains a sentence such as `Predicted by Similar titles,
-experimental.` on non-Usual lists. Seed and genre reasons still describe real ratings.
+`rec_items.facts_json.details` gains a sentence such as `Predicted by Similar titles.`
+on non-Usual lists (runs saved before 5.1 add `, experimental`). Seed and genre reasons still describe real ratings.
 Their `chance_8_plus`, or `chance_4_plus` for books, uses residuals from the selected
 model's own five folds, including hidden adult anime in the counts. Hidden adult titles
 and pictures are still withheld. Across media uses the complete scored candidate pools
@@ -918,7 +929,7 @@ use the separate term similarity described below.
 ### Across media
 
 The stored `rec_runs.kind` remains `everything`. New runs have `metrics_json.cross_media = 1`.
-The tab is Across media, marked Experimental, and includes anime, films, TV, and books.
+The tab is Across media and includes anime, films, TV, and books.
 Music's Discover and Rediscover lists keep their own behavior. A saved `everything` run
 without the cross-media marker is withheld as stale, including 3.0 and earlier 4.0-dev
 shapes. For You requests one cache-only background rebuild instead of showing that list.
@@ -953,8 +964,8 @@ Cross support sums seed weight times similarity over the strongest three eligibl
 Constants are fixed in code and are not fitted to a real profile.
 
 Picks rank by descending cross support, then descending standardized prediction above
-their medium's mean, with stable medium/item tie breaks. `mix_balance` remains an Advanced
-`app_settings` choice: `balanced` (default), `best`, or `rotation`. It is saved in
+their medium's mean, with stable medium/item tie breaks. `mix_balance` remains an
+`app_settings` choice, set by the order of media in Across media's Tune panel since 5.1: `balanced` (default), `best`, or `rotation`. It is saved in
 `params_json` only for `everything`. Balanced makes room in the first ten for unseen media
 within 1.0 support of the best remaining pick and limits same-medium streaks to two while
 alternatives remain. Best first follows the support ranking. Strict rotation cycles the
@@ -990,7 +1001,7 @@ Cross-media `metrics_json` stores:
 | Field | Meaning |
 |---|---|
 | `cross_media` | Integer 1, marking the new saved-run shape. Missing means stale. |
-| `experimental` | True. |
+| `experimental` | True. Kept for older readers; nothing shows it since 5.1. |
 | `visibility` | Current anime visibility stamp. |
 | `means_spreads` | Per-medium objects with rating `count`, native `mean`, and floored native `spread`; mean/spread are null without ratings. |
 | `balance` | The selected `mix_balance` value. |
@@ -1029,11 +1040,81 @@ held-out miss. This command never reads or writes cached calibrations.
 The read-only check's IDF corpus uses all cached titles in the four media. Ordinary
 recommendation recomputes use rated titles plus the current complete eligible scored pools.
 
-`rec_theme_transfer` remains an Advanced `app_settings` boolean, false by default, recorded
-with run parameters. It applies only to TV and book lists set to Usual. When on, those
+`rec_theme_transfer` is an `app_settings` choice of `auto` (the default since 5.1), `on`, or
+`off`, recorded with run parameters and set in the TV and Books Tune panels. It applies only
+to TV and book lists using Usual, and `auto` uses it on the same rule as recency. When on, those
 predictions add 5 times the other media's mean theme lean, multiplied by
 `10 / (own rated count + 10)`. The shift is on the 1 to 10 model scale and clipped to its
-limits, with book stars converted back afterwards. `facts_json.details` states the shift.
+limits, with book stars converted back afterwards. `facts_json.details` states the shift
+(`Theme adjustment: ...`; runs saved before 5.1 begin `Experimental theme adjustment`).
 `metrics_json.theme_transfer` stores enabled/off/on checks. Each fold removes held-out core
 items from the theme profile as well as the rating fit, including explicit cross-source
 identities. The two earlier experiments' separate checks always exclude transfer.
+
+## Tuning, Auto, and Reports checks (5.1)
+
+For You's Tune panel reorders and filters a saved pool at display time, with no network
+and no recompute. The newest run of each list keeps up to 400 picks in `rec_items`, best
+first, plus any further pick on my Plan to Watch, watchlist, or Want to Read; `rank` runs
+over the whole pool. Saving a newer run trims older runs of that kind back to `rec_count`
+items. The cards shown are the pool after the list's controls, cut to `rec_count`.
+
+Each pick's `facts_json.tune` holds what tuning reads: `crowd` (the crowd's score on the
+1 to 10 scale, book stars doubled), `year`, `length` (episodes, minutes, or pages),
+`popularity` (members, votes, ratings, or listeners), `genres` (top tags for music),
+anime's `type` and `sequel`, `saved` (on my Plan to Watch, watchlist, or Want to Read), and
+`outside` (none of its genres is one I lean toward; for music, a low tag fit). Music picks
+store `value` (their score times 10) instead of a crowd score.
+`facts_json.medium_ratings` on an Across media pick is that medium's rating count.
+
+`app_state` key `rec_tuning:<kind>` stores one list's controls as JSON, for `anime`,
+`film`, `tv`, `book`, `music_discover`, `music_rediscover`, and `everything`:
+
+| Field | Meaning |
+|---|---|
+| `taste` | 0 to 2. 0 is the crowd's score alone, 1 (default) my usual difference, 2 doubles it. |
+| `discovery` | -1 to 1. Toward well-known (-1) or lesser-known (1) picks, by log popularity. 0 by default. |
+| `era` | -1 to 1. Toward older (-1) or newer (1) titles. 0 by default. |
+| `wild` | `off`, `10`, or `5`: a wild card in every tenth or fifth slot. `5` by default. A wild card is an `outside` pick with at least a 0.3 chance of an 8 or more, when that chance is known. |
+| `boost` | Genres or tags to lift. |
+| `block` | Genres or tags never to show. |
+| `min_crowd` | Lowest crowd score on the medium's own scale (stars for books); 0 is no limit. |
+| `max_length` | Longest length; 0 is no limit. |
+| `sequels` | Anime only: show sequels and other seasons. |
+| `saved` | Show picks on my Plan to Watch, watchlist, or Want to Read. Anime starts from the old `rec_include_plan_to_watch`. |
+| `order` | Across media: `balanced`, `best`, or `rotation`. |
+
+A missing or unreadable value, or one out of range, is read as its default. Defaults
+reproduce the builders' own order.
+
+Each rated list's `metrics_json.check` compares its model's held-out predictions with the
+crowd's score alone on the same ratings, for the card at the bottom of its Reports page:
+`count`, and `model` and `crowd` objects each with `within_one` (share within one point,
+or half a star for books), `top_hits`, and `mae`, all on the 1 to 10 scale; under twenty
+ratings only `count`. `auto` is `true` when Auto chose the
+list's model. `music_discover`'s `check` hides the last 90 days of plays, rebuilds
+Discover from the plays before them, and counts the artists I started playing in those
+days (three plays or more, never played before): `started`, `reachable` (among the
+suggestions at all), and how many land in the first `count` (`model_found`) and in the
+first `pool` (400, `model_in_pool`), with `plain_found` and `plain_in_pool` for similar
+artists alone. With no seeds or no new artists it stores `started` and null counts.
+
+Discover music scores a suggested artist by its Last.fm similarity to the artists I play,
+each weighted by the square root of its recent plays relative to my most played artist,
+times 0.6 plus up to 0.4 for how well its top tags match mine (the median fit when it has
+no tags). Sync looks up the top tags of up to
+60 suggested artists, best first, recorded in `stg_lastfm_artist_fetches` as
+`artist.gettoptags` and fetched again after 30 days.
+
+### More like this (5.1)
+
+More like this adds no table. It reads the similar links already saved for suggestions:
+`stg_mal_anime_recommendations` (by `num_recommendations`), `stg_tmdb_movie_recommendations`
+and `stg_tmdb_tv_recommendations` (by `position`), `stg_hardcover_books.similar_json` (in
+order), and `stg_lastfm_similar_artists` (by `match`). Nothing it shows is saved as a run.
+When a title has no saved links and was not asked about in the last 30 days, it asks once,
+writing the same rows enrichment writes: MAL's details for the show (`stg_mal_anime_details`),
+TMDB's recommendations (`stg_tmdb_fetches`), Last.fm's artist.getsimilar
+(`stg_lastfm_artist_fetches`), or Hardcover's `graphql:Similar` page, which saves the book's
+details and `similar_json`, then one `graphql:Books` page for the similar books not looked up
+yet. Each ask is one `sync_runs` row with mode `enrich`.

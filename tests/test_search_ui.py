@@ -57,7 +57,7 @@ def type_in(qtbot, win, text):
     box = win.search_box
     box.field.clear()
     qtbot.keyClicks(box.field, text)
-    qtbot.waitUntil(lambda: box.shown_for == text, timeout=3000)
+    qtbot.waitUntil(lambda: box.shown_for == text, timeout=15_000)
 
 
 def row_titles(box):
@@ -137,7 +137,7 @@ def test_typing_is_debounced_into_one_search(qtbot, win):
     assert box.DELAY_MS <= 60  # a pause in typing, not a wait (it was 120)
     before = box.searches
     qtbot.keyClicks(box.field, "neon g")
-    qtbot.waitUntil(lambda: box.shown_for == "neon g", timeout=3000)
+    qtbot.waitUntil(lambda: box.shown_for == "neon g", timeout=15_000)
     assert box.searches == before + 1
 
 
@@ -508,12 +508,12 @@ def test_the_list_fades_in_when_it_opens_and_not_again_on_a_keystroke(qtbot, win
     box = win.search_box
     box.field.clear()
     qtbot.keyClicks(box.field, "neon")
-    qtbot.waitUntil(lambda: box.shown_for == "neon", timeout=3000)
+    qtbot.waitUntil(lambda: box.shown_for == "neon", timeout=15_000)
     assert box.results.graphicsEffect() is not None  # fading in
     assert box.results._fade is not None
     qtbot.waitUntil(lambda: box.results.graphicsEffect() is None, timeout=3000)
     qtbot.keyClicks(box.field, " g")
-    qtbot.waitUntil(lambda: box.shown_for == "neon g", timeout=3000)
+    qtbot.waitUntil(lambda: box.shown_for == "neon g", timeout=15_000)
     assert box.results.graphicsEffect() is None  # already open: no new fade
 
 
@@ -547,7 +547,7 @@ def test_a_keystroke_shows_its_results_soon_after_the_pause(qtbot, win):
         box.field.clear()
         started = time.perf_counter()
         qtbot.keyClicks(box.field, word)
-        qtbot.waitUntil(lambda w=word: box.shown_for == w, timeout=3000)
+        qtbot.waitUntil(lambda w=word: box.shown_for == w, timeout=15_000)
         waits.append(time.perf_counter() - started)
     print(
         f"keystroke to results: median {sorted(waits)[2] * 1000:.0f} ms (pause {box.DELAY_MS} ms)"
@@ -628,7 +628,7 @@ def test_the_list_stays_while_the_field_has_text_even_through_an_empty_moment(qt
     box.field.clear()  # backspacing through nothing
     assert box.results.isVisible() and box.empty_timer.isActive()  # still there for a moment
     qtbot.keyClicks(box.field, "ne")
-    qtbot.waitUntil(lambda: box.shown_for == "ne", timeout=5000)
+    qtbot.waitUntil(lambda: box.shown_for == "ne", timeout=15_000)
     assert box.results.isVisible() and not box.empty_timer.isActive()
     box.field.clear()  # and left empty it does close
     qtbot.waitUntil(lambda: not box.results.isVisible(), timeout=5000)

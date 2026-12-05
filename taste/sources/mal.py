@@ -450,11 +450,13 @@ def _upsert_stg_list_entry(
     """Upsert one list entry. Returns ('inserted', 'updated', or 'unchanged') and the
     entry as it was before this sync (None for an entry seen for the first time)."""
     watched = ls.get("num_episodes_watched")
+    # Never below 0: a negative count would read as episodes un-watched.
+    watched = 0 if watched is None else max(0, as_int(watched, "episodes watched"))
     tags = ls.get("tags")
     values = {
         "status": as_str(ls.get("status"), "status"),
         "score": opt_int(ls.get("score")) or None,  # MAL uses 0 for "not scored"
-        "num_episodes_watched": 0 if watched is None else as_int(watched, "episodes watched"),
+        "num_episodes_watched": watched,
         "is_rewatching": int(bool(ls.get("is_rewatching"))),
         "num_times_rewatched": opt_int(ls.get("num_times_rewatched")),
         "priority": opt_int(ls.get("priority")),

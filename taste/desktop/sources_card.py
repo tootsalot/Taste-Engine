@@ -260,7 +260,10 @@ class SourcesCard(Card):
             field.clear()
         if not profile_id:
             return
-        conn = self.ctx.connect(profile_id)
+        try:
+            conn = self.ctx.connect(profile_id)
+        except ProfileError:
+            return  # deleted meanwhile; the window reloads the list
         try:
             for source, field in self.usernames.items():
                 self.saved_usernames[source] = settings.get(conn, USERNAMES[source])
@@ -393,7 +396,10 @@ class SourcesCard(Card):
         if source in USERNAMES:
             key = USERNAMES[source]
             value = self.usernames[source].text()
-            conn = self.ctx.connect(self.profile_id)
+            try:
+                conn = self.ctx.connect(self.profile_id)
+            except ProfileError:
+                return  # deleted meanwhile; the window reloads the list
             try:
                 typed = settings.validate(key, value)
                 if typed != settings.get(conn, key):
@@ -499,6 +505,13 @@ class SourcesCard(Card):
         factory = self.ctx.client_factory
         return factory(secrets) if factory is not None else HttpClient(secrets=secrets)
 
+    @staticmethod
+    def _close(client) -> None:
+        """Close a sign-in's client once its last step is over (its session holds sockets)."""
+        close = getattr(client, "close", None)
+        if close is not None:
+            close()
+
     def _run_tmdb(self, call, then, profile_id: str | None = None) -> CallWorker:
         worker = CallWorker(call)
         # Deleting the profile waits for its sign-in call (see SettingsPage.delete_profile).
@@ -529,21 +542,27 @@ class SourcesCard(Card):
             workers[0].wait()
             if self.profile_id != profile_id:
                 # The approval would be for a profile that is no longer on screen.
+                self._close(client)
                 self.refresh_status()
                 return
             if token is None:
+                self._close(client)
                 self._tmdb_problem(f"TMDB said no: {error}")
                 return
             url = tmdb.approve_url(token)
             if not (approve or self._approve_in_browser)(url):
+                self._close(client)
                 self.say("")
                 self.refresh_status()
                 return
-            workers.append(
-                self._run_tmdb(
-                    lambda: tmdb.access_token(client, read_token, token), connected, profile_id
-                )
-            )
+
+            def swap():
+                try:
+                    return tmdb.access_token(client, read_token, token)
+                finally:
+                    self._close(client)
+
+            workers.append(self._run_tmdb(swap, connected, profile_id))
 
         def connected(result, error: str) -> None:
             workers[-1].wait()
@@ -614,6 +633,7 @@ class SourcesCard(Card):
         def revoked(_result, _error: str) -> None:
             # Forgotten here either way; TMDB forgetting it too is a courtesy.
             workers[0].wait()
+            self._close(client)
             self.refresh_status()
 
         workers.append(self._run_tmdb(lambda: tmdb.revoke(client, read_token, user_token), revoked))
@@ -648,20 +668,25 @@ class SourcesCard(Card):
         workers: list[CallWorker] = []
 
         def sign_in_and_swap():
-            code = sign_in.wait()
-            tokens = hardcover_auth.exchange(client, sign_in, code, now)
-            client.secrets += [tokens.access, tokens.refresh]
-            return tokens, hardcover.me(client, tokens.access)[1]
+            try:
+                code = sign_in.wait()
+                tokens = hardcover_auth.exchange(client, sign_in, code, now)
+                client.secrets += [tokens.access, tokens.refresh]
+                return tokens, hardcover.me(client, tokens.access)[1]
+            finally:
+                self._close(client)
 
         def done(result, error: str) -> None:
             workers[0].wait()
             if self.sign_in is sign_in:  # a switch may have started another one since
                 self.sign_in = None
             here = self.profile_id == profile_id
+            # Whatever happened, the profile on screen gets its buttons back: the sign-in
+            # disabled them, and a switch or a deletion meanwhile used to leave them off.
+            self.refresh_status()
             if result is None:
                 if here:
                     stopped = error == "Stopped."
-                    self.refresh_status()
                     self.say("" if stopped else f"Not connected: {error}", ok=stopped)
                 return
             tokens, username = result
@@ -723,6 +748,7 @@ class SourcesCard(Card):
         def revoked(_result, _error: str) -> None:
             # Forgotten here either way; Hardcover forgetting it too is a courtesy.
             workers[0].wait()
+            self._close(client)
             self.refresh_status()
 
         workers.append(self._run_hardcover(lambda: hardcover_auth.revoke(client, refresh), revoked))

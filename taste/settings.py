@@ -67,12 +67,19 @@ REC_MODELS = {
     "similar": "Similar titles",
     "blend": "Blend",
 }
+# What a list's model setting can hold: Auto picks one of REC_MODELS for each list.
+REC_MODEL_CHOICES = {"auto": "Auto", **REC_MODELS}
+SIGNAL_CHOICES = {"auto": "Auto (on where it helps)", "on": "On", "off": "Off"}
 MIX_BALANCE = {
     "balanced": "Balanced",
     "best": "Best first",
     "rotation": "Strict rotation",
 }
 REC_MODEL_DESCRIPTIONS = {
+    "auto": (
+        "Checks each model on your own ratings, list by list, and uses the one that "
+        "guessed them best. Usual stays unless another is clearly better."
+    ),
     "usual": (
         "Starts from the crowd's score and adjusts for how you usually differ from it, "
         "plus the genres and studios you rate higher or lower."
@@ -85,13 +92,11 @@ REC_MODEL_DESCRIPTIONS = {
     "blend": "Mixes the three above, weighted by how well each did on your ratings.",
 }
 REC_MODEL_HELP = " ".join(
-    f"{REC_MODELS[name]}: {description}" for name, description in REC_MODEL_DESCRIPTIONS.items()
+    f"{REC_MODEL_CHOICES[name]}: {description}"
+    for name, description in REC_MODEL_DESCRIPTIONS.items()
 )
 REC_MODEL_HELP += (
-    " The three alternatives to Usual are experimental. "
-    "Checks use cached ratings and details, as in the lab. "
-    "The startup question chooses one model for all four lists. "
-    "This Advanced setting changes only this list."
+    " Checks use cached ratings and details, as in the lab. This setting changes only this list."
 )
 DASHBOARD_CARDS = {
     "taste": "Your taste",
@@ -406,9 +411,9 @@ SETTINGS: list[Setting] = [
         "rec_model_anime",
         "Anime rating model",
         "choice",
-        "usual",
+        "auto",
         REC_MODEL_HELP,
-        choices=REC_MODELS,
+        choices=REC_MODEL_CHOICES,
         group="Recommendations",
         advanced=True,
     ),
@@ -416,9 +421,9 @@ SETTINGS: list[Setting] = [
         "rec_model_film",
         "Film rating model",
         "choice",
-        "usual",
+        "auto",
         REC_MODEL_HELP,
-        choices=REC_MODELS,
+        choices=REC_MODEL_CHOICES,
         group="Recommendations",
         advanced=True,
     ),
@@ -426,9 +431,9 @@ SETTINGS: list[Setting] = [
         "rec_model_tv",
         "TV rating model",
         "choice",
-        "usual",
+        "auto",
         REC_MODEL_HELP,
-        choices=REC_MODELS,
+        choices=REC_MODEL_CHOICES,
         group="Recommendations",
         advanced=True,
     ),
@@ -436,39 +441,44 @@ SETTINGS: list[Setting] = [
         "rec_model_book",
         "Book rating model",
         "choice",
-        "usual",
+        "auto",
         REC_MODEL_HELP,
-        choices=REC_MODELS,
+        choices=REC_MODEL_CHOICES,
         group="Recommendations",
         advanced=True,
     ),
     Setting(
         "rec_dismissal_signal",
-        "Learn a little from Not interested (experimental)",
+        "Learn a little from Not interested",
         "bool",
-        False,
-        "Pull down genres and credited people shared with dismissed picks. "
-        "Only lists set to Usual use this signal.",
+        True,
+        "Pull down genres and credited people a little when they're shared with picks you "
+        "said Not interested to, and with anime and books you dropped without rating. "
+        "Only lists using Usual use this signal.",
         group="Recommendations",
         advanced=True,
     ),
     Setting(
         "rec_recent_ratings",
-        "Give recent ratings more weight (experimental)",
-        "bool",
-        False,
+        "Give recent ratings more weight",
+        "choice",
+        "auto",
         "Weight dated ratings from the last two years 25% more. MAL uses the last list edit. "
-        "Undated ratings keep their usual weight. Only lists set to Usual use this signal.",
+        "Undated ratings keep their usual weight. Auto turns it on only for a list where it "
+        "predicts your held-out ratings better. Only lists using Usual use this signal.",
+        choices=SIGNAL_CHOICES,
         group="Recommendations",
         advanced=True,
     ),
     Setting(
         "rec_theme_transfer",
-        "Borrow themes for TV and books (experimental)",
-        "bool",
-        False,
+        "Borrow themes for TV and books",
+        "choice",
+        "auto",
         "Let sparse TV and book ratings borrow a little theme evidence from other media. "
-        "Only lists set to Usual use this signal.",
+        "Auto turns it on only for a list where it predicts your held-out ratings better. "
+        "Only lists using Usual use this signal.",
+        choices=SIGNAL_CHOICES,
         group="Recommendations",
         advanced=True,
     ),
@@ -682,6 +692,9 @@ def _validate_multichoice(setting: Setting, raw: Any) -> str:
     return ",".join(key for key in choices if key in picked)
 
 
+AUTO_MODELS_KEY = "rec_models_auto"  # app_state: profiles moved from Usual to Auto
+
+
 def ensure_defaults(conn: sqlite3.Connection) -> None:
     """Insert any missing settings with their defaults. Report views rely on every row existing."""
     now = utc_now()
@@ -691,6 +704,43 @@ def ensure_defaults(conn: sqlite3.Connection) -> None:
             "ON CONFLICT (setting_key) DO NOTHING",
             (setting.key, _to_text(setting, setting.default), now),
         )
+    _move_models_to_auto(conn, now)
+
+
+def _move_models_to_auto(conn: sqlite3.Connection, now: str) -> None:
+    """Once per profile, the recommendation defaults of 5.1: a list still on Usual, the
+    default before Auto existed, moves to Auto, which keeps Usual unless another model is
+    clearly better on that list (a list set to another model stays as it was chosen),
+    learning from Not interested, off by default before, is turned on, and the recency and
+    theme switches move to Auto unless I had turned them on."""
+    done = conn.execute(
+        "SELECT 1 FROM app_state WHERE state_key = ?", (AUTO_MODELS_KEY,)
+    ).fetchone()
+    if done:
+        return
+    conn.execute(
+        "UPDATE app_settings SET setting_value = 'auto', updated_at = ? "
+        "WHERE setting_value = 'usual' AND setting_key IN "
+        "('rec_model_anime', 'rec_model_film', 'rec_model_tv', 'rec_model_book')",
+        (now,),
+    )
+    conn.execute(
+        "UPDATE app_settings SET setting_value = '1', updated_at = ? "
+        "WHERE setting_key = 'rec_dismissal_signal'",
+        (now,),
+    )
+    # The two old on/off switches became Auto, On, or Off: one I turned on stays on.
+    conn.execute(
+        "UPDATE app_settings SET setting_value = CASE setting_value WHEN '1' THEN 'on' "
+        "ELSE 'auto' END, updated_at = ? "
+        "WHERE setting_key IN ('rec_recent_ratings', 'rec_theme_transfer')",
+        (now,),
+    )
+    conn.execute(
+        "INSERT INTO app_state (state_key, state_value, updated_at) VALUES (?, '1', ?) "
+        "ON CONFLICT (state_key) DO NOTHING",
+        (AUTO_MODELS_KEY, now),
+    )
 
 
 def get(conn: sqlite3.Connection, key: str) -> Any:

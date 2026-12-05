@@ -327,12 +327,15 @@ def music_world(conn, make_client):
 def test_discover_scores_by_similarity_and_recent_plays(conn, music_world):
     recommend.dismiss(conn, "artist", "example dismissed z")
     discover, _ = recommend.music_recommendations(conn, NOW_DT)
-    # Seed One has weight 10 (the top, so 1.0); Seed Two 2.5 (so 0.25).
-    # X: 1.0 * 0.8 + 0.25 * 0.6 = 0.95.  Y: 1.0 * 0.5.  W: 0.25 * 1.0.
+    # Seed One has weight 10 (the top, so a share of 1.0); Seed Two 2.5 (0.25). Each
+    # counts by the square root of its share, so Seed Two counts 0.5, not 0.25:
+    # X: 1.0 * 0.8 + 0.5 * 0.6 = 1.1.  Y: 1.0 * 0.5.  W: 0.5 * 1.0.
+    # No suggested artist has tags yet, so each gets the typical fit and the scores are
+    # the sums over the best one's: X 1.0, W and Y 0.5 / 1.1 (a tie, broken by name).
     assert [(r.title, r.score) for r in discover] == [
-        ("Example New X", 0.95),
-        ("Example New Y", 0.5),
-        ("Example New W", 0.25),
+        ("Example New X", 1.0),
+        ("Example New W", 0.455),
+        ("Example New Y", 0.455),
     ]
     x = discover[0]
     assert x.subtitle == "Sounds like 2 artists you play"
@@ -344,12 +347,30 @@ def test_discover_scores_by_similarity_and_recent_plays(conn, music_world):
         "Worth a try",
     ]
     assert x.facts["details"] == [
-        "Match strength 0.95: how similar it is to artists you play, weighted by how "
-        "much you play them."
+        "Match strength 1.00: how similar it is to artists you play, counting the ones you "
+        "play most a little less so one artist doesn't decide the list, times how well its "
+        "tags fit yours."
     ]
-    assert discover[1].reasons == ["Close to Example Seed One (50% similar), an artist you play."]
+    assert discover[2].reasons == ["Close to Example Seed One (50% similar), an artist you play."]
     assert x.url == "https://www.last.fm/music/Example+New+X"
     assert x.image_url is None  # no cover until fetch_artist_covers runs
+
+
+def test_discover_prefers_artists_whose_tags_fit_mine(conn, music_world):
+    # The seeds are tagged dream pop and night (the fake's tags). W shares them; Y doesn't.
+    for key, tag in (("example new w", "dream pop"), ("example new y", "death metal")):
+        conn.execute(
+            "INSERT INTO stg_lastfm_artist_tags (artist_key, tag, tag_count) VALUES (?, ?, 100)",
+            (key, tag),
+        )
+    discover, _ = recommend.music_recommendations(conn, NOW_DT)
+    scores = {r.title: r.score for r in discover}
+    assert scores["Example New W"] > scores["Example New Y"]  # tied before the tags
+    w = next(r for r in discover if r.title == "Example New W")
+    assert "Its tags fit yours" in w.facts["details"][1]
+    assert w.facts["tune"]["genres"] == ["dream pop"]
+    y = next(r for r in discover if r.title == "Example New Y")
+    assert y.facts["tune"]["outside"] is True  # a poor fit: wild card material
 
 
 def test_best_match_stays_a_share_when_the_score_passes_one(conn, music_world):
@@ -358,12 +379,38 @@ def test_best_match_stays_a_share_when_the_score_passes_one(conn, music_world):
     )
     discover, _ = recommend.music_recommendations(conn, NOW_DT)
     x = discover[0]
-    # 1.0 * 0.9 + 0.25 * 0.9 ranks it, but no seed is more than 90% similar.
-    assert x.score == 1.125
+    # 1.0 * 0.9 + 0.5 * 0.9 ranks it first, but no seed is more than 90% similar.
+    assert x.score == 1.0
     assert x.facts["best_match"] == 0.9
     best = {r.title: r.facts["best_match"] for r in discover}
     assert best["Example New Y"] == 0.5
     assert best["Example New W"] == 1.0
+
+
+def test_music_check_counts_artists_i_started_playing(conn, music_world):
+    from taste.recommend import music_model
+
+    # A second after NOW, the last 90 days hold only Seed One's plays (10, first heard
+    # then), so Seed One is the one artist "started". The plays before are Seed Two's
+    # and the older ones; Seed Two lists Seed One as similar, so both orders find it.
+    conn.execute(
+        "INSERT INTO stg_lastfm_similar_artists (artist_key, similar_key, similar_name, match) "
+        "VALUES ('example seed two', 'example seed one', 'Example Seed One', 0.9)"
+    )
+    result = music_model.check(conn, NOW + 1, 50, 30)
+    assert result == {
+        "started": 1,
+        "reachable": 1,
+        "count": 30,
+        "model_found": 1,
+        "plain_found": 1,
+        "pool": 400,
+        "model_in_pool": 1,
+        "plain_in_pool": 1,
+    }
+    # Nothing to find without a similar-artist link to it.
+    conn.execute("DELETE FROM stg_lastfm_similar_artists WHERE similar_key = 'example seed one'")
+    assert music_model.check(conn, NOW + 1, 50, 30)["model_found"] == 0
 
 
 def test_artists_i_already_play_are_never_discovered(conn, music_world):

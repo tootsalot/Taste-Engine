@@ -46,6 +46,7 @@ RELATED_KINDS = {
     "full_story",
 }
 HALF_LIFE_DAYS = 90  # a play from 90 days ago counts half as much as one today
+TAGGED_SUGGESTIONS = 60  # suggested artists whose tags are looked up, best first
 ARTIST_NOT_FOUND = 6  # Last.fm error code
 STOPPED_MESSAGE = "stopped before it finished"
 
@@ -395,24 +396,32 @@ def artist_key(name: str) -> str:
 
 
 def artist_weights(
-    conn: sqlite3.Connection, now_unix: int, days: int = 365
+    conn: sqlite3.Connection,
+    now_unix: int,
+    days: int = 365,
+    *,
+    half_life: float = HALF_LIFE_DAYS,
+    before: bool = False,
 ) -> dict[str, tuple[str, float, int, int]]:
     """{artist_key: (display name, recency-weighted plays, plays, last play unix)}.
 
-    Plays within `days` count, each weighted by 0.5 ** (age / 90 days).
+    Plays within `days` count, each weighted by 0.5 ** (age / half_life days). With
+    `before`, only plays before now_unix count, as if it were then (music's check).
     """
     since = now_unix - days * 86400
+    until = now_unix if before else 2**62
     result: dict[str, list] = {}
     for name, played in conn.execute(
         "SELECT c.name, e.occurred_at_unix FROM core_behavior_events e "
         "JOIN core_item_creators ic ON ic.item_id = e.item_id AND ic.role = 'artist' "
         "AND ic.source = 'lastfm' JOIN core_creators c ON c.creator_id = ic.creator_id "
-        "WHERE e.source = 'lastfm' AND e.event_type = 'play' AND e.occurred_at_unix >= ?",
-        (since,),
+        "WHERE e.source = 'lastfm' AND e.event_type = 'play' AND e.occurred_at_unix >= ? "
+        "AND e.occurred_at_unix < ?",
+        (since, until),
     ):
         entry = result.setdefault(artist_key(name), [name, 0.0, 0, 0])
         age_days = max(now_unix - played, 0) / 86400
-        entry[1] += 0.5 ** (age_days / HALF_LIFE_DAYS)
+        entry[1] += 0.5 ** (age_days / half_life)
         entry[2] += 1
         entry[3] = max(entry[3], played)
     return {k: tuple(v) for k, v in result.items()}
@@ -508,6 +517,67 @@ def _lastfm_store(
     return response.data
 
 
+SIMILAR_LIMIT = 30  # similar artists asked for per artist
+
+
+def _save_similar(
+    conn: sqlite3.Connection, run: SyncRun, key: str, answer: LastfmAnswer, now: datetime
+) -> None:
+    """Replace one artist's similar artists with an artist.getsimilar answer (inside the
+    caller's transaction) and note when it was asked."""
+    similar = _lastfm_store(conn, run, "artist.getsimilar", answer)
+    conn.execute("DELETE FROM stg_lastfm_similar_artists WHERE artist_key = ?", (key,))
+    for a in _entries(similar, "similarartists", "artist"):
+        if not a.get("name"):
+            continue
+        conn.execute(
+            "INSERT INTO stg_lastfm_similar_artists (artist_key, similar_key, "
+            "similar_name, similar_mbid, match) VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT (artist_key, similar_key) DO NOTHING",
+            (
+                key,
+                artist_key(a["name"]),
+                a["name"],
+                a.get("mbid") or "",
+                float(a.get("match") or 0),
+            ),
+        )
+    _mark_fetched(conn, key, "artist.getsimilar", now)
+
+
+def fetch_similar_now(
+    conn: sqlite3.Connection,
+    client: HttpClient,
+    cfg: LastfmSettings,
+    name: str,
+    *,
+    now: datetime | None = None,
+) -> None:
+    """Similar artists for one artist, asked for by More like this: the same request and
+    rows as the enrichment below, so it is fetched once. An artist Last.fm doesn't know is
+    noted as asked; any other failure raises ApiError and records nothing."""
+    now = now or datetime.now(timezone.utc)
+    lastfm.limit_retries(client)
+    client.max_retries = min(client.max_retries, 1)
+    run = SyncRun(conn, lastfm.SOURCE, "enrich")
+    try:
+        answer = _lastfm_fetch(client, cfg, "artist.getsimilar", name, {"limit": SIMILAR_LIMIT})
+        with transaction(conn):
+            _save_similar(conn, run, artist_key(name), answer, now)
+            run.rows_fetched += 1
+            run.save()
+        run.finish("success")
+    except ApiError as exc:
+        run.finish("failed", str(exc))
+        raise
+    except Exception as exc:
+        run.finish("failed", client.redact(f"{type(exc).__name__}: {exc}"))
+        raise
+    except BaseException:
+        _stopped(run)
+        raise
+
+
 def enrich_lastfm(
     conn: sqlite3.Connection,
     client: HttpClient,
@@ -531,27 +601,12 @@ def enrich_lastfm(
         for i, key in enumerate(todo, 1):
             name = weights[key][0]
             # Both answers first: the artist's rows are written together or not at all.
-            similar_answer = _lastfm_fetch(client, cfg, "artist.getsimilar", name, {"limit": 30})
+            similar_answer = _lastfm_fetch(
+                client, cfg, "artist.getsimilar", name, {"limit": SIMILAR_LIMIT}
+            )
             tags_answer = _lastfm_fetch(client, cfg, "artist.gettoptags", name, {})
             with transaction(conn):
-                similar = _lastfm_store(conn, run, "artist.getsimilar", similar_answer)
-                conn.execute("DELETE FROM stg_lastfm_similar_artists WHERE artist_key = ?", (key,))
-                for a in _entries(similar, "similarartists", "artist"):
-                    if not a.get("name"):
-                        continue
-                    conn.execute(
-                        "INSERT INTO stg_lastfm_similar_artists (artist_key, similar_key, "
-                        "similar_name, similar_mbid, match) VALUES (?, ?, ?, ?, ?) "
-                        "ON CONFLICT (artist_key, similar_key) DO NOTHING",
-                        (
-                            key,
-                            artist_key(a["name"]),
-                            a["name"],
-                            a.get("mbid") or "",
-                            float(a.get("match") or 0),
-                        ),
-                    )
-                _mark_fetched(conn, key, "artist.getsimilar", now)
+                _save_similar(conn, run, key, similar_answer, now)
                 tags = _lastfm_store(conn, run, "artist.gettoptags", tags_answer)
                 conn.execute("DELETE FROM stg_lastfm_artist_tags WHERE artist_key = ?", (key,))
                 for t in [t for t in _entries(tags, "toptags", "tag") if t.get("name")][:10]:
@@ -707,6 +762,57 @@ def fetch_artist_info(
                         _stamp(now),
                     ),
                 )
+            count += 1
+        run.finish("success")
+    except ApiError as exc:
+        run.finish("failed", str(exc))
+    except Exception as exc:
+        run.finish("failed", client.redact(f"{type(exc).__name__}: {exc}"))
+        raise
+    except BaseException:
+        _stopped(run)
+        raise
+    return count
+
+
+def fetch_artist_tags(
+    conn: sqlite3.Connection,
+    client: HttpClient,
+    cfg: LastfmSettings,
+    names: Iterable[str],
+    now: datetime | None = None,
+) -> int:
+    """Top tags for suggested artists (artist.gettoptags), so Discover music can tell how
+    well they fit my tags. Cached 30 days, like the tags of the artists I play."""
+    now = now or datetime.now(timezone.utc)
+    cutoff = _cutoff(now)
+    fresh = {
+        r[0]
+        for r in conn.execute(
+            "SELECT artist_key FROM stg_lastfm_artist_fetches "
+            "WHERE method = 'artist.gettoptags' AND fetched_at >= ?",
+            (cutoff,),
+        )
+    }
+    todo = _to_fetch(names, fresh)
+    if not todo:
+        return 0
+    lastfm.limit_retries(client)
+    run = SyncRun(conn, lastfm.SOURCE, "enrich")
+    count = 0
+    try:
+        for key, name in todo.items():
+            answer = _lastfm_fetch(client, cfg, "artist.gettoptags", name, {})
+            with transaction(conn):
+                tags = _lastfm_store(conn, run, "artist.gettoptags", answer)
+                conn.execute("DELETE FROM stg_lastfm_artist_tags WHERE artist_key = ?", (key,))
+                for t in [t for t in _entries(tags, "toptags", "tag") if t.get("name")][:10]:
+                    conn.execute(
+                        "INSERT INTO stg_lastfm_artist_tags (artist_key, tag, tag_count) "
+                        "VALUES (?, ?, ?) ON CONFLICT (artist_key, tag) DO NOTHING",
+                        (key, t["name"].lower(), int(t.get("count") or 0)),
+                    )
+                _mark_fetched(conn, key, "artist.gettoptags", now)
             count += 1
         run.finish("success")
     except ApiError as exc:

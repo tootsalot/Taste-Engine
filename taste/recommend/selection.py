@@ -19,6 +19,10 @@ from taste.recommend import candidates
 from taste.recommend.candidates import Facts, Rows
 from taste.recommend.model import MIN_RESIDUALS, whole_score
 
+# Changes when Usual's predictions change (5.1: films, TV, and books fit their own
+# shrinkage), so saved checks made by the older Usual are made again.
+USUAL_VERSION = 2
+
 
 @dataclass(frozen=True)
 class SelectedModel:
@@ -54,7 +58,7 @@ def _fingerprint(conn: sqlite3.Connection, medium: str, name: str, rows: Rows, f
             )
             if row[0] in rated and row[1] in rated
         )
-    payload = [recommend.MODEL_SET_VERSION, medium, name, rows, metadata, links]
+    payload = [recommend.MODEL_SET_VERSION, USUAL_VERSION, medium, name, rows, metadata, links]
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
@@ -309,6 +313,51 @@ def fit_selected(
                 if values
                 else None
             )
-    return SelectedModel(
-        predict, residuals, metrics, f"Predicted by {settings.REC_MODELS[name]}, experimental."
-    )
+    return SelectedModel(predict, residuals, metrics, f"Predicted by {settings.REC_MODELS[name]}.")
+
+
+def crowd_check(predictions: list, scored: Rows) -> dict[str, Any]:
+    """A list's model on ratings it never saw (each predicted from the other four folds),
+    beside the crowd score alone, on the same titles. Reports shows it. Every number is
+    on the 10-point scale (books in doubled stars)."""
+    from taste.recommend import lab
+
+    crowd = {key: value for key, _, value in scored}
+    mine = [(key, score, guess) for key, score, guess in predictions if key in crowd]
+    if len(mine) < MIN_RESIDUALS:
+        return {"count": len(mine)}
+    alone = [(key, score, crowd[key]) for key, score, _ in mine]
+
+    def block(values: list) -> dict[str, float]:
+        errors = [abs(score - guess) for _, score, guess in values]
+        return {
+            "within_one": round(sum(error <= 1 for error in errors) / len(errors), 3),
+            "top_hits": round(lab.top_hits(values), 3),
+            "mae": round(mean(errors), 3),
+        }
+
+    return {"count": len(mine), "model": block(mine), "crowd": block(alone)}
+
+
+AUTO_CANDIDATES = ("details", "similar", "blend")
+
+
+def auto_choice(conn: sqlite3.Connection, medium: str, rows: Rows, facts: Facts) -> str:
+    """The model Auto uses for one list: the alternative with the lowest held-out error
+    whose paired check says it beats Usual (its whole interval below zero), else Usual.
+
+    Uses the same cached five-fold calibrations as the lab, so a list whose ratings and
+    details haven't changed fits nothing new. Under MIN_RESIDUALS ratings it's Usual."""
+    if len(rows) < MIN_RESIDUALS:
+        return "usual"
+    calibration(conn, medium, "usual", rows, facts)  # the baseline the others reuse
+    best, best_error = "usual", None
+    for name in AUTO_CANDIDATES:
+        saved = calibration(conn, medium, name, rows, facts)
+        summary_ = saved.get("summary") or {}
+        if summary_.get("verdict") != "better" or not saved["selected"]:
+            continue
+        error = mean(abs(mine - guess) for _, mine, guess in saved["selected"])
+        if best_error is None or error < best_error:
+            best, best_error = name, error
+    return best

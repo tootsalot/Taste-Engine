@@ -46,7 +46,7 @@ def test_model_note_uses_shared_plain_accuracy_and_paired_verdict(kind, name):
 def test_sparse_model_note_reports_the_count_without_accuracy_numbers(kind, count):
     metrics = {"selected_model": {"name": "blend"}}
     text = model_note(kind, metrics, summary(count))
-    assert text.startswith("Blend (experimental):")
+    assert text.startswith("Blend:")
     assert re.findall(r"\d+(?:\.\d+)?", text) == [str(count)]
     assert "Not enough ratings to check yet" in text
     assert "Usual" not in text
@@ -86,7 +86,7 @@ def test_page_uses_cached_accuracy_for_the_saved_model_in_each_rated_medium(wind
     assert seen == [(kind, "similar") for kind in ("anime", "film", "tv", "book")]
     for kind in ("anime", "film", "tv", "book"):
         note = window.for_you.lists[kind].note
-        assert note.text().startswith("Similar titles (experimental):")
+        assert note.text().startswith("Similar titles:")
         assert note.textFormat() == Qt.TextFormat.PlainText
         assert "61%" in note.text() and "5 in 10" in note.text()
         assert "About the same as Usual" in note.text()
@@ -124,12 +124,11 @@ def test_model_setting_recomputes_in_existing_worker_from_cache_and_changes_scor
 
     monkeypatch.setattr(for_you, "RecsWorker", capture)
     monkeypatch.setattr(window.ctx, "client_factory", refuse_client)
-    window.settings.set_mode("advanced", remember=False)
-    combo = window.settings.inputs["rec_model_anime"]
-    assert combo.currentData() == "usual"
-    combo.setCurrentIndex(combo.findData("similar"))
+    page.show_tuning(True)
+    combo = page.panel.inputs["rec_model_anime"]
+    assert combo.currentData() == "auto"
     with qtbot.waitSignal(page.refresh_finished, timeout=15000):
-        assert window.settings.save_settings()
+        combo.setCurrentIndex(combo.findData("similar"))
     assert len(workers) == 1
     assert workers[0].isFinished()
     assert not page.fetching
@@ -142,12 +141,11 @@ def test_model_setting_recomputes_in_existing_worker_from_cache_and_changes_scor
         conn.close()
     assert {rec.item_key: rec.score for rec in recs} != usual
     assert metrics["selected_model"]["name"] == "similar"
-    assert page.lists["anime"].note.text().startswith("Similar titles (experimental):")
-    assert any("Predicted by Similar titles, experimental." in rec.facts["details"] for rec in recs)
+    assert page.lists["anime"].note.text().startswith("Similar titles:")
+    assert any("Predicted by Similar titles." in rec.facts["details"] for rec in recs)
 
-    combo.setCurrentIndex(combo.findData("usual"))
     with qtbot.waitSignal(page.refresh_finished, timeout=15000):
-        assert window.settings.save_settings()
+        combo.setCurrentIndex(combo.findData("auto"))  # back to the default
     assert len(workers) == 2
     conn = window.ctx.connect(window.current_profile())
     try:
@@ -177,10 +175,12 @@ def test_settings_saved_during_a_recompute_reach_the_lists(window, qtbot, monkey
     page.refresh_finished.connect(finished.append)
     assert page.start_refresh(fetch=False) is not None
     qtbot.waitUntil(entered.is_set)
-    window.settings.set_mode("advanced", remember=False)
-    combo = window.settings.inputs["rec_model_anime"]
+    page.show_tuning(True)
+    combo = page.panel.inputs["rec_model_anime"]
+    saved = []
+    page.settings_saved.connect(saved.append)
     combo.setCurrentIndex(combo.findData("similar"))
-    assert window.settings.save_settings()
+    qtbot.waitUntil(lambda: bool(saved), timeout=5000)  # written, and the recompute asked for
     release.set()
     # Before the fix the change waited for the next refresh: the lists kept Usual.
     qtbot.waitUntil(lambda: len(finished) == 2, timeout=15000)
@@ -218,7 +218,7 @@ def test_for_you_opens_runs_saved_in_the_31_layout(window):
     for kind in ("anime", "film", "tv", "book"):
         tab = window.for_you.lists[kind]
         window.for_you.tabs.setCurrentWidget(tab)
-        assert tab.note.text().startswith("Similar titles (experimental):")
+        assert tab.note.text().startswith("Similar titles:")
         assert [tile.rec.title for tile in tab.tiles] == [f"Example {kind}"]
         assert tab.detail is not None
 

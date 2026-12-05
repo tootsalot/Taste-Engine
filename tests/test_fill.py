@@ -24,6 +24,7 @@ from taste.desktop.settings_layout import CONTENT_MAX
 from taste.desktop.widgets import plain_tip
 from tests.fake_images import FakeImageSession
 from tests.fill_world import World, bare_share, empty_share
+from tests.snapshots import reuse_syncs
 from tests.test_desktop import set_up_profile
 
 SIZES = ((2560, 1380), (1920, 1040))
@@ -68,6 +69,7 @@ def pump(ms: int = 300) -> None:
 def make_library(qtbot, monkeypatch, tmp_path, extras: bool):
     world = World()
     world.install(monkeypatch)
+    reuse_syncs(monkeypatch, "library" if extras else "anime and music")
     win = world.window(FakeImageSession())
     qtbot.addWidget(win)
     set_up_profile(win)
@@ -221,10 +223,10 @@ def test_settings_tiles_flow_into_an_even_grid_under_the_tabs(library):
     win.resize(3840, 2160)
     pump()
     assert page.cell_columns == 2  # never more than two, however wide the window
-    card = page.heading_widgets["Recommendations"]
+    card = page.heading_widgets["Reports"]
     assert card.columns == 2
     assert card.width() <= 1800  # the content stops here; the window's rest is bare
-    field = page.inputs["rec_count"]
+    field = page.inputs["top_n_all_time"]
     assert field.width() <= 160
     # A section's cards are as tall as their tiles, so the window keeps bare background
     # below them: a settings form is not meant to be stretched over a tall window. Only

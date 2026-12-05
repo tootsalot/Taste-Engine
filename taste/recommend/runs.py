@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
 from taste import settings, themes
 from taste.db import utc_now
+from taste.recommend import music_model, tuning
 from taste.recommend.anime import anime_recommendations
 from taste.recommend.books import book_recommendations
 from taste.recommend.everything import dismissed_keys, everything_recommendations
@@ -18,6 +19,7 @@ from taste.recommend.music import music_recommendations
 from taste.recommend.screen import film_recommendations, tv_recommendations
 
 KEEP_RUNS = 20  # saved runs kept for each list; older ones are pruned after a save
+POOL_MAX = tuning.POOL_MAX
 
 
 def save_run(
@@ -52,8 +54,23 @@ def save_run(
                 json.dumps(r.facts, ensure_ascii=False),
             ),
         )
+    _trim_older_pools(conn, kind, run_id, settings.get(conn, "rec_count"))
     prune_runs(conn, kind)
     return run_id
+
+
+def pool_cut(recs: list[Rec]) -> list[Rec]:
+    """A list's pool as saved: the best POOL_MAX picks, and every saved one beyond."""
+    return recs[:POOL_MAX] + [r for r in recs[POOL_MAX:] if r.facts.get("tune", {}).get("saved")]
+
+
+def _trim_older_pools(conn: sqlite3.Connection, kind: str, newest: int, count: int) -> None:
+    """Only the newest run keeps its pool; older ones keep the cards they showed."""
+    conn.execute(
+        "DELETE FROM rec_items WHERE rank > ? AND rec_run_id IN "
+        "(SELECT rec_run_id FROM rec_runs WHERE kind = ? AND rec_run_id < ?)",
+        (count, kind, newest),
+    )
 
 
 def prune_runs(conn: sqlite3.Connection, kind: str) -> int:
@@ -119,8 +136,32 @@ def withheld(conn: sqlite3.Connection, kind: str) -> bool:
     return run is not None and _hidden_run(conn, kind, run)
 
 
+def latest_metrics(conn: sqlite3.Connection, kind: str) -> dict[str, Any]:
+    """The newest saved run's metrics, without reading its picks (Reports' checks)."""
+    run = _newest_run(conn, kind)
+    if run is None:
+        return {}
+    try:
+        metrics = json.loads(run["metrics_json"])
+    except (TypeError, ValueError):
+        return {}
+    return metrics if isinstance(metrics, dict) else {}
+
+
 def latest(conn: sqlite3.Connection, kind: str) -> tuple[list[Rec], dict[str, Any], str | None]:
-    """The most recent saved run of a kind, minus anything dismissed since."""
+    """The most recent saved run of a kind, minus anything dismissed since, as For You
+    shows it: its pool tuned by the list's controls and cut to rec_count."""
+    pool, metrics, created = latest_pool(conn, kind)
+    if created is None:
+        return pool, metrics, created
+    shown = tuning.apply(kind, pool, tuning.load(conn, kind), settings.get(conn, "rec_count"))
+    return shown, metrics, created
+
+
+def latest_pool(
+    conn: sqlite3.Connection, kind: str
+) -> tuple[list[Rec], dict[str, Any], str | None]:
+    """The newest run's whole saved pool, minus anything dismissed since, best first."""
     run = _newest_run(conn, kind)
     if run is None or _hidden_run(conn, kind, run):
         return [], {}, None
@@ -204,7 +245,6 @@ def build_runs(
     selection.deferred_calibrations."""
     pools = {} if pool_cache is None else pool_cache
     cross = "everything" in kinds
-    count = settings.get(conn, "rec_count")
     built: Built = []
     for kind, build, clock in (
         ("anime", anime_recommendations, now),
@@ -214,17 +254,21 @@ def build_runs(
     ):
         if kind in kinds or cross:
             if kind not in pools:
-                pools[kind] = build(conn, clock, full_pool=cross or pool_cache is not None)
+                pools[kind] = build(conn, clock, full_pool=True)
             recs, metrics = pools[kind]
             if kind in kinds:
-                built.append((kind, recs[:count], metrics))
+                built.append((kind, pool_cut(recs), metrics))
     if "music" in kinds:
-        discover, rediscover = music_recommendations(conn, now)
-        built.append(("music_discover", discover, None))
-        built.append(("music_rediscover", rediscover, None))
+        discover, rediscover = music_recommendations(conn, now, full_pool=True)
+        stamp = int((now or datetime.now(timezone.utc)).timestamp())
+        check = music_model.check(
+            conn, stamp, settings.get(conn, "rec_seed_artists"), settings.get(conn, "rec_count")
+        )
+        built.append(("music_discover", pool_cut(discover), {"check": check}))
+        built.append(("music_rediscover", pool_cut(rediscover), None))
     if cross:
-        picks, metrics = everything_recommendations(conn, pools)
-        built.append(("everything", picks, metrics))
+        picks, metrics = everything_recommendations(conn, pools, full_pool=True)
+        built.append(("everything", pool_cut(picks), metrics))
     return built
 
 

@@ -55,6 +55,10 @@ The **Dashboard** (at the top of this page) opens with **Your taste**: a one-lin
 
 **For You** is a grid of picks with a panel beside it for the one I've clicked. The panel says what the pick is (MAL's synopsis, the artist's Last.fm bio, the film or show's TMDB overview, or the book's Hardcover description) and how popular it is (MAL members and rank, Last.fm listeners, TMDB votes, Hardcover readers). Anime suggestions each come with the whole score I'd most likely give (the exact prediction and the MAL mean beside it), the chance I'd give it an 8 or more, and a one-line reason in plain words ("Because you loved A and really liked B"). Music has new artists to try, each with how closely Last.fm says it matches the nearest artist I play (like "95%, Strong match"), and old favorites to rediscover. **Films** works like anime: TMDB's recommendations for the films I rated highest, each with a predicted rating for me next to the TMDB average. Films that aren't out yet are left out, and an average built on few votes counts for less, so a brand-new film's early hype doesn't top the list. **TV** has its own tab after Films. It uses the same model on my TV ratings, with creators instead of directors, and starts from TMDB's recommendations for shows I rated above my own TV average, plus my watchlist. Anime stays out of it (MAL and the Anime tab cover that), going by TMDB's animation genre and Japanese origin. Shows not out yet are left out, thin TMDB averages count for less, and watchlist picks are marked. The reason reads like a sentence; the individual shows and my ratings are kept under Behind the score. TV episode lengths say "45m episodes", so I do not mistake one episode for the whole show. A small library uses my usual difference from TMDB; the chance of an 8 or more appears only once there are at least 20 rated shows to check it against. **Books** too: Hardcover's similar books for the ones I rated highest (plus my Want to Read), with predicted stars next to the Hardcover average. The last list, [Across media](#across-media), finds picks like titles I liked in other media.
 
+**Tune** opens a panel for the list in front of me. Sliders lean the order toward the crowd's score or my own taste, well-known or lesser-known picks, and older or newer titles; I can boost genres or never show them, set a lowest crowd score and a longest length, and leave out sequels or my Plan to Watch, watchlist, or Want to Read. The cards reorder as a slider moves, with no network and no recompute, because each list keeps its whole pool of picks (up to 400), and a card a control moved says so. By default every fifth card is a **Wild card**: a pick outside the genres I usually lean toward that still has a fair chance of an 8 or more. Each list remembers its controls, and Reset puts them back. The panel also holds each list's recommendation settings, like its rating model and how many cards to show. Each Reports page ends with how well For You predicts me on ratings it never saw, beside the crowd's score alone.
+
+**More like this**, on a pick's panel and on a title's or artist's details sheet (from search or a chart), swaps that medium's tab for what the service links to it: MAL's user recommendations, TMDB's recommendations, Hardcover's similar books, or Last.fm's similar artists, most similar first. These follow the service's order, not my model, so each card shows the crowd's score (or Last.fm's match) instead of a prediction. What I've already rated, finished, played, or hidden stays out; Plan to Watch, watchlist, and Want to Read stay in, marked. When nothing is saved for that title, the app asks the service once (and not again for 30 days if it has nothing). **Back to For You** brings the list back as it was.
+
 **Not interested** hides a pick everywhere. Hiding an anime also hides its other seasons (MAL's sequels and prequels, followed both ways), and a hide covers the same title recorded under another source, in every list. **Settings > Hidden picks** lists what I hid, with **Undo** on each. Undo on one season can leave it hidden while another hidden season still covers it.
 
 ### Reports
@@ -127,10 +131,12 @@ count; See each list opens the separate results. Titles and pictures are never p
 this check, including adult anime when I hide them.
 
 Use this applies my choice to anime, films, TV, and books and rebuilds the lists from
-the cache. **Usual** stays the default until I choose. It starts from the crowd's score
-and learns my usual difference, including the genres and credited people I rate higher
-or lower. Advanced settings can still choose a different model for each list. The other
-choices are experimental:
+the cache. **Auto** is the default: each list keeps Usual unless another model is clearly
+better on my own held-out ratings, and its note says what Auto chose. **Usual** starts from
+the crowd's score and learns my usual difference, including the genres and credited people
+I rate higher or lower. Films, TV, and books fit how strongly to trust those leans to their
+own ratings. The Tune panel can set a model by hand for each list, and one set by hand
+stays. The other choices:
 
 - **More details** learns from genres and studios, directors, creators, or authors, plus
   the details already saved for that medium. For anime those include format, source
@@ -172,7 +178,7 @@ own medium's prediction, and music keeps its listening model.
 
 ![Across media, with picks like liked titles in other media](docs/screenshots/across-media.png)
 
-For You has an **Across media** list after Books, marked Experimental. An anime I liked
+For You has an **Across media** list after Books. An anime I liked
 can lead to a film, show, or book with similar tags. Several liked titles can support one
 pick together. I need ratings in at least two of those four media, then **Refresh
 recommendations**. Music stays in Discover and Rediscover.
@@ -190,7 +196,7 @@ decides its place, with its prediction relative to my usual breaking ties, so th
 fills up like the other tabs. Each card says how strong the match is (Strong match, Good
 match, or Worth a try) and whether its prediction is above, near, or below my usual. Behind the score shows that support, how many liked
 titles in other media were compared, and the prediction against my usual. Balanced is the
-default; Advanced settings also offers Best first and Strict rotation across anime, films,
+default; its Tune panel also offers Best first and Strict rotation across anime, films,
 TV, and books.
 
 All, Anime, Films, TV, and Books filter the saved picks instantly. The app remembers my
@@ -224,18 +230,20 @@ Audience labels stay literal, such as "teen audience"; they do not imply a plot.
 such as awards and distribution formats stay unmapped. The map describes broad overlaps,
 not the meaning of an individual item, and the other lists keep their existing models.
 
-A third Advanced switch can let TV and books borrow theme leans from the other media while
-their own ratings are sparse. It defaults off and the influence fades as their ratings grow.
-Its separate off/on checks can get worse, so I check the numbers before using it. Not
+A third switch, in the Tune panel for TV and Books, lets them borrow theme leans from the
+other media while their own ratings are sparse, and the influence fades as their ratings
+grow. It is on Auto: on only when its off/on check says it predicts my held-out ratings
+better. Not
 interested on a pick hides it in both places, the mix and its own list, whichever one I press
 it in. Theme overlap alone never links titles across sources.
 
-## Experimental picks
+## Not interested and recent ratings
 
-Advanced settings has two switches, both off to start: learning a little from **Not interested**,
-and giving dated ratings from the last two years 25% more weight. I can compare the separate
-off/on holdout checks in each rated list's saved metrics before deciding whether to use them.
-Off keeps the usual picks exactly. Dismissals still hide the item either way.
+Each rated list's Tune panel has two more switches. Learning a little from **Not interested**
+is on to start, gently, and anime and books I dropped without rating count too. Giving dated
+ratings from the last two years 25% more weight is on Auto: on only for a list where its
+off/on holdout check predicts my ratings better. A switch I turned on by hand stays on. Off
+keeps the usual picks exactly. Dismissals still hide the item either way.
 
 MAL's last list edit is only a proxy for a rating date. Hardcover does not supply a rating
 timestamp, so its undated ratings keep their usual weight. Music plays are not ratings.

@@ -9,7 +9,7 @@ from PySide6.QtWidgets import QWidget
 from taste import settings
 from taste.desktop import motion, ui_state
 from taste.desktop.main_window import PAGES, MainWindow
-from taste.desktop.settings_page import SECTION_KEYS, SECTIONS, section_key
+from taste.desktop.settings_page import MOVED_GROUP, SECTION_KEYS, SECTIONS, section_key
 from tests.conftest import wait_for_writes
 from tests.test_desktop import window  # noqa: F401
 from tests.test_motion import veils
@@ -50,8 +50,10 @@ def test_the_sections_are_the_registry_groups_and_the_cards_that_are_not_setting
 def test_every_registry_setting_is_in_exactly_one_section(window):  # noqa: F811
     window.new_profile(("me", "Me"))
     page = window.settings
-    assert set(page.section_of) == {s.key for s in settings.SETTINGS}
-    for setting in settings.SETTINGS:
+    # Recommendations' settings moved to For You's Tune panel: that section only says so.
+    kept = [s for s in settings.SETTINGS if s.group != MOVED_GROUP]
+    assert set(page.section_of) == {s.key for s in kept}
+    for setting in kept:
         # Its section is its group's, and the Sources group's usernames are in Sources.
         assert page.section_of[setting.key] == (
             "sources" if setting.group == "Sources" else section_key(setting.group)
@@ -173,9 +175,13 @@ def test_save_shows_only_while_something_is_changed(window, qtbot):  # noqa: F81
     assert not page.save_button.isHidden()
     page.inputs["display_name"].setText("Me")  # back to what is saved
     assert page.save_button.isHidden()
-    page.inputs["rec_media_types"].boxes["movie"].setChecked(False)  # a row of checkboxes
+    page.inputs["dashboard_cards"].boxes["genres"].setChecked(
+        not page.inputs["dashboard_cards"].boxes["genres"].isChecked()
+    )  # a row of checkboxes
     assert not page.save_button.isHidden()
-    page.inputs["rec_media_types"].boxes["movie"].setChecked(True)
+    page.inputs["dashboard_cards"].boxes["genres"].setChecked(
+        not page.inputs["dashboard_cards"].boxes["genres"].isChecked()
+    )
     assert page.save_button.isHidden()
     page.inputs["include_nsfw"].setChecked(not page.inputs["include_nsfw"].isChecked())
     assert not page.save_button.isHidden()
@@ -191,10 +197,10 @@ def test_save_shows_only_while_something_is_changed(window, qtbot):  # noqa: F81
 def test_help_is_quiet_and_wraps_in_full(window, qtbot):  # noqa: F811
     page = shown_window(window, qtbot)
     page.set_mode("advanced", remember=False)
-    page.show_section("recommendations")
+    page.show_section("syncing-and-storage")
     qtbot.wait(100)
-    long = page.descriptions["rec_model_film"]
-    assert len(long.text()) > 300 and long.text() == settings.BY_KEY["rec_model_film"].help
+    long = page.descriptions["lastfm_history"]
+    assert len(long.text()) > 300 and long.text() == settings.BY_KEY["lastfm_history"].help
     assert long.wordWrap() and not long.text().endswith("…")
     assert long.toolTip() == ""  # nothing is cut, so nothing to add on hover
     assert long.accessibleDescription() == long.text()
@@ -226,11 +232,11 @@ def test_every_setting_is_a_tile_with_its_control_on_its_row(window, qtbot):  # 
             right_gap = tile.width() - control.mapTo(tile, control.rect().topRight()).x()
             assert right_gap < 40 or hasattr(control, "boxes"), name  # at the right edge
     # Tiles of one row are as tall as the tallest one.
-    page.show_section("recommendations")
+    page.show_section("reports")
     qtbot.wait(100)
     window.resize(1920, 1040)
     qtbot.wait(200)
-    card = page.heading_widgets["Recommendations"]
+    card = page.heading_widgets["Reports"]
     assert card.columns == 2
     by_row: dict[int, set[int]] = {}
     for tile in card.visible_rows():

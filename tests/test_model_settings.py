@@ -1,4 +1,4 @@
-"""Each rated list can keep Usual or choose an experimental rating model."""
+"""Each rated list can keep Usual or choose another rating model."""
 
 import json
 
@@ -16,18 +16,18 @@ MODELS = {
 
 
 @pytest.mark.parametrize("medium", ("anime", "film", "tv", "book"))
-def test_model_settings_are_advanced_choices_that_default_to_usual(conn, medium):
+def test_model_settings_are_advanced_choices_that_default_to_auto(conn, medium):
     key = f"rec_model_{medium}"
     setting = settings.BY_KEY[key]
     assert setting.kind == "choice"
-    assert setting.default == "usual"
-    assert setting.choices == MODELS
+    assert setting.default == "auto"
+    assert setting.choices == {"auto": "Auto", **MODELS}
     assert setting.group == "Recommendations"
     assert setting.advanced is True
     assert setting.help.endswith(".")
-    for word in ("ratings", "cached", "experimental", "lab"):
+    for word in ("ratings", "cached", "auto", "lab"):
         assert word in setting.help.lower()
-    assert settings.get(conn, key) == "usual"
+    assert settings.get(conn, key) == "auto"
     assert key in REC_SETTINGS
     for name in MODELS:
         assert settings.set_value(conn, key, name) == name
@@ -56,10 +56,15 @@ def test_model_choices_are_saved_with_each_recommendation_run(conn):
 
 
 @pytest.mark.parametrize(
-    "key", ("rec_dismissal_signal", "rec_recent_ratings", "rec_theme_transfer")
+    ("key", "default"),
+    (
+        ("rec_dismissal_signal", True),
+        ("rec_recent_ratings", "auto"),
+        ("rec_theme_transfer", "auto"),
+    ),
 )
-def test_existing_experiment_help_limits_the_signal_to_usual(key):
+def test_existing_experiment_help_limits_the_signal_to_usual(key, default):
     setting = settings.BY_KEY[key]
-    assert setting.default is False
+    assert setting.default == default
     assert setting.advanced is True
-    assert "only lists set to usual" in setting.help.lower()
+    assert "only lists using usual" in setting.help.lower()

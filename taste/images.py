@@ -70,6 +70,9 @@ TIMEOUT_SECONDS = (5, 10)  # connect, read: short, so quitting the app never wai
 RETRY_TRANSIENT_SECONDS = 600
 TRANSIENT_STATUSES = {429, 500, 502, 503, 504}
 PARTIAL = ".part"
+# How long a second request for a picture already downloading waits for the first one.
+# Longer than a slow download takes (two hops of the timeouts above, with room to spare).
+SHARED_WAIT_SECONDS = 60.0
 
 
 def default_root() -> Path:
@@ -124,11 +127,21 @@ class ImageCache:
     ) -> None:
         self.root = root or default_root()
         self.max_bytes = max_bytes
+        # A session made here is closed here (close); one passed in belongs to the caller.
+        self._owns_session = session is None
         self.session = session if session is not None else load_requests().Session()
         self.clock = clock
-        self._lock = threading.Lock()
+        self._lock = threading.Lock()  # the files on disk and their running total
+        # The bookkeeping below is read and changed from several download threads and the
+        # UI thread at once, so it has a lock of its own (quick, never held over a download).
+        self._state = threading.Lock()
         # URLs that failed: when to try again (None: not this session).
         self._failed: dict[str, float | None] = {}
+        # URLs being downloaded right now. One poster shown at two sizes is two jobs, and
+        # both used to download it; the second now waits for the first one's file.
+        self._inflight: dict[str, threading.Event] = {}
+        self._responses: set[Any] = set()  # downloads under way, so close can cut them off
+        self._closed = False
         # Bytes on disk: counted once, then kept up to date, so storing an image doesn't
         # list the whole folder unless the cache may be over its cap.
         self._total: int | None = None
@@ -152,27 +165,55 @@ class ImageCache:
 
         A URL that failed is skipped for the rest of the session, unless `retry` (Rev's
         Rebuild: a cover that failed once used to stay a placeholder until a restart)."""
-        if not allowed(url) or (self._still_failed(url) and not retry):
+        if not allowed(url):
             return None
-        self._failed.pop(url, None)
+        with self._state:
+            if self._still_failed(url) and not retry:
+                return None
+            self._failed.pop(url, None)
         path = self.cached(url)
-        if path is not None:
+        if path is not None or self._closed:  # closed: what's on disk, nothing new
             return path
+        with self._state:
+            running = self._inflight.get(url)
+            if running is None:
+                mine = self._inflight[url] = threading.Event()
+        if running is not None:
+            # Another thread is downloading this picture: its file serves this one too.
+            running.wait(SHARED_WAIT_SECONDS)
+            return self.cached(url)
+        try:
+            return self._fetch(url)
+        except Exception:
+            if self._closed:
+                return None  # cut off by close (the app quitting): not a bug
+            raise
+        finally:
+            with self._state:
+                self._inflight.pop(url, None)
+            mine.set()
+
+    def _fetch(self, url: str) -> Path | None:
         try:
             data = self._download(url)
         except (*request_errors(), ValueError, OSError) as exc:
+            if self._closed:
+                return None
             # The message isn't kept: nothing here is worth more than "no picture".
             passing = isinstance(exc, (*request_errors(), TransientError))
-            self._failed[url] = self.clock() + RETRY_TRANSIENT_SECONDS if passing else None
+            with self._state:
+                self._failed[url] = self.clock() + RETRY_TRANSIENT_SECONDS if passing else None
             return None
         return self._store(url, data)
 
     def failed_for_good(self, url: str) -> bool:
         """A 404, a file that isn't an image, or one over the cap: not worth asking again
         this session (a timeout or a server error is)."""
-        return url in self._failed and self._failed[url] is None
+        with self._state:
+            return url in self._failed and self._failed[url] is None
 
     def _still_failed(self, url: str) -> bool:
+        """Called with `_state` held."""
         if url not in self._failed:
             return False
         retry_at = self._failed[url]
@@ -182,6 +223,10 @@ class ImageCache:
         response = self.session.get(
             url, timeout=TIMEOUT_SECONDS, stream=True, allow_redirects=False
         )
+        with self._state:
+            self._responses.add(response)
+        if self._closed:  # closed while this one connected: close cut off the others
+            response.close()
         try:
             if response.status_code in REDIRECTS and hops > 0:
                 # Last.fm answers some .png covers with a 301 to the same picture as
@@ -211,10 +256,14 @@ class ImageCache:
                 raise ValueError("markup, not a picture")
             return data
         finally:
+            with self._state:
+                self._responses.discard(response)
             response.close()
 
     def _store(self, url: str, data: bytes) -> Path | None:
         path = self.path_for(url)
+        if self._closed:
+            return None  # the app is quitting: nothing more goes to the disk
         with self._lock:
             # The same picture can be fetched twice at once (one poster at two sizes).
             # The first copy wins: on Windows the second can't replace it while it's
@@ -274,4 +323,19 @@ class ImageCache:
         self._total = total
 
     def clear_failures(self) -> None:
-        self._failed.clear()
+        with self._state:
+            self._failed.clear()
+
+    def close(self) -> None:
+        """For the app closing: no new downloads, the ones under way are cut off (a stalled
+        one could hold the exit up for its whole timeout), and a session made here is
+        closed. A closed cache still finds pictures already on disk."""
+        with self._state:
+            self._closed = True
+            running = list(self._responses)
+        for response in running:
+            with contextlib.suppress(Exception):  # another thread may be closing it too
+                response.close()
+        if self._owns_session:
+            with contextlib.suppress(Exception):
+                self.session.close()

@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from dataclasses import dataclass, field
-from urllib.parse import quote_plus
+from urllib.parse import quote, quote_plus
 from zoneinfo import ZoneInfo
 
 from taste import about, activity, details, screenstats, settings
@@ -273,7 +273,7 @@ def _book(conn: sqlite3.Connection, book_id: int) -> Card | None:
             ("Genres", ", ".join(_names(row["genres_json"]))),
         ),
         **_about(conn, "book", book_id),
-        link=BOOK_URL.format(row["slug"]) if row["slug"] else None,
+        link=BOOK_URL.format(quote(row["slug"], safe="")) if row["slug"] else None,
         link_label="Open on Hardcover" if row["slug"] else "",
     )
 
@@ -389,7 +389,7 @@ def _track(conn: sqlite3.Connection, item_id: int) -> Card | None:
         )
     ]
     return Card(
-        medium="artist",
+        medium="track",
         title=row[0],
         subtitle="Track",
         art=details.track_covers(conn, [item_id]).get(item_id),

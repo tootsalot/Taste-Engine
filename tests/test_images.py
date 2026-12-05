@@ -460,3 +460,79 @@ def test_older_names_for_jpeg_and_png_still_count(tmp_path, content_type, fmt):
     session.add(POSTER, image_bytes(fmt=fmt), content_type)
     cache = images.ImageCache(tmp_path / "images", session=session)
     assert cache.get(POSTER) is not None
+
+
+def test_one_picture_at_two_sizes_downloads_once(qtbot, cache, session):
+    """Each size is its own job: both used to download the same file at the same time."""
+    session.gate = threading.Event()  # both jobs start before either download ends
+    loader = ArtLoader(cache)
+    small, large = ArtTile(loader, QSize(40, 60)), ArtTile(loader, QSize(80, 120))
+    for tile in (small, large):
+        qtbot.addWidget(tile)
+        tile.set_art(POSTER, "Example")
+    qtbot.waitUntil(lambda: len(session.urls()) == 1, timeout=5000)
+    qtbot.wait(100)  # the second job has had time to ask too
+    session.gate.set()
+    qtbot.waitUntil(lambda: small.has_picture() and large.has_picture(), timeout=5000)
+    assert session.urls() == [POSTER]
+    loader.shutdown()
+
+
+def test_failures_are_remembered_safely_from_many_threads(cache, session):
+    """The failed list was changed from download threads and the UI thread at once."""
+    missing = [f"https://cdn.myanimelist.net/images/anime/9/{n}.jpg" for n in range(40)]
+    errors = []
+
+    def fetch():
+        try:
+            for url in missing:
+                cache.get(url)
+        except Exception as exc:  # any error here is the bug
+            errors.append(exc)
+
+    def forget():
+        try:
+            for _ in range(200):
+                cache.clear_failures()
+                cache.failed_for_good(missing[0])
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=fetch) for _ in range(4)]
+    threads.append(threading.Thread(target=forget))
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(10)
+    assert errors == []
+
+
+def test_a_closed_cache_downloads_nothing_and_keeps_what_is_on_disk(cache, session):
+    assert cache.get(POSTER) is not None
+    cache.close()
+    assert cache.get(COVER) is None  # the app is quitting: nothing new
+    assert session.urls() == [POSTER]
+    assert cache.get(POSTER) is not None  # already on disk: still found
+
+
+def test_closing_cuts_off_a_download_under_way(cache, session):
+    """Shutdown waited at most 3 s for a download that could block for its whole timeout."""
+    session.gate = threading.Event()
+    got = []
+    worker = threading.Thread(target=lambda: got.append(cache.get(POSTER)))
+    worker.start()
+    deadline = time.monotonic() + 5
+    while not session.urls() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    cache.close()
+    session.gate.set()
+    worker.join(5)
+    assert got == [None]
+    assert not cache.path_for(POSTER).exists()  # nothing written while quitting
+
+
+def test_closing_closes_only_a_session_the_cache_made(tmp_path, session):
+    closed = []
+    session.close = lambda: closed.append(True)
+    images.ImageCache(tmp_path / "a", session=session).close()
+    assert closed == []  # the caller's session stays theirs

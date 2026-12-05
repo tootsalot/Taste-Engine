@@ -9,6 +9,8 @@ from urllib.parse import quote_plus
 from zoneinfo import ZoneInfo
 
 from taste import enrich, settings
+from taste.db import from_unix
+from taste.recommend import music_model, tuning
 from taste.recommend.model import MAX_REASON_SEEDS, Rec, _dismissed, about_text, short_count
 
 REDISCOVER_MIN_PLAYS = 15
@@ -93,15 +95,15 @@ def _match_label(rank: int, total: int) -> str:
 
 
 def music_recommendations(
-    conn: sqlite3.Connection, now: datetime | None = None
+    conn: sqlite3.Connection, now: datetime | None = None, *, full_pool: bool = False
 ) -> tuple[list[Rec], list[Rec]]:
-    """(discover, rediscover)."""
+    """(discover, rediscover). Discover is music_model's; rediscover is artists I played
+    a lot who have gone quiet, most played first."""
     cfg = settings.get_all(conn)
     now = now or datetime.now(timezone.utc)
     now_unix = int(now.timestamp())
     weights = enrich.artist_weights(conn, now_unix)
     seeds = sorted(weights, key=lambda k: -weights[k][1])[: cfg["rec_seed_artists"]]
-    top = weights[seeds[0]][1] if seeds else 1.0
     known = {
         enrich.artist_key(r[0])
         for r in conn.execute(
@@ -111,45 +113,50 @@ def music_recommendations(
     }
     dismissed = _dismissed(conn, "artist")
 
-    scores: dict[str, float] = {}
-    names: dict[str, str] = {}
-    because: dict[str, list[tuple[float, str, float]]] = {}
-    for seed in seeds:
-        w = weights[seed][1] / top
-        for similar_key, similar_name, match in conn.execute(
-            "SELECT similar_key, similar_name, match FROM stg_lastfm_similar_artists "
-            "WHERE artist_key = ?",
-            (seed,),
-        ):
-            if similar_key in known or similar_key in dismissed:
-                continue
-            scores[similar_key] = scores.get(similar_key, 0.0) + w * match
-            names[similar_key] = similar_name
-            because.setdefault(similar_key, []).append((w * match, weights[seed][0], match))
-
-    picked = sorted(scores, key=lambda k: (-scores[k], k))[: cfg["rec_count"]]
+    tags = music_model.tags_for(conn)
+    candidates = music_model.score_candidates(conn, weights, seeds, known | dismissed, tags)
+    picked = sorted(candidates.values(), key=lambda c: (-c.score, c.key))
+    picked = picked[: tuning.POOL_MAX if full_pool else cfg["rec_count"]]
+    listeners = dict(
+        conn.execute("SELECT artist_key, listeners FROM stg_lastfm_artist_info").fetchall()
+    )
+    fits = sorted(c.tag_fit for c in picked if c.tag_fit is not None)
+    low_fit = fits[len(fits) // 3] if fits else None  # the bottom third: wild card material
+    shown = min(len(picked), cfg["rec_count"])
     discover = []
-    for rank, key in enumerate(picked, 1):
-        seeds_for = sorted(because[key], reverse=True)
-        plural = "artist" if len(seeds_for) == 1 else "artists"
+    for rank, c in enumerate(picked, 1):
+        plural = "artist" if len(c.seeds) == 1 else "artists"
+        details = [
+            f"Match strength {c.score:.2f}: how similar it is to artists you play, "
+            "counting the ones you play most a little less so one artist doesn't decide "
+            "the list, times how well its tags fit yours."
+        ]
+        if c.tag_fit is not None:
+            details.append(f"Its tags fit yours {c.tag_fit:.0%}.")
+        artist_tags = sorted(tags.get(c.key, {}).items(), key=lambda kv: (-kv[1], kv[0]))
         discover.append(
             Rec(
                 kind="artist",
-                item_key=key,
-                title=names[key],
-                subtitle=f"Sounds like {len(seeds_for)} {plural} you play",
-                score=round(scores[key], 3),
-                image_url=_artist_cover(conn, names[key]),
-                url=lastfm_artist_url(names[key]),
-                reasons=[_close_to([(n, m) for _, n, m in seeds_for])],
+                item_key=c.key,
+                title=c.name,
+                subtitle=f"Sounds like {len(c.seeds)} {plural} you play",
+                score=round(c.score, 3),
+                image_url=_artist_cover(conn, c.name),
+                url=lastfm_artist_url(c.name),
+                reasons=[_close_to([(n, m) for _, n, m in c.seeds])],
                 facts={
-                    "match_label": _match_label(rank, len(picked)),
-                    # The score sums over seeds and passes 1; the card shows the closest one.
-                    "best_match": round(min(max(m for _, _, m in seeds_for), 1.0), 3),
-                    "details": [
-                        f"Match strength {scores[key]:.2f}: how similar it is to artists you "
-                        "play, weighted by how much you play them."
-                    ],
+                    "match_label": _match_label(rank, shown) if rank <= shown else "Worth a try",
+                    # The score passes 1 when many seeds agree; the card shows the closest.
+                    "best_match": round(min(max(m for _, _, m in c.seeds), 1.0), 3),
+                    "details": details,
+                    "tune": {
+                        "value": c.score * 10,
+                        "popularity": listeners.get(c.key),
+                        "genres": [t for t, _ in artist_tags[:6]],
+                        "outside": c.tag_fit is not None
+                        and low_fit is not None
+                        and c.tag_fit <= low_fit,
+                    },
                 },
             )
         )
@@ -160,7 +167,7 @@ def music_recommendations(
     for key, (name, _, plays, last) in sorted(all_time.items(), key=lambda kv: -kv[1][2]):
         if plays < REDISCOVER_MIN_PLAYS or last >= quiet_since or key in dismissed:
             continue
-        last_day = datetime.fromtimestamp(last, ZoneInfo(cfg["timezone"]))  # your calendar
+        last_day = from_unix(last).astimezone(ZoneInfo(cfg["timezone"]))  # your calendar
         rediscover.append(
             Rec(
                 kind="artist",
@@ -177,7 +184,7 @@ def music_recommendations(
                 ],
             )
         )
-        if len(rediscover) >= cfg["rec_count"]:
+        if len(rediscover) >= (tuning.POOL_MAX if full_pool else cfg["rec_count"]):
             break
     for rec in discover + rediscover:
         _add_artist_info(conn, rec)

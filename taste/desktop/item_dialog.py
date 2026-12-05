@@ -38,6 +38,7 @@ from taste.desktop.sheets import CLOSE_ROOM, Sheet
 from taste.desktop.widgets import ACCENTS, Card, heading, label, section
 from taste.desktop.workers import CallWorker
 from taste.details import Row
+from taste.recommend import more_like
 from taste.search import Hit, shown_title
 
 POSTER = QSize(112, 160)  # titles and books
@@ -170,6 +171,11 @@ class ItemDialog(Sheet):
         self.link_button.setEnabled(False)
         self.link_button.clicked.connect(self._open_link)
         buttons.addWidget(self.link_button)
+        self.more_button: QPushButton | None = None
+        if hit.medium in more_like.MEDIA and ctx.on_more_like is not None:
+            self.more_button = QPushButton("More like this")
+            self.more_button.clicked.connect(self._more_like)
+            buttons.addWidget(self.more_button)
         buttons.addStretch(1)
         layout.addLayout(buttons)
         self.link_button.setVisible(False)
@@ -314,6 +320,12 @@ class ItemDialog(Sheet):
 
     def _open_link(self) -> None:
         open_safe_link(self.link)
+
+    def _more_like(self) -> None:
+        """For You's tab for this medium, showing what's like this one (the sheets close)."""
+        if self.ctx.on_more_like is not None:
+            # The card's own title once it has loaded, else the search result's.
+            self.ctx.on_more_like(self.hit.medium, str(self.hit.key), self.windowTitle())
 
     def open_row(self, row: Row):
         """One of this sheet's rows (an artist's top track), opened over it."""

@@ -706,7 +706,7 @@ CREATE TABLE IF NOT EXISTS app_state (
 );
 
 -- "Not interested". A dismissal hides the title, its other seasons and the same title
--- recorded under another source from every list; an experimental setting can also learn
+-- recorded under another source from every list; a For You setting can also learn
 -- from it. The title column is the name as shown, for Settings' Hidden picks.
 CREATE TABLE IF NOT EXISTS rec_dismissed (
     kind         TEXT NOT NULL,

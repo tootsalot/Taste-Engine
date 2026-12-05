@@ -206,3 +206,29 @@ def test_deleting_a_profile_removes_its_lock_file():
     store.set("me", "MAL_CLIENT_ID", "fake-mal-id")
     store.delete_all("me")
     assert not [p for p in profiles.profiles_dir().iterdir() if p.name.startswith("me.")]
+
+
+def test_waiting_on_one_profiles_key_file_never_holds_up_another():
+    """One lock for every profile made a 30 s wait on one key file stall the others."""
+    import threading
+    import time
+
+    store = SecretStore(backend=None)
+    holding, release = threading.Event(), threading.Event()
+
+    def hold():
+        with store._locked("me"):
+            holding.set()
+            release.wait(10)
+
+    holder = threading.Thread(target=hold)
+    holder.start()
+    assert holding.wait(5)
+    try:
+        started = time.monotonic()
+        store.set("other", "MAL_CLIENT_ID", "fake-other-id")
+        assert time.monotonic() - started < 2
+        assert store.get("other", "MAL_CLIENT_ID") == "fake-other-id"
+    finally:
+        release.set()
+        holder.join(5)

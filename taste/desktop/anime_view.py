@@ -23,6 +23,7 @@ from taste.desktop.context import AppContext, profile_guard
 from taste.desktop.details_dialog import open_details
 from taste.desktop.hot_takes import HotTakesCard, open_take
 from taste.desktop.plots import BandChart, BarChart
+from taste.desktop.rec_check import check_card
 from taste.desktop.span_load import SpanLoading
 from taste.desktop.widgets import label
 
@@ -115,8 +116,10 @@ class AnimeView(SpanLoading, QWidget):
 
         self.people_card = chart_card("Studios you keep coming back to", people_box, " ")
         grid.addWidget(self.people_card, 5, 0, 1, 6)
+        self.check_card = check_card("anime")
+        grid.addWidget(self.check_card, 6, 0, 1, 6)
 
-        for row, weight in enumerate((0, 0, 4, 3, 0, 2)):
+        for row, weight in enumerate((0, 0, 4, 3, 0, 2, 0)):
             grid.setRowStretch(row, weight)
         for column in range(6):
             grid.setColumnStretch(column, 1)

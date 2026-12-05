@@ -117,7 +117,7 @@ class ConfirmDeleteDialog(Sheet):
 class ModelChoiceDialog(Sheet):
     """One choice for the four rated lists, with each held-out check in plain words."""
 
-    def __init__(self, checks: dict, selected: str = "usual", parent=None) -> None:
+    def __init__(self, checks: dict, selected: str = "auto", parent=None) -> None:
         super().__init__(parent)
         self.setWindowTitle("Choose a rating model")
         self.resize(900, 740)
@@ -152,7 +152,7 @@ class ModelChoiceDialog(Sheet):
         self.expanders = {}
         self.details = {}
         models = checks.get("models", {})
-        for name, title in settings.REC_MODELS.items():
+        for name, title in settings.REC_MODEL_CHOICES.items():
             card = Card(content)
             card.body.setContentsMargins(14, 10, 14, 10)
             card.body.setSpacing(4)
@@ -167,6 +167,12 @@ class ModelChoiceDialog(Sheet):
             verdict = comparison.VERDICT_TEXT.get(summary.get("verdict"), "")
             if name != "usual" and verdict:
                 row.addWidget(label(verdict, role="muted", wrap=True))
+            if name == "auto":  # picks per list; it has no accuracy of its own
+                radio.setText(f"{title} (recommended)")
+                card.body.addLayout(row)
+                card.body.addWidget(label(settings.REC_MODEL_DESCRIPTIONS[name], wrap=True))
+                rows.addWidget(card)
+                continue
             expander = QPushButton("See each list", card)
             expander.setCheckable(True)
             expander.setProperty("model_name", name)
@@ -207,7 +213,7 @@ class ModelChoiceDialog(Sheet):
             details.hide()
             rows.addWidget(card)
         rows.addStretch(1)
-        self.choices.get(selected, self.choices["usual"]).setChecked(True)
+        self.choices.get(selected, self.choices["auto"]).setChecked(True)
         self.scroll.setWidget(content)
         layout.addWidget(self.scroll, 1)
         buttons = QHBoxLayout()

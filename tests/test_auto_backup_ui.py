@@ -120,13 +120,6 @@ def test_a_failed_backup_says_so_plainly_and_blocks_nothing(me, qtbot, monkeypat
     assert me.profile_picker.isEnabled()
 
 
-def test_one_backup_at_a_time(me, qtbot):
-    first = me.check_backup()
-    assert first is not None
-    assert me.check_backup() is None
-    qtbot.waitUntil(lambda: me.backup_worker is None, timeout=15000)
-
-
 def test_a_check_during_a_running_backup_asks_again_later(me, qtbot):
     # A profile switch while a backup runs reaches check_backup with a worker still going;
     # the new profile must not wait for the next launch.

@@ -24,6 +24,7 @@ from taste.desktop.cards import RankList, StatRow, chart_card
 from taste.desktop.context import AppContext, profile_guard
 from taste.desktop.details_dialog import open_details
 from taste.desktop.plots import AreaChart, BarChart, CalendarChart
+from taste.desktop.rec_check import check_card
 from taste.desktop.widgets import Segmented, label
 from taste.desktop.workers import CallWorker
 from taste.musicstats import MusicStats
@@ -210,8 +211,10 @@ class MusicView(QWidget):
             self.people_grid.setColumnStretch(column, 1)
         self.people_card = chart_card("Artists you keep coming back to", people_box, " ")
         grid.addWidget(self.people_card, 5, 0, 1, 6)
+        self.check_card = check_card("music")
+        grid.addWidget(self.check_card, 6, 0, 1, 6)
 
-        for row, weight in enumerate((0, 0, 4, 3, 3, 2)):
+        for row, weight in enumerate((0, 0, 4, 3, 3, 2, 0)):
             grid.setRowStretch(row, weight)
         for column in range(6):
             grid.setColumnStretch(column, 1)

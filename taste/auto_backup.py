@@ -181,6 +181,8 @@ def delete_backups(folder: str | Path) -> int:
     root = Path(folder)
     if not root.is_absolute():
         raise FolderError("The backup folder has to be a full path.")
+    if _is_link(root):
+        return 0  # checked first: listing a link lists what it points at, which isn't ours
     removed = 0
     try:
         # A Windows junction (a folder link) is not a symbolic link to Python, so both are
@@ -201,19 +203,18 @@ def delete_backups(folder: str | Path) -> int:
                 sub.rmdir()  # only when nothing else is in it, and only a folder we emptied
         except OSError:
             continue  # in use or not empty: left as it is
-    if not _is_link(root):
-        chosen = chosen_root()
-        was_chosen = chosen is not None and _same(root, chosen)
-        try:
-            root.rmdir()  # something else in it (a folder the person keeps things in) stays
-        except OSError:
-            return removed
-        if was_chosen:
-            # The folder the settings name is gone. Left alone, every backup after a
-            # reinstall would fail with "the backup folder isn't there": forget the choice,
-            # so the app asks again (and the uninstaller's note goes too).
-            _ui_state().save(**{FOLDER_KEY: "", CHOSEN_KEY: False})
-            _write_pointer(None)
+    chosen = chosen_root()
+    was_chosen = chosen is not None and _same(root, chosen)
+    try:
+        root.rmdir()  # something else in it (a folder the person keeps things in) stays
+    except OSError:
+        return removed
+    if was_chosen:
+        # The folder the settings name is gone. Left alone, every backup after a
+        # reinstall would fail with "the backup folder isn't there": forget the choice,
+        # so the app asks again (and the uninstaller's note goes too).
+        _ui_state().save(**{FOLDER_KEY: "", CHOSEN_KEY: False})
+        _write_pointer(None)
     return removed
 
 

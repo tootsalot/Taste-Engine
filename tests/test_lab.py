@@ -69,7 +69,7 @@ def test_library_metrics_and_usual_residuals_match_the_existing_model(library, m
     assert loaded_rows == rows
     assert loaded_facts == facts
     held_out = lab.holdout_predictions(rows, facts, context, lab.DEFAULT_CANDIDATES[0])
-    assert [mine - guess for _, mine, guess in held_out] == holdout_residuals(rows, facts)
+    assert [mine - guess for _, mine, guess in held_out] == holdout_residuals(rows, facts, medium)
     assert sorted(key for key, _, _ in held_out) == sorted(key for key, _, _ in rows)
     results = lab.evaluate(library, medium, lab.DEFAULT_CANDIDATES)
     assert [r["candidate"] for r in results] == [
@@ -222,8 +222,9 @@ def test_experiments_are_isolated_from_profile_switches_and_match_existing_apply
     before = [lab.holdout_predictions(rows, facts, context, c) for c in original]
     assert before[0] != before[1]
     assert before[0] != before[2]
-    for key in ("rec_dismissal_signal", "rec_recent_ratings", "rec_theme_transfer"):
-        settings.set_value(library, key, True)
+    settings.set_value(library, "rec_dismissal_signal", True)
+    for key in ("rec_recent_ratings", "rec_theme_transfer"):
+        settings.set_value(library, key, "on")
     for candidate, expected in zip(original, before, strict=True):
         actual = lab.holdout_predictions(rows, facts, context, candidate)
         assert actual == expected
@@ -308,14 +309,16 @@ def test_lab_leaves_every_table_and_saved_recommendation_unchanged(library):
 def test_default_recompute_keeps_identical_picks_and_metrics_without_fitting_candidates(
     library, monkeypatch
 ):
+    for medium in lab.MEDIA:  # Usual, not Auto, which may pick and fit another model
+        settings.set_value(library, f"rec_model_{medium}", "usual")
     kinds = ("anime", "music", "film", "tv", "book", "everything")
     recommend.compute_all(library, NOW_DT, kinds)
     before = {kind: recommend.latest(library, kind)[:2] for kind in recommend.LIST_KINDS}
 
     def refuse(*args, **kwargs):
-        pytest.fail("Default lists must not fit or evaluate experimental models")
+        pytest.fail("Default lists must not fit or evaluate the other models")
 
-    for name in ("build_model", "fit_details", "fit_similar", "fit_blend"):
+    for name in ("build_model", "usual_model", "fit_details", "fit_similar", "fit_blend"):
         monkeypatch.setattr(candidates, name, refuse)
     monkeypatch.setattr(lab, "evaluate", refuse)
     monkeypatch.setattr(lab, "holdout_predictions", refuse)

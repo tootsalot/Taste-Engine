@@ -58,6 +58,8 @@ from taste.recommend.runs import build_runs as build_runs
 from taste.recommend.runs import compute_all as compute_all
 from taste.recommend.runs import dismiss as dismiss
 from taste.recommend.runs import latest as latest
+from taste.recommend.runs import latest_metrics as latest_metrics
+from taste.recommend.runs import latest_pool as latest_pool
 from taste.recommend.runs import list_counts as list_counts
 from taste.recommend.runs import save_run as save_run
 from taste.recommend.runs import save_runs as save_runs

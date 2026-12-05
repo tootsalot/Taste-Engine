@@ -142,3 +142,62 @@ def accuracy_text(kind: str, block: dict) -> str:
         f"Guessed within {scale} of your score{extra} {round(100 * within)}% of the time. "
         f"Of the titles you rated highest, it ranked {round(10 * top)} in 10 near the top."
     )
+
+
+CROWD_NAMES = {
+    "anime": "the MAL score",
+    "film": "the TMDB score",
+    "tv": "the TMDB score",
+    "book": "the Hardcover rating",
+}
+
+
+def check_text(kind: str, check: dict | None) -> str:
+    """Reports' plain words for a list's saved check: the model on ratings it never saw
+    beside the crowd score alone (rated media), or Discover against the artists I
+    started playing (music)."""
+    if kind == "music_discover":
+        return _music_check_text(check)
+    if not isinstance(check, dict) or "count" not in check:
+        return "Refresh For You to check how well it predicts you."
+    count = check["count"]
+    if count < MIN_RESIDUALS or "model" not in check:
+        return f"Not enough ratings to check yet ({count} so far)."
+    mine, crowd = check["model"], check["crowd"]
+    scale = "half a star" if kind == "book" else "1 point"
+    alone = CROWD_NAMES.get(kind, "the crowd score")
+    # Books' checks are on doubled stars: half of each miss is in stars.
+    unit, per = ("stars", 2) if kind == "book" else ("points", 1)
+    return (
+        f"Tested on {count:,} of your ratings, each guessed without it. On average it "
+        f"missed by {mine['mae'] / per:.2f} {unit}, against {crowd['mae'] / per:.2f} for "
+        f"{alone} alone. Within {scale} of "
+        f"your score {round(100 * mine['within_one'])}% of the time, against "
+        f"{round(100 * crowd['within_one'])}% for {alone} alone. Of the titles you rated "
+        f"highest, it ranked {round(10 * mine['top_hits'])} in 10 near the top, against "
+        f"{round(10 * crowd['top_hits'])} in 10 for {alone}."
+    )
+
+
+def _music_check_text(check: dict | None) -> str:
+    if not isinstance(check, dict) or "started" not in check:
+        return "Refresh For You to check Discover against what you started playing."
+    started = check["started"]
+    if not started or check.get("model_found") is None:
+        return "No new artists in the last 90 days to check Discover against yet."
+    artists = "artist" if started == 1 else "artists"
+    text = (
+        f"Of the {started:,} {artists} you started playing in the last 90 days, Discover "
+        f"would have suggested {check['model_found']} in its top {check['count']}"
+    )
+    if "model_in_pool" in check:
+        text += f" and {check['model_in_pool']} in its top {check['pool']}"
+    text += f", from your plays before then. Similar artists alone found {check['plain_found']}"
+    if "plain_in_pool" in check:
+        text += f" and {check['plain_in_pool']}"
+    reachable = check.get("reachable")
+    if reachable is not None:
+        text += f". {reachable:,} of them were on any similar-artist list at all."
+    else:
+        text += "."
+    return text

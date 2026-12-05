@@ -161,8 +161,10 @@ class ArtLoader(QObject):
         self.failed.clear()
 
     def shutdown(self, wait_ms: int = 3000) -> None:
-        """Drop queued downloads and give running ones a moment to finish."""
+        """Drop queued downloads, cut off the running ones, and give them a moment to end.
+        Waiting alone could run out first: a stalled download blocks for its timeout."""
         self.pool.clear()
+        self.cache.close()
         self.pool.waitForDone(wait_ms)
 
 
