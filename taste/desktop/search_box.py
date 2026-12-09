@@ -294,11 +294,16 @@ class SearchResults(QFrame):
             pool.append(make())
         return pool[at]
 
+    # Headings and notes belong to the body from the start, like rows: made without a
+    # parent, each prewarmed one was a hidden window of its own until a search placed it.
     def _make_note(self) -> QLabel:
-        return label("", role="search-note", wrap=True)
+        note = label("", role="search-note", wrap=True)
+        note.setParent(self.body)
+        return note
 
     def _make_heading(self) -> QLabel:
         heading = label("", role="search-heading")
+        heading.setParent(self.body)
         font = heading.font()
         font.setCapitalization(QFont.Capitalization.AllUppercase)  # the text stays as written
         heading.setFont(font)

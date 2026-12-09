@@ -54,6 +54,28 @@ def pytest_runtest_protocol(item, nextitem):
         watchdog.cancel()
 
 
+@pytest.hookimpl(wrapper=True, tryfirst=True)
+def pytest_runtest_teardown(item, nextitem):
+    """pytest-qt closes each test's windows in this hook. A window still syncing asks
+    "Quit anyway?", a sheet nobody answers in a test, so a test that failed mid-sync on a
+    slow Windows CI runner hid its failure and sat in that sheet until the watchdog
+    above ended the run (three times, 2026-12-09). At the end of a test the answer is
+    yes: the threads are told to stop, the window closes as it does for a person, and
+    the real failure is reported."""
+    import sys
+
+    main_window = sys.modules.get("taste.desktop.main_window")
+    window = getattr(main_window, "MainWindow", None)
+    asks = getattr(window, "_confirm_quit_during_sync", None)
+    if asks is None:  # no window was ever made, or a test put a stand-in class there
+        return (yield)
+    window._confirm_quit_during_sync = lambda self: True
+    try:
+        return (yield)
+    finally:
+        window._confirm_quit_during_sync = asks
+
+
 FAKE_MAL_CLIENT_ID = "fake-mal-client-id"
 FAKE_LASTFM_KEY = "fake-lastfm-key-0123456789"
 

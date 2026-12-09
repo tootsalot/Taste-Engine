@@ -49,13 +49,17 @@ LIMIT = 0.15
 # fourth; Settings in Simple mode has less to show than a full screen holds.
 # The 2.4 spacing (gaps, card padding) moved For You from 33% to 37% and the Dashboard
 # from 13% to 16% on Windows; Linux's font rendering measures the Dashboard about a point
-# higher (16.5% to 17% in CI), so its limit is 18%.
+# higher (16.5% to 17% in CI), so its limit was 18%. 5.1.0 gave every page the same
+# edges, and the Dashboard's bottom margin went from 24 to 20 px. That moved the bottom
+# cards 4 px down, so the last row of 40 px squares now falls wholly inside the bottom
+# shelves' padding instead of catching a strip of margin: 30 more squares count as empty
+# though no card got emptier (Windows 14.2% to 16.2%, Linux 18.3% in CI), so it is 19%.
 # Settings shows one section at a time, its cards only as tall as their tiles. Empty card
 # surface inside them is what this limit watches (tiles with a lot of room around them).
 # The bare window below the cards counts here too, and Sources at 2560 x 1380 measures 74%
 # on Windows. Linux draws text about a point differently (see the Dashboard above), which
 # could tip a 75% limit, so it is 78%.
-EMPTY_LIMITS = {"For You": 0.37, "Rev": 0.30, "Settings": 0.78, "Dashboard": 0.18}
+EMPTY_LIMITS = {"For You": 0.37, "Rev": 0.30, "Settings": 0.78, "Dashboard": 0.19}
 EMPTY_LIMIT = 0.27  # the four Reports pages (0.25 before the 2.4 spacing)
 CHARTS = (AreaChart, BarChart, BandChart, LeanBar, RankList, CoverWall)
 
@@ -444,7 +448,7 @@ def test_airing_card_fits_beside_this_month_without_moving_the_page(library):
             assert dash.scroll.verticalScrollBar().maximum() == 0
 
 
-def test_the_notices_wrap_under_the_status_in_a_small_window(library):
+def test_the_notices_wrap_under_the_status_in_a_small_window(library, qtbot):
     """Piece 4: during a sync, both notices on one line at 1180 x 820 squeezed the status
     to a few letters and pushed Show log (and the page) past the right edge. They move to
     a line of their own there, and come back beside the status in a wide window."""
@@ -480,8 +484,9 @@ def test_the_notices_wrap_under_the_status_in_a_small_window(library):
     pump()
     dash.banner.hide_banner()
     dash.past.hide_notice()
-    pump()
-    assert not strip.wrapped and strip.notices.isHidden()
+    # The strip hears of it through a posted layout request: on a busy CI runner 300 ms
+    # wasn't always enough for it to arrive, so wait for the answer instead.
+    qtbot.waitUntil(lambda: not strip.wrapped and strip.notices.isHidden(), timeout=5000)
     assert strip.height() == strip.row.sizeHint().height()
 
 
