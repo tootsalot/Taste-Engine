@@ -18,11 +18,13 @@ from taste.sources.hardcover_auth import Tokens
 from tests import fake_hardcover, fake_tmdb
 from tests.conftest import FakeKeyring
 from tests.fill_world import NOW, NOW_DT, World
+from tests.snapshots import build_once
 
 
 @pytest.fixture
 def library(conn, tmp_path):
-    world = World()
+    """MAL, TMDB, and Hardcover synced from the made-up library: built once per run and
+    copied into each test (tests/snapshots.py)."""
     store = SecretStore(tmp_path, backend=FakeKeyring())
     pid = "example_user"
     settings.set_value(conn, "mal_username", pid)
@@ -35,16 +37,21 @@ def library(conn, tmp_path):
         store,
         Tokens(fake_hardcover.ACCESS, fake_hardcover.REFRESH, "2099-01-01 00:00:00"),
     )
-    for source in ("mal", "tmdb", "hardcover"):
-        assert runner.sync_sources(
-            conn,
-            pid,
-            source,
-            store=store,
-            client_factory=world.client_factory,
-            out=lambda _: None,
-            now=lambda: NOW,
-        ) == {source: True}
+
+    def build() -> None:
+        world = World()
+        for source in ("mal", "tmdb", "hardcover"):
+            assert runner.sync_sources(
+                conn,
+                pid,
+                source,
+                store=store,
+                client_factory=world.client_factory,
+                out=lambda _: None,
+                now=lambda: NOW,
+            ) == {source: True}
+
+    build_once(conn, "lab library", build)
     return conn
 
 

@@ -203,7 +203,9 @@ def dismiss(conn: sqlite3.Connection, kind: str, item_key: str, title: str = "")
     if kind == "everything":
         # Not interested in a mixed pick means the item itself: it's stored under its own
         # list ("anime", "artist", ...), so that list hides it too.
-        kind, item_key = item_key.split(":", 1)
+        kind, sep, item_key = item_key.partition(":")
+        if not sep:
+            return  # not a mixed pick's key: nothing to hide
     conn.execute(
         "INSERT INTO rec_dismissed (kind, item_key, dismissed_at, title) VALUES (?, ?, ?, ?) "
         "ON CONFLICT (kind, item_key) DO NOTHING",

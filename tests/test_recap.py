@@ -77,7 +77,7 @@ PLAYS = (
     + [
         scrobble("Example Band", f"Song {i}", "First LP", at("2026-09-05", 8 + i), "lp1")
         for i in range(6)
-    ]  # fmt: skip
+    ]
     + [scrobble("Example Newcomer", "Hello", "", at("2026-09-06", 22))]
     + [scrobble("Example Band", "Song Late", "First LP", at("2026-10-02"), "lp1")]
 )
@@ -131,11 +131,25 @@ def test_finished_shows_use_typed_dates_and_leave_old_guesses_out(world):
 def test_a_guess_seen_live_counts(world):
     conn = world["conn"]
     later = (datetime.now(timezone.utc) + timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%S+00:00")
+    watching = show(306, "Example Late Finish", 7.0, ["Drama"], episodes=12)
+    world["mal"].entries = [*list_now(), entry(watching, "watching", episodes=4)]
+    world["sync_mal"]()
+    world["mal"].entries[-1] = entry(watching, "completed", 8, episodes=12, updated=later)
+    world["sync_mal"]()
+    titles = [f.title for f in activity.finished_shows(conn, "2000-01-01", "2100-01-01")]
+    assert "Example Late Finish" in titles  # completed after the first sync: seen happening
+
+
+def test_a_new_score_is_not_a_new_finish(world):
+    """Changing the score of a show finished before the first sync is me adjusting my
+    rating, not watching it: its old guess still counts nowhere (the owner, 2026-12-08)."""
+    conn = world["conn"]
+    later = (datetime.now(timezone.utc) + timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%S+00:00")
     world["mal"].entries = [*list_now()[:2], entry(SHOWS[303], "completed", 9, updated=later)]
     world["mal"].entries.append(list_now()[3])
     world["sync_mal"]()
     titles = [f.title for f in activity.finished_shows(conn, "2000-01-01", "2100-01-01")]
-    assert "Example Undated Show" in titles  # edited after the first sync: seen happening
+    assert "Example Undated Show" not in titles
 
 
 def test_episodes_are_recorded_when_progress_goes_up(world):

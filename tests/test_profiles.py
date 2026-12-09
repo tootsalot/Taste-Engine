@@ -7,7 +7,8 @@ from tests.conftest import FakeKeyring
 
 
 @pytest.mark.parametrize(
-    "bad", ["", "..", "../x", "a/b", "a\\b", "UPPER", "-start", "x" * 41, "has space", "dot.db"]
+    "bad",
+    ["", "..", "../x", "a/b", "a\\b", "UPPER", "-start", "x" * 41, "has space", "dot.db", "me\n"],
 )
 def test_rejects_unsafe_ids(bad):
     with pytest.raises(ProfileError):

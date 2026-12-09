@@ -11,7 +11,7 @@ import socket
 import threading
 import time
 import urllib.parse
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -40,8 +40,9 @@ class SignInError(RuntimeError):
 
 @dataclass(frozen=True)
 class Tokens:
-    access: str
-    refresh: str
+    # Never in a repr: a traceback or a debug print would show them.
+    access: str = field(repr=False)
+    refresh: str = field(repr=False)
     expires_at: str  # UTC, TIMESTAMP_FORMAT
 
     def due(self, now: datetime) -> bool:
@@ -102,7 +103,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         with contextlib.suppress(OSError):  # cut off at the deadline: nothing more to write
             super().finish()
 
-    def do_GET(self) -> None:  # noqa: N802 (http.server naming)
+    def do_GET(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path != "/callback":
             self.send_response(404)
@@ -127,7 +128,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         if query.get("state") == self.server.state or refused:
             self.server.query = query
 
-    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+    def log_message(self, format: str, *args: Any) -> None:
         pass  # the URL carries the one-time code; keep it out of the console
 
 

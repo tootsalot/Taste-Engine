@@ -72,17 +72,17 @@ def _with_fallback(conn: sqlite3.Connection, rec: Rec) -> Rec:
 
 
 def _close_to(similar: list[tuple[str, float]]) -> str:
-    """'Close to A (84% similar) and B (60%), plus 6 more artists you play.'"""
+    """'It sounds like A, B, and 6 other artists you play.' Simple words, no numbers: the
+    card's big number is the closest match already."""
     shown = similar[:MAX_REASON_SEEDS]
     if len(shown) == 1:
-        name, match = shown[0]
-        return f"Close to {name} ({match:.0%} similar), an artist you play."
-    first, second = shown[0], shown[1]
-    text = f"Close to {first[0]} ({first[1]:.0%} similar) and {second[0]} ({second[1]:.0%})"
+        return f"It sounds like {shown[0][0]}, an artist you play."
+    first, second = shown[0][0], shown[1][0]
     more = len(similar) - len(shown)
-    if more:
-        text += f", plus {more} more {'artist' if more == 1 else 'artists'} you play"
-    return text + "."
+    if not more:
+        return f"It sounds like {first} and {second}, artists you play."
+    others = "other artist" if more == 1 else "other artists"
+    return f"It sounds like {first}, {second}, and {more} {others} you play."
 
 
 def _match_label(rank: int, total: int) -> str:
@@ -127,9 +127,9 @@ def music_recommendations(
     for rank, c in enumerate(picked, 1):
         plural = "artist" if len(c.seeds) == 1 else "artists"
         details = [
-            f"Match strength {c.score:.2f}: how similar it is to artists you play, "
-            "counting the ones you play most a little less so one artist doesn't decide "
-            "the list, times how well its tags fit yours."
+            f"Match strength {c.score:.2f}: how much it sounds like the artists you play "
+            "(the ones you play most count a little less, so one artist can't take over), "
+            "times how well its tags fit yours."
         ]
         if c.tag_fit is not None:
             details.append(f"Its tags fit yours {c.tag_fit:.0%}.")
@@ -179,8 +179,8 @@ def music_recommendations(
                 image_url=_artist_cover(conn, name),
                 url=lastfm_artist_url(name),
                 reasons=[
-                    f"You played {name} {plays} times, but not in the last "
-                    f"{REDISCOVER_QUIET_DAYS} days."
+                    f"You used to play {name} a lot ({plays} times). You haven't played "
+                    f"them in {REDISCOVER_QUIET_DAYS} days."
                 ],
             )
         )

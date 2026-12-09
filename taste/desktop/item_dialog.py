@@ -116,7 +116,7 @@ class ItemDialog(Sheet):
         accent = ACCENT_NAME.get(hit.medium, "anime")
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(24, 22, 24, 20)
+        layout.setContentsMargins(*theme.DIALOG_MARGINS)
         layout.setSpacing(14)
 
         top = QHBoxLayout()
@@ -133,7 +133,7 @@ class ItemDialog(Sheet):
         words = QVBoxLayout()
         words.setSpacing(6)
         top.addLayout(words, 1)
-        self.heading = heading(shown_title(hit.title), 22)
+        self.heading = heading(shown_title(hit.title), theme.DIALOG_TITLE_PX)
         self.heading.setWordWrap(True)
         self.heading.setContentsMargins(0, 0, CLOSE_ROOM - 16, 0)  # the x is up there
         words.addWidget(self.heading)

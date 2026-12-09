@@ -220,10 +220,10 @@ def fake_details(**overrides):
         details.Row("A <b>bold</b> title", "Someone", "12 plays", None, 12),
         details.Row("Second", "Another", "3 plays", None, 3),
     ]
-    found = dict(
-        title="Plays in March 2026", summary="15 plays across 2 tracks", rows=rows, total=15,
-        kind="music", note="Last.fm: the standard scope.",
-    )  # fmt: skip
+    found = {
+        "title": "Plays in March 2026", "summary": "15 plays across 2 tracks", "rows": rows,
+        "total": 15, "kind": "music", "note": "Last.fm: the standard scope.",
+    }  # fmt: skip
     found.update(overrides)
     return details.Details(**found)
 

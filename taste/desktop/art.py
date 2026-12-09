@@ -304,24 +304,28 @@ class ArtTile(QWidget):
             # Until it arrives the current one is drawn scaled, as for a new size.
             self._settle.start()
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-        rect = QRectF(self.rect())
-        clip = QPainterPath()
-        clip.addRoundedRect(rect, self.radius, self.radius)
-        painter.setClipPath(clip)
-        if self._pixmap is not None and self._opacity < 1.0:
-            self._paint_placeholder(painter, rect)
-            painter.setOpacity(self._opacity)
-        if self._pixmap is not None:
+        try:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+            rect = QRectF(self.rect())
+            clip = QPainterPath()
+            clip.addRoundedRect(rect, self.radius, self.radius)
+            painter.setClipPath(clip)
+            # An empty picture (0 by 0) draws the placeholder instead of dividing by zero.
+            pm = self._pixmap if self._pixmap is not None and not self._pixmap.isNull() else None
+            if pm is None:
+                self._paint_placeholder(painter, rect)
+                return
+            if self._opacity < 1.0:
+                self._paint_placeholder(painter, rect)
+                painter.setOpacity(self._opacity)
             # Fill the box, cropping the overflow evenly (posters and square covers differ).
-            pm = self._pixmap
             scale = max(rect.width() / pm.width(), rect.height() / pm.height())
             w, h = pm.width() * scale, pm.height() * scale
             target = QRectF((rect.width() - w) / 2, (rect.height() - h) / 2, w, h)
             painter.drawPixmap(target, pm, QRectF(pm.rect()))
-            return
-        self._paint_placeholder(painter, rect)
+        finally:
+            painter.end()
 
     def _paint_placeholder(self, painter: QPainter, rect: QRectF) -> None:
         # A picture that was never there reads as a small designed tile, not a broken

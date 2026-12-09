@@ -22,7 +22,7 @@ from collections.abc import Callable, Iterable
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from taste import core
+from taste import core, sync_report
 from taste.config import LastfmSettings, MalSettings
 from taste.db import TIMESTAMP_FORMAT, transaction, utc_now
 from taste.http_client import RETRYABLE_HTTP_STATUSES, ApiError, HttpClient, Response
@@ -291,8 +291,10 @@ def fetch_synopses(
         old = {
             r[0]
             for r in conn.execute(
+                # A show MAL answered 404 for has no fields_version; asking again each
+                # refresh would only get another 404.
                 "SELECT mal_anime_id FROM stg_mal_anime_details WHERE fields_version < ? "
-                f"AND mal_anime_id IN ({marks})",
+                f"AND unavailable_at IS NULL AND mal_anime_id IN ({marks})",
                 (DETAIL_FIELDS_VERSION, *ids),
             )
         }
@@ -308,7 +310,14 @@ def fetch_synopses(
         return fetched
     except ApiError as exc:
         run.finish("failed", str(exc))
-        out(f"Recommendations: MyAnimeList summaries stopped, will continue next time: {exc}")
+        out(
+            sync_report.failed(
+                "MyAnimeList",
+                "summaries for suggestions",
+                exc,
+                "the remaining summaries for now. The next sync tries again",
+            )
+        )
         return 0
     except Exception as exc:
         run.finish("failed", client.redact(f"{type(exc).__name__}: {exc}"))
@@ -376,7 +385,15 @@ def enrich_mal(
         return fetched
     except ApiError as exc:
         run.finish("failed", str(exc))
-        out(f"Recommendations: MyAnimeList details stopped, will continue next time: {exc}")
+        out(
+            sync_report.failed(
+                "MyAnimeList",
+                "details for suggestions",
+                exc,
+                "the remaining anime details. Suggestions use what is saved, and the next sync "
+                "tries again",
+            )
+        )
         return 0
     except Exception as exc:
         run.finish("failed", client.redact(f"{type(exc).__name__}: {exc}"))
@@ -593,8 +610,9 @@ def enrich_lastfm(
     run = SyncRun(conn, lastfm.SOURCE, "enrich")
     fetched = 0
     try:
+        found = lastfm.stored_images(conn)  # parsed before the write lock is taken
         with transaction(conn):
-            lastfm.backfill_images(conn)
+            lastfm.backfill_images(conn, found)
         weights = artist_weights(conn, int(now.timestamp()))
         seeds = sorted(weights, key=lambda k: -weights[k][1])[:seed_count]
         todo = _lastfm_todo(conn, seeds, now)
@@ -624,8 +642,15 @@ def enrich_lastfm(
         run.finish("success")
     except ApiError as exc:
         run.finish("failed", str(exc))
-        reason = lastfm.plain_failure(exc)
-        out(f"Recommendations: {reason} Suggestions use what is saved; the rest follows next time.")
+        out(
+            sync_report.failed(
+                "Last.fm",
+                "similar artists for suggestions",
+                exc,
+                "the remaining similar artists. Suggestions use what is saved, and the next sync "
+                "tries again",
+            )
+        )
     except Exception as exc:
         run.finish("failed", client.redact(f"{type(exc).__name__}: {exc}"))
         raise
@@ -651,6 +676,7 @@ def fetch_artist_covers(
     cfg: LastfmSettings,
     names: Iterable[str],
     now: datetime | None = None,
+    out: Callable[[str], None] | None = None,
 ) -> int:
     """Top album cover for artists I've never played (recommended ones). Cached 30 days."""
     now = now or datetime.now(timezone.utc)
@@ -690,6 +716,15 @@ def fetch_artist_covers(
         run.finish("success")
     except ApiError as exc:
         run.finish("failed", str(exc))
+        if out is not None:  # a sync says so; the About sheet stays quiet
+            out(
+                sync_report.failed(
+                    "Last.fm",
+                    "artist pictures for suggestions",
+                    exc,
+                    "the remaining artist pictures for now. The next sync tries again",
+                )
+            )
     except Exception as exc:
         run.finish("failed", client.redact(f"{type(exc).__name__}: {exc}"))
         raise
@@ -726,6 +761,7 @@ def fetch_artist_info(
     cfg: LastfmSettings,
     names: Iterable[str],
     now: datetime | None = None,
+    out: Callable[[str], None] | None = None,
 ) -> int:
     """Bio and listener count for suggested artists (artist.getinfo). Cached 30 days."""
     now = now or datetime.now(timezone.utc)
@@ -766,6 +802,15 @@ def fetch_artist_info(
         run.finish("success")
     except ApiError as exc:
         run.finish("failed", str(exc))
+        if out is not None:  # a sync says so; the About sheet stays quiet
+            out(
+                sync_report.failed(
+                    "Last.fm",
+                    "artist bios for suggestions",
+                    exc,
+                    "the remaining artist bios for now. The next sync tries again",
+                )
+            )
     except Exception as exc:
         run.finish("failed", client.redact(f"{type(exc).__name__}: {exc}"))
         raise
@@ -781,6 +826,7 @@ def fetch_artist_tags(
     cfg: LastfmSettings,
     names: Iterable[str],
     now: datetime | None = None,
+    out: Callable[[str], None] | None = None,
 ) -> int:
     """Top tags for suggested artists (artist.gettoptags), so Discover music can tell how
     well they fit my tags. Cached 30 days, like the tags of the artists I play."""
@@ -817,6 +863,15 @@ def fetch_artist_tags(
         run.finish("success")
     except ApiError as exc:
         run.finish("failed", str(exc))
+        if out is not None:  # a sync says so; the About sheet stays quiet
+            out(
+                sync_report.failed(
+                    "Last.fm",
+                    "artist tags for suggestions",
+                    exc,
+                    "the remaining artist tags for now. The next sync tries again",
+                )
+            )
     except Exception as exc:
         run.finish("failed", client.redact(f"{type(exc).__name__}: {exc}"))
         raise
@@ -942,7 +997,15 @@ def fetch_track_lengths(
         run.finish("success")
     except ApiError as exc:
         run.finish("failed", str(exc))
-        out(f"Last.fm: track lengths stopped, will continue next time. {lastfm.plain_failure(exc)}")
+        out(
+            sync_report.failed(
+                "Last.fm",
+                "track lengths",
+                exc,
+                "the remaining track lengths. Hour estimates use what is saved, and the next "
+                "sync tries again",
+            )
+        )
     except Exception as exc:
         run.finish("failed", client.redact(f"{type(exc).__name__}: {exc}"))
         raise
@@ -1029,11 +1092,12 @@ def fetch_deezer_pictures(
     client: HttpClient,
     names: Iterable[str],
     now: datetime | None = None,
+    out: Callable[[str], None] | None = None,
 ) -> int:
     """Deezer photos for suggested artists. Cached 30 days, misses too.
 
     Returns how many artists were looked up. An error (a quota, an outage) stops the
-    run quietly: whatever was stored stays, and the rest is tried next time.
+    run: whatever was stored stays, the rest is tried next time, and a sync says so.
     """
     now = now or datetime.now(timezone.utc)
     fresh = {
@@ -1084,6 +1148,15 @@ def fetch_deezer_pictures(
         run.finish("success")
     except ApiError as exc:
         run.finish("failed", str(exc))
+        if out is not None:  # a sync says so; the About sheet stays quiet
+            out(
+                sync_report.failed(
+                    "Deezer",
+                    "artist photos for suggestions",
+                    exc,
+                    "the remaining artist photos for now. The next sync tries again",
+                )
+            )
     except Exception as exc:
         run.finish("failed", client.redact(f"{type(exc).__name__}: {exc}"))
         raise

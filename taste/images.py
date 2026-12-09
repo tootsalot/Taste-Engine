@@ -5,8 +5,9 @@ Images download the first time they're shown and are kept in
 file never needs refreshing.
 
 Rules:
-- Only https URLs on the known image hosts (ALLOWED_HOSTS) are fetched. Redirects
-  aren't followed, so a redirect can't lead somewhere else.
+- Only https URLs on the known image hosts (ALLOWED_HOSTS) are fetched. One redirect
+  is followed, and only to https on the same host, so a redirect can't lead somewhere
+  else.
 - Each file is capped at MAX_FILE_BYTES and must say it's a JPEG, PNG, WebP, or GIF.
   Other image types (SVG above all, which is markup) are refused, and so is a body
   that is markup whatever it says it is.

@@ -402,16 +402,14 @@ class MusicView(QWidget):
                 f"{s.plays:,}", "Last.fm plays", "all time" if s.span == "all" else f"in {s.span}"
             ),
             hour_tile,
-            tile(
-                f"{s.artists:,}", "artists", f"most: {s.people[0].name}" if s.people else ""
-            ),  # fmt: skip
+            tile(f"{s.artists:,}", "artists", f"most: {s.people[0].name}" if s.people else ""),
             new,
             tile(hour_name(s.busiest_hour), "busiest hour", "your time"),
             tile(
                 s.busiest_day or "-",
                 "busiest day",
                 f"{s.busiest_day_share:.0%} of plays" if s.busiest_day else "",
-            ),  # fmt: skip
+            ),
         ]
         self.stat_row.set(values)
 

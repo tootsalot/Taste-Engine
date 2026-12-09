@@ -6,13 +6,13 @@
       "adult_anime_ids": [],
       "dismissals": [],
       "runs": {
-        "anime": "d61ea9685cc2c552b4a597aba89713aa6b2f1f153e3a9df959a487b90da1abad",
-        "book": "53656c451a263c712724f70f3d5075d95220bf845a1bf4afabcc7a692bd638e3",
-        "everything": "ba2bf178ae2efdc88a621735bbaf4245b406b677af5fda24b32ce4cd4ce83d51",
-        "film": "0228fb50eeba028582f60853c24503760e7edc888dacfadbff39fae4072ebe11",
-        "music_discover": "9605943d53e9cb49a6466d27e41f78c723cce3c45f2c1eb0bdaf6b3766b85733",
+        "anime": "fabbad07aa5f38c63c818e134aa35f59072f077266f79307fe21cf9e41a01569",
+        "book": "70479ed4cb043e31392d496bca9bebf8add7ade94ce19e3ba8f0b7871a9dc39c",
+        "everything": "1125d6a248f7eb8b6b4b2174b86144094509fe6ca7b9875fc259d919098465ac",
+        "film": "7e55fe6f1d7fc2f6742c86312338d990abb30d908c6f0bcdd840c6177da1190b",
+        "music_discover": "4a2d21799ec366a23fcf1f551a924caa93df5a2e47a1dca33c86b35f7829dd4f",
         "music_rediscover": "51da4b93fa219dd07aca7fdd1c6147b2ed7d3d69a2ddf1bd85d17d10dca74677",
-        "tv": "6faadec57cae0bdf50a78a590f14e855f3c854a8110b0e062944673e5a7f54a5"
+        "tv": "3b3771aeb6fc0f4eff5f08d9a406a2f83e432630bba0c28067ec9782cf0f87f2"
       },
       "settings": {
         "film_prior_votes": 1000,
@@ -43,13 +43,13 @@
         ]
       ],
       "runs": {
-        "anime": "9e827912800d92ab446502ae87e4c423df8ddf73e537928746b65185b1cb5a12",
-        "book": "1611b21ea430ecea9b89b22e6839654616f16a64cb3c5d55050c40e8ac0201b3",
-        "everything": "acaef30ea87fde2ac85bf1478b9ba69bf76680b8538fb8cd115eab85680ad3d8",
-        "film": "7d31f3e5ab286d108fa0b267c855770c06a1335ee6fe807c76264716ded39577",
-        "music_discover": "30a8f94118b9ba76a30e0e1f65c5dc883a06c8c62c834d38c1b991c6826fa355",
+        "anime": "79cb708b3075ee454529416369dffc5db65d7f78575d03650cefba733cfc4c4e",
+        "book": "f66cc862e0f315075d8c491467cde3265f19740c727c081584d9f6f545e83621",
+        "everything": "acddc1428ee7de42a91e318adc2ae989c2661f9a97650f1b383e28d0cb1fbe28",
+        "film": "870dda3fdb5a6ef53f479eaf8c086190e043c5499a86db518bcc59afc37400f8",
+        "music_discover": "d149e7a9a7535b235e43dad68183e4064302f7cbf14b505a91f62efe25724587",
         "music_rediscover": "91b9fda3c32d0dd7aa7598f881f2d1f3bc31ceb091fda4f7d4deffecb73e8e3c",
-        "tv": "6cba69b27e245e4b95181e505dbe66a14b7b4a1e8d1eb7d8d8a79f0dc4091202"
+        "tv": "9a3519af605a3dae097eaec9726017adcc58a999984e8c506fd34812b8feaa14"
       },
       "settings": {
         "film_prior_votes": 1000,
@@ -65,13 +65,13 @@
       ],
       "dismissals": [],
       "runs": {
-        "anime": "21c45c9839752db1222d4c4f3f4b10927f3250cf2b0f1dc7ea1a8d7b01049758",
-        "book": "f1387786af48e56e23eac1e93f920e369556f14c0c7f863945b2012bf016646e",
-        "everything": "62b190e34bbdf1e41ae554a510348278ea57baa3e71b12fe8c419ac09a8876b7",
-        "film": "62ce1ecd12be6ea858857abe08380efcba94bc05d814bfbaeec73c6a07828add",
-        "music_discover": "9322af7ec2af80a7e3b044abb47cbf1e5488c1991ddb4bbff542797a1e5bc47b",
+        "anime": "96fe582cee949d131f1f80ef8d553a820867ced1f8915bc819ab2b2161ce766f",
+        "book": "e6274942e3521cfd9598f6345144c22344ce11f013e5f1d08287c9c8fb162f73",
+        "everything": "c89bf29d0d4638935c3e63e1e1aa16776561ccdba82b5180076fa8fbb61ff27f",
+        "film": "0d403f3c2f85b874c42faf90993ad59a60f9504ae1b5e8e24883026b297d1f34",
+        "music_discover": "3e37d74cceef7cbe7184e550d0c2e02f2ff3de7cfef417641edc6750e856f55b",
         "music_rediscover": "c0ef7a1a8a8c7a716268b8aaba98143c7952dafe1e474b44070a075f40894e66",
-        "tv": "c039978e081ec7422b5baca63da808038145ab1291510f532a4964fa781ca60e"
+        "tv": "4cda63c8862b9026990f74c3147228a9735a83c532197d544867374363d45833"
       },
       "settings": {
         "film_prior_votes": 0,

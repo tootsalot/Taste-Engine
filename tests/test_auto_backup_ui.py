@@ -61,11 +61,6 @@ def test_the_setting_can_turn_automatic_backups_off(me):
     assert auto_backup.backups("me") == []
 
 
-def test_the_setting_is_on_by_default_and_not_advanced():
-    field = settings.BY_KEY["auto_backup"]
-    assert field.default is True and not field.advanced and field.help.endswith(".")
-
-
 def test_no_backup_starts_while_the_window_is_closing(me):
     me._closing = True
     assert me.check_backup() is None

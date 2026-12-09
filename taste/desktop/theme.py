@@ -38,6 +38,12 @@ LILAC = "#B39CFF"  # anime and primary actions
 CORAL = "#FF8A6B"  # music
 TEAL = "#4FD1C5"  # films and TV (lilac and coral stay anime and music only)
 AMBER = "#F5C26B"  # books
+# Each medium color a step lighter, for hover: every accent button lightens the same way.
+LILAC_HOVER = "#C7B3FF"
+LILAC_PRESSED = "#D4C5FF"  # the sync button's arrow half, hovered
+CORAL_HOVER = "#FFA68E"
+TEAL_HOVER = "#7CDDD4"
+AMBER_HOVER = "#F8D493"
 SOURCE_COLORS = {"mal": LILAC, "lastfm": CORAL, "tmdb": TEAL, "hardcover": AMBER}
 ON_ACCENT = "#120F1F"  # text on any of the four medium colors (8:1 or more)
 DANGER = "#FF8A8A"
@@ -50,6 +56,22 @@ CARD_RADIUS = 20  # was 16 before the overhaul
 CARD_PADDING = (22, 20)  # left and right, top and bottom (was 20 by 18)
 CARD_TITLE_PX = 15  # one card title size everywhere, Settings too (was 16, and 18 in Settings)
 PAGE_TITLE_PX = 30  # page titles in Space Grotesk (was 28)
+# Every page's edges and the gap under its header, so titles line up page to page
+# (the design pass, 2026-12-05: pages had 20 or 24 above the title and 12 to 18 under it).
+PAGE_MARGINS = (28, 20, 28, 20)  # left, top, right, bottom
+PAGE_SPACING = 12
+INNER_RADIUS = 14  # anything rounded inside a card or on the page that isn't a card
+# Big numbers: a hero number (a card's main figure) and a tile number.
+NUMBER_PX = 36
+NUMBER_SMALL_PX = 26
+# A title for one item (a recommendation, the taste headline), and a smaller one.
+ITEM_TITLE_PX = 22
+ITEM_TITLE_SMALL_PX = 18
+EMPTY_TITLE_PX = 24  # the heading of a page that has nothing to show yet
+EMPTY_PADDING = (40, 36)  # and its card's padding, across and down
+# Every dialog and sheet: the same padding and title size.
+DIALOG_MARGINS = (28, 26, 28, 22)
+DIALOG_TITLE_PX = 22
 
 
 def load_fonts() -> None:
@@ -259,7 +281,7 @@ QToolButton#SheetClose:hover {{ background: {RAISED}; color: {TEXT}; }}
 QToolButton#SheetClose:focus {{ border-color: {LILAC}; color: {TEXT}; }}
 QWidget#SearchPageList {{ background: transparent; }}
 QWidget[role="result-card"] {{ background: {SURFACE}; border: 2px solid transparent;
-    border-radius: 16px; }}
+    border-radius: {INNER_RADIUS}px; }}
 QWidget[role="result-card"]:hover {{ background: {RAISED}; }}
 QWidget[role="result-card"]:focus {{ border-color: {LILAC}; }}
 QLabel[role="result-tag"] {{ color: {MUTED}; font-size: 11px; font-weight: 700;
@@ -341,17 +363,14 @@ QLabel[role="tile-score"][accent="film"] {{ color: {TEAL}; }}
 QLabel[role="tile-score"][accent="book"] {{ color: {AMBER}; }}
 QFrame[role="step"] {{ background: {RAISED}; border-radius: 14px; }}
 QFrame[role="trait"] {{ background: {RAISED}; border-radius: 14px; }}
-QFrame[role="banner"] {{ background: {RAISED}; border: none; border-radius: 16px; }}
-QLabel[role="badge"] {{ background: {RAISED}; color: {LILAC}; border-radius: 9px;
-                        padding: 2px 10px; font-size: 12px; font-weight: 700; }}
-QLabel[role="badge"][accent="books"] {{ background: {ON_ACCENT}; color: {AMBER};
-                                       padding: 1px 6px; font-size: 11px; }}
-QLabel[role="badge"][accent="screen"] {{ background: {ON_ACCENT}; color: {TEAL};
-                                        padding: 1px 6px; font-size: 11px; }}
-QLabel[role="badge"][accent="anime"] {{ background: {ON_ACCENT}; color: {LILAC};
-                                       padding: 1px 6px; font-size: 11px; }}
-QLabel[role="badge"][accent="music"] {{ background: {ON_ACCENT}; color: {CORAL};
-                                       padding: 1px 6px; font-size: 11px; }}
+QFrame[role="banner"] {{ background: {RAISED}; border: none; border-radius: {INNER_RADIUS}px; }}
+/* One badge style everywhere (on covers and on For You cards), colored by medium. */
+QLabel[role="badge"] {{ background: {ON_ACCENT}; color: {LILAC}; border-radius: 8px;
+                        padding: 1px 7px; font-size: 11px; font-weight: 700; }}
+QLabel[role="badge"][accent="books"] {{ color: {AMBER}; }}
+QLabel[role="badge"][accent="screen"] {{ color: {TEAL}; }}
+QLabel[role="badge"][accent="anime"] {{ color: {LILAC}; }}
+QLabel[role="badge"][accent="music"] {{ color: {CORAL}; }}
 QLabel[role="reason"] {{ color: {TEXT}; font-size: 13px; }}
 QLabel[role="chip"] {{ background: {RAISED}; color: {TEXT}; border-radius: 8px;
                        padding: 5px 10px; font-size: 12px; }}
@@ -359,8 +378,8 @@ QLabel[role="section"] {{ color: {MUTED}; font-size: 12px; font-weight: 700;
                           letter-spacing: 1px; }}
 QPushButton[role="link"] {{ background: transparent; border: none; color: {LILAC};
                             padding: 4px 0; font-weight: 700; }}
-QPushButton[role="link"]:hover {{ color: #C7B3FF; text-decoration: underline; }}
-QPushButton[role="link"]:focus {{ color: #C7B3FF; text-decoration: underline; }}
+QPushButton[role="link"]:hover {{ color: {LILAC_HOVER}; text-decoration: underline; }}
+QPushButton[role="link"]:focus {{ color: {LILAC_HOVER}; text-decoration: underline; }}
 QPushButton[role="link"]:disabled {{ color: {MUTED}; }}
 
 QPushButton {{ background: {RAISED}; border: 1px solid {LINE}; border-radius: {BUTTON_RADIUS}px;
@@ -375,29 +394,37 @@ QPushButton[role="deck-arrow"] {{ background: {RAISED}; color: {TEXT}; border: 1
 QPushButton[role="deck-arrow"]:hover {{ border-color: {LILAC}; }}
 QPushButton[role="deck-arrow"]:focus {{ border: 2px solid {TEXT}; }}
 QPushButton[role="deck-arrow"]:disabled {{ background: transparent; color: {LINE}; }}
+/* Rev's earlier and later buttons: the deck's round arrows, at the header's size. */
+QPushButton[role="period-arrow"] {{ background: {RAISED}; color: {TEXT}; border: 1px solid {LINE};
+                                    border-radius: 16px; min-width: 32px; max-width: 32px;
+                                    min-height: 32px; max-height: 32px; padding: 0 0 2px 0;
+                                    font-size: 20px; }}
+QPushButton[role="period-arrow"]:hover {{ border-color: {LILAC}; }}
+QPushButton[role="period-arrow"]:focus {{ border: 2px solid {TEXT}; }}
+QPushButton[role="period-arrow"]:disabled {{ background: transparent; color: {LINE}; }}
 QPushButton[role="primary"] {{ background: {LILAC}; color: {ON_ACCENT}; border: none;
                                font-weight: 700; }}
-QPushButton[role="primary"]:hover {{ background: #C7B3FF; }}
+QPushButton[role="primary"]:hover {{ background: {LILAC_HOVER}; }}
 QPushButton[role="primary"]:focus {{ border: 2px solid {TEXT}; padding: 6px 14px; }}
 QPushButton[role="primary"]:disabled {{ background: {RAISED}; color: {MUTED}; }}
 QPushButton[role="primary"][accent="music"] {{ background: {CORAL}; }}
 QPushButton[role="primary"][accent="screen"] {{ background: {TEAL}; }}
 QPushButton[role="primary"][accent="books"] {{ background: {AMBER}; }}
-QPushButton[role="primary"][accent="music"]:hover,
-QPushButton[role="primary"][accent="screen"]:hover,
-QPushButton[role="primary"][accent="books"]:hover {{ background: {TEXT}; }}
+QPushButton[role="primary"][accent="music"]:hover {{ background: {CORAL_HOVER}; }}
+QPushButton[role="primary"][accent="screen"]:hover {{ background: {TEAL_HOVER}; }}
+QPushButton[role="primary"][accent="books"]:hover {{ background: {AMBER_HOVER}; }}
 QPushButton[compact="true"] {{ padding: 3px 12px; min-height: 18px;
                                 border-radius: {COMPACT_RADIUS}px; }}
 QPushButton[role="primary"][compact="true"]:focus {{ padding: 1px 10px; }}
 QPushButton[role="danger"] {{ background: transparent; color: {DANGER}; border-color: {DANGER}; }}
 QToolButton#SyncButton {{ background: {LILAC}; color: {ON_ACCENT}; border: none;
     border-radius: 18px; padding: 8px 44px 8px 16px; min-height: 20px; font-weight: 700; }}
-QToolButton#SyncButton:hover {{ background: #C7B3FF; }}
+QToolButton#SyncButton:hover {{ background: {LILAC_HOVER}; }}
 QToolButton#SyncButton:focus {{ border: 2px solid {TEXT}; padding: 6px 42px 6px 14px; }}
 QToolButton#SyncButton:disabled {{ background: {RAISED}; color: {MUTED}; }}
 QToolButton#SyncButton::menu-button {{ border: none; border-left: 1px solid {ON_ACCENT_LINE};
     width: 32px; border-top-right-radius: 18px; border-bottom-right-radius: 18px; }}
-QToolButton#SyncButton::menu-button:hover {{ background: #D4C5FF; }}
+QToolButton#SyncButton::menu-button:hover {{ background: {LILAC_PRESSED}; }}
 QToolButton#SyncButton::menu-arrow {{ image: url("{CHEVRON_DOWN_DARK}");
     width: 10px; height: 10px; }}
 QToolButton#SyncButton::menu-arrow:disabled {{ image: url("{CHEVRON_DOWN}"); }}
@@ -467,8 +494,7 @@ QLabel[role="airing-time"] {{ color: {LILAC}; font-size: 12px; font-weight: 700;
 
 QProgressBar {{ background: {RAISED}; border: none; border-radius: 4px; height: 8px;
                 text-align: center; color: transparent; }}
-QProgressBar::chunk {{ background: {CORAL}; border-radius: 4px; }}
-QProgressBar#RecapProgress::chunk {{ background: {LILAC}; }}
+QProgressBar::chunk {{ background: {LILAC}; border-radius: 4px; }}  /* coral means music only */
 
 QTabWidget::pane {{ border: 1px solid {LINE}; border-radius: 10px; top: -1px; }}
 QTabBar::tab {{ background: transparent; color: {MUTED}; border: 1px solid {LINE};

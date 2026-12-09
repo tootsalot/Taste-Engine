@@ -115,7 +115,7 @@ LIBRARY = [
             genres=("Fantasy", "Young Adult"),
             rating=4.1,
             similar=[201, 202, 6, 204],
-        ),  # fmt: skip
+        ),
         rating=4.5,
         reads=[(1001, "2026-08-20", "2026-09-04"), (1002, "2026-09-20", "2026-09-28")],
         owned=True,

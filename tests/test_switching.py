@@ -125,12 +125,18 @@ def test_the_page_in_front_after_a_sync_reads_on_a_worker(shown, qtbot, monkeypa
     assert ("for_you", False) in on_ui_thread and ("for_you", True) not in on_ui_thread
 
 
-def test_an_answer_for_an_older_read_is_dropped(shown):
+def test_an_answer_for_an_older_read_is_dropped(shown, monkeypatch):
+    applied = []
+    monkeypatch.setattr(shown.for_you, "_apply", lambda *args: applied.append("for_you"))
+    monkeypatch.setattr(shown.dashboard, "_apply", lambda *args: applied.append("dashboard"))
     page = shown.for_you
     page._generation = 5
     page._lists_read((3, shown.current_profile(), None), "")  # older: never applied
     shown.dashboard._generation = 5
     shown.dashboard._page_read((3, shown.current_profile(), None), "")
+    assert applied == []
+    page._lists_read((5, shown.current_profile(), None), "")  # the newest one is
+    assert applied == ["for_you"]
 
 
 # -- For You's lists are built once and kept ----------------------------------------------------

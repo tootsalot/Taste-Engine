@@ -90,7 +90,7 @@ def create(
 
 
 def _is_link(path: Path) -> bool:
-    return path.is_symlink() or path.is_junction()
+    return path.is_symlink() or profiles.is_junction(path)
 
 
 def _recap_files(folder: Path) -> list[Path]:
@@ -101,7 +101,7 @@ def _recap_files(folder: Path) -> list[Path]:
     for item in sorted(folder.iterdir()):
         if item.is_symlink():
             raise BackupError("Recap links cannot be backed up.")
-        if item.is_junction():
+        if profiles.is_junction(item):
             continue
         if item.is_dir():
             found += _recap_files(item)
@@ -278,11 +278,9 @@ def restore(
                 _check_database(stage / "profile.db")
                 # Forget the archive's setup stamp, so the restored copy always gets the
                 # full setup: its stamp could match this build while its views don't.
-                conn = db.connect(stage / "profile.db", setup=False)
-                conn.execute("PRAGMA user_version = 0")
-                conn.close()
-                conn = db.connect(stage / "profile.db")
-                conn.close()
+                with contextlib.closing(db.connect(stage / "profile.db", setup=False)) as conn:
+                    conn.execute("PRAGMA user_version = 0")
+                db.connect(stage / "profile.db").close()
                 # Each destination is created exclusively. Retained recaps always survive.
                 if (stage / "recaps").exists():
                     recap_root.mkdir(parents=True, exist_ok=True)

@@ -448,5 +448,41 @@ def test_a_bad_key_still_says_what_is_wrong(conn, make_client):
     )
     messages = []
     lastfm.sync(conn, client, SETTINGS, out=messages.append, now=lambda: NOW_1)
-    assert "Invalid API key" in messages[-1]
+    assert "Last.fm refused the API key (error 10)" in messages[-1]
     assert "having trouble" not in messages[-1]
+
+
+def test_covers_are_filled_from_stored_pages_and_a_second_pass_writes_nothing(conn, make_client):
+    """The backfill parses only the scrobbles still missing a cover: every track on those
+    pages used to come back and be updated again, about 17,000 writes that changed
+    nothing under the write lock on a real library."""
+    cover = "https://lastfm.freetls.fastly.net/i/u/300x300/example-{}.png"
+    tracks = [
+        {**a_track(str(1791400000 + n), name=f"Track {n}"), "image": [
+            {"size": "extralarge", "#text": cover.format(n)}
+        ]}
+        for n in range(4)
+    ] + [a_track("1791400009", name="No cover"), "not a track"]  # fmt: skip
+    client, _ = make_client(lambda url, params: one_page(tracks))
+    lastfm.sync(conn, client, SETTINGS, out=lambda line: None, now=lambda: NOW_1)
+    conn.execute(
+        "UPDATE stg_lastfm_scrobbles SET image_url = NULL "
+        "WHERE track_name IN ('Track 1', 'Track 3')"
+    )
+    conn.execute("UPDATE core_item_images SET url = 'https://example.invalid/old.png'")
+    found = lastfm.stored_images(conn)
+    assert sorted(found) == [
+        (cover.format(1), 1791400001, "Example Artist", "Track 1"),
+        (cover.format(3), 1791400003, "Example Artist", "Track 3"),
+    ]
+    assert lastfm.backfill_images(conn, found) == 1
+    assert conn.execute(
+        "SELECT COUNT(*) FROM stg_lastfm_scrobbles WHERE image_url IS NULL"
+    ).fetchone()[0] == 1  # fmt: skip
+    assert [row[0] for row in conn.execute("SELECT url FROM core_item_images")] == [
+        cover.format(3)  # the album's newest play
+    ]
+    changes = conn.total_changes
+    assert lastfm.stored_images(conn) == []
+    assert lastfm.backfill_images(conn, []) == 1
+    assert conn.total_changes == changes

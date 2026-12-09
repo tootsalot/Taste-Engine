@@ -262,9 +262,12 @@ class SyncStrip(QFrame):
             self.progress.setRange(0, total)
             self.progress.setValue(done)
 
-    def finish(self, ok: bool) -> None:
+    def finish(self, ok: bool, summary: list[str] | None = None) -> None:
+        """End the log with the sync's summary (`sync_report.Report.summary`), or a line
+        saying how it went when there is none."""
         self.progress.setVisible(False)
-        self.log.appendPlainText("Done." if ok else "Finished with problems. See above.")
+        for line in summary or ["Done." if ok else "Finished with problems. See above."]:
+            self.log.appendPlainText(line)
         self.set_state("ok" if ok else "error")
         self._reflow()
 
@@ -920,9 +923,10 @@ class GettingStarted(Card):
 
     def __init__(self) -> None:
         super().__init__()
-        self.body.setContentsMargins(40, 36, 40, 36)
+        across, down = theme.EMPTY_PADDING
+        self.body.setContentsMargins(across, down, across, down)
         self.body.setSpacing(18)
-        self.body.addWidget(heading("Let's fill this page", 30))
+        self.body.addWidget(heading("Let's fill this page", theme.EMPTY_TITLE_PX))
         self.body.addWidget(
             label(
                 "Taste Engine reads your anime list and your listening history, then shows how "
@@ -997,7 +1001,7 @@ class TasteCard(Card):
         top.setSpacing(14)
         top.addWidget(card_title("Your taste"), 0, Qt.AlignmentFlag.AlignVCenter)
         self.headline = label("", wrap=True)
-        self.headline.setFont(theme.title_font(22))
+        self.headline.setFont(theme.title_font(theme.ITEM_TITLE_PX))
         top.addWidget(self.headline, 1)
         self.based_on = label("", role="muted")
         top.addWidget(self.based_on, 0, Qt.AlignmentFlag.AlignBottom)
@@ -1115,7 +1119,7 @@ class CrowdCard(Card):
             box.setContentsMargins(0, 0, 0, 0)
             box.setSpacing(2)
             value = label(number.value)
-            value.setFont(theme.number_font(36))
+            value.setFont(theme.number_font(theme.NUMBER_PX))
             value.setStyleSheet(f"color: {self.COLORS[number.kind]};")
             box.addWidget(value)
             cell.caption = label(number.caption, role="caption", wrap=True)

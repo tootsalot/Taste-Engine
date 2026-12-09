@@ -328,6 +328,9 @@ SIMPLE_SETTINGS = {
     "include_nsfw",
     "clock_format",
     "week_start",
+    "show_hot_takes",
+    "hot_takes_count",
+    "hot_takes_skip_dropped",
     "sync_on_launch",
     "sync_while_open",
     "auto_backup",
@@ -425,6 +428,37 @@ def test_connection_test_runs_in_background(window, qtbot):
     assert "wrong-key" not in visible_text(window)
 
 
+def test_a_failed_source_is_explained_in_the_log_and_summed_up(window, qtbot):
+    set_up_profile(window)
+    window.sidebar.setCurrentRow(PAGES.index("Dashboard"))
+    normal = api_handler()
+
+    def refused(url, params):
+        if "myanimelist" in url and "/animelist" in url:
+            return FakeResponse(401, {"error": "invalid_token"})
+        return normal(url, params)
+
+    window.ctx.client_factory = lambda secrets: HttpClient(
+        FakeTransport(refused), secrets=secrets, sleep=lambda s: None, jitter=lambda: 0.0
+    )
+    dash = window.dashboard
+    with qtbot.waitSignal(dash.sync_finished, timeout=15000) as blocker:
+        dash.start_sync("all")
+    assert blocker.args[0] == {"mal": False, "lastfm": True}
+    log = dash.log.toPlainText().splitlines()
+    problem = next(line for line in log if line.startswith("Problem: MyAnimeList sync failed."))
+    assert "refused the key or sign-in (HTTP 401)" in problem
+    assert "Skipped: Nothing from MyAnimeList was saved this time" in problem
+    assert log[-2:] == [
+        "Summary: 1 problem during this sync.",
+        "- MyAnimeList sync: MyAnimeList refused the key or sign-in (HTTP 401). "
+        "Check it in Settings.",
+    ]
+    whole = dash.log.toPlainText()
+    assert MAL_KEY not in whole and "invalid_token" not in whole
+    assert dash.outcome is False
+
+
 def test_full_sync_updates_dashboard_and_reports(window, qtbot):
     set_up_profile(window)
     window.sidebar.setCurrentRow(PAGES.index("Dashboard"))
@@ -435,6 +469,7 @@ def test_full_sync_updates_dashboard_and_reports(window, qtbot):
     assert blocker.args[0] == {"mal": True, "lastfm": True}
     assert dash.sync_button.isEnabled()
     assert "Last.fm: page 1 of 1" in dash.log.toPlainText()
+    assert dash.log.toPlainText().endswith("Summary: everything finished without errors.")
     assert dash.crowd.shown()["anime"] == ("-1.64", "vs MAL · 3 shows")
 
     reports_page = window.reports
@@ -707,8 +742,10 @@ def test_picture_cache_size_and_clear(window, qtbot):
     root = window.ctx.art.cache.root
     root.mkdir(parents=True, exist_ok=True)
     (root / "made-up.png").write_bytes(b"x" * 2048)
-    page.refresh_picture_use()
-    assert page.picture_use.text().startswith("Using")
+    qtbot.waitUntil(lambda: page.count_worker is None, timeout=5000)
+    page.refresh_picture_use()  # counted on a worker, off the UI thread
+    qtbot.waitUntil(lambda: page.count_worker is None, timeout=5000)
+    assert page.picture_use.text() == "Using under 1 MB"
     # Pictures that failed this session get another try after a clear, too.
     window.ctx.art.cache._failed["https://cdn.myanimelist.net/images/anime/1/9.jpg"] = None
     window.ctx.art.failed["https://cdn.myanimelist.net/images/anime/1/9.jpg@10x10"] = 0.0
@@ -1565,7 +1602,7 @@ def test_a_second_launch_during_close_doesnt_bring_the_window_back(window, qtbot
     assert window.isHidden()
 
 
-def test_the_picture_count_survives_a_picture_going_mid_count(window, monkeypatch):
+def test_the_picture_count_survives_a_picture_going_mid_count(window, qtbot, monkeypatch):
     window.new_profile(("me", "Me"))
     page = window.settings
     calls = []
@@ -1576,8 +1613,44 @@ def test_the_picture_count_survives_a_picture_going_mid_count(window, monkeypatc
             raise FileNotFoundError("evicted by a download meanwhile")
         return 0
 
+    qtbot.waitUntil(lambda: page.count_worker is None, timeout=5000)
+    page.picture_use.setText("")
     monkeypatch.setattr(window.ctx.art.cache, "size", size)
-    page.refresh_picture_use()
+    assert page.refresh_picture_use() is not None
+    qtbot.waitUntil(lambda: page.picture_use.text() == "Using under 1 MB", timeout=5000)
+
+
+def test_counting_pictures_does_not_block_the_ui(window, qtbot, monkeypatch):
+    """Adding up a 1 GB cache on a slow drive held up Settings: the count runs in a
+    worker, a second ask while it runs counts again afterwards, and a count that started
+    before Clear never overwrites what Clear found."""
+    import threading
+
+    window.new_profile(("me", "Me"))
+    page = window.settings
+    qtbot.waitUntil(lambda: page.count_worker is None, timeout=5000)
+    release = threading.Event()
+    entered = threading.Event()
+    calls: list[int] = []
+    lock = threading.Lock()
+
+    def slow_size():
+        with lock:
+            calls.append(1)
+            stale = len(calls) == 1  # the count started before Clear
+        entered.set()
+        release.wait(10)
+        return 5 << 20 if stale else 0
+
+    monkeypatch.setattr(window.ctx.art.cache, "size", slow_size)
+    page.picture_use.setText("before")
+    assert page.refresh_picture_use() is not None  # returns at once
+    assert page.picture_use.text() == "before"
+    assert page.refresh_picture_use() is None  # one count at a time
+    assert entered.wait(5)
+    page.clear_pictures()  # the 5 MB count now running is stale
+    release.set()
+    qtbot.waitUntil(lambda: page.count_worker is None and page.clear_worker is None, timeout=5000)
     assert page.picture_use.text() == "Using under 1 MB"
 
 

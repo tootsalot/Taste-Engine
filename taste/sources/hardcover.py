@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from taste import __version__, core, local_time
+from taste import __version__, core, local_time, sync_report
 from taste.db import TIMESTAMP_FORMAT, transaction, utc_now
 from taste.http_client import ApiError, HttpClient
 from taste.raw import store_page
@@ -333,7 +333,15 @@ def sync(
         )
     except ApiError as exc:
         run.finish("failed", str(exc))
-        out(f"Hardcover: sync failed: {exc}")
+        out(
+            sync_report.failed(
+                "Hardcover",
+                "sync",
+                exc,
+                "the rest of this Hardcover sync. What was saved before it stopped is kept, "
+                "and the next sync tries again",
+            )
+        )
         return SyncResult(SOURCE, "failed", run.run_id, run.rows_fetched, 0, 0, str(exc))
     except Exception as exc:
         run.finish("failed", client.redact(f"{type(exc).__name__}: {exc}"))
@@ -440,7 +448,7 @@ def user_book_values(row: dict[str, Any]) -> dict[str, Any]:
     return {
         "book_id": _id(row["book"].get("id"), "book id"),
         "status_id": _int(row.get("status_id")) or 0,
-        "rating": rating if rating else None,  # 0 means not rated
+        "rating": rating or None,  # 0 means not rated
         "date_added": _day(row.get("date_added")),
         "first_started_date": _day(row.get("first_started_reading_date")),
         "first_read_date": _day(row.get("first_read_date")),
@@ -604,7 +612,7 @@ def _load_core(conn: sqlite3.Connection, user_book_id: int) -> None:
             id_type="hardcover_author_id",
             external_id=str(a["id"]),
             name=a["name"],
-        )  # fmt: skip
+        )
         for a in json.loads(book["authors_json"])
     ]
     core.set_item_creators(conn, item_id, SOURCE, "author", creators)
@@ -868,7 +876,15 @@ def enrich_recommendations(
         return len(todo)
     except ApiError as exc:
         run.finish("failed", str(exc))
-        out(f"Recommendations: Hardcover details stopped, will continue next time: {exc}")
+        out(
+            sync_report.failed(
+                "Hardcover",
+                "details for suggestions",
+                exc,
+                "the remaining book details. Suggestions use what is saved, and the next sync "
+                "tries again",
+            )
+        )
         return 0
     except Exception as exc:
         run.finish("failed", client.redact(f"{type(exc).__name__}: {exc}"))

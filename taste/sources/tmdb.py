@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from taste import core, local_time, raw
+from taste import core, local_time, raw, sync_report
 from taste.db import TIMESTAMP_FORMAT, transaction, utc_now, utc_to_unix
 from taste.http_client import RETRYABLE_HTTP_STATUSES, ApiError, HttpClient
 from taste.raw import store_page
@@ -136,14 +136,18 @@ def request_token(client: HttpClient, read_token: str) -> str:
 
 def access_token(client: HttpClient, read_token: str, approved: str) -> tuple[str, str]:
     """Step two, after approving on themoviedb.org: (user access token, account id)."""
+    # The approved request token works once: a retry after a lost answer would only
+    # get a confusing refusal, so this asks once (as Hardcover's exchange does).
     response = client.request_json(
         "POST",
         f"{API}/4/auth/access_token",
         body={"request_token": approved},
         headers=bearer(read_token),
         checker=check_response,
+        max_retries=0,
     )
-    token, account = response.data.get("access_token"), response.data.get("account_id")
+    data = response.data if isinstance(response.data, dict) else {}
+    token, account = data.get("access_token"), data.get("account_id")
     if not token or not account:
         raise ApiError(
             "TMDB didn't return an access token. Was the request approved?", retryable=False
@@ -327,7 +331,15 @@ def sync(
         )
     except ApiError as exc:
         run.finish("failed", str(exc))
-        out(f"TMDB: sync failed: {exc}")
+        out(
+            sync_report.failed(
+                "TMDB",
+                "sync",
+                exc,
+                "the rest of this TMDB sync. What was saved before it stopped is kept, "
+                "and the next sync tries again",
+            )
+        )
         return SyncResult(SOURCE, "failed", run.run_id, run.rows_fetched, 0, 0, str(exc))
     except Exception as exc:
         run.finish("failed", client.redact(f"{type(exc).__name__}: {exc}"))
@@ -353,12 +365,17 @@ def _upsert_rating(
     # removal from the list): with the date it had before, or none.
     rated_at = opt_utc(created) if created else None
     existing = conn.execute(
-        "SELECT rated_at FROM stg_tmdb_account_ratings WHERE media_type = ? AND tmdb_id = ? "
-        "AND season = 0 AND episode = 0",
+        "SELECT rated_at, first_seen_at FROM stg_tmdb_account_ratings WHERE media_type = ? "
+        "AND tmdb_id = ? AND season = 0 AND episode = 0 AND removed_at IS NULL",
         (kind, item["id"]),
     ).fetchone()
     if created and rated_at is None and existing:
         rated_at = existing[0]
+    elif existing and rated_at is not None:
+        # Changing a rating isn't watching the title again: it keeps the day it was first
+        # rated, so a new score never moves it into this month. The day the app first saw
+        # the rating bounds it too (a rating changed before this rule moved its date).
+        rated_at = min(d for d in (rated_at, existing[0], existing[1]) if d)
     conn.execute(
         "INSERT INTO stg_tmdb_account_ratings (media_type, tmdb_id, season, episode, title, "
         "rating, rated_at, first_seen_at, last_seen_run_id, last_raw_page_id) "
@@ -716,7 +733,7 @@ def save_details(
             opt_str(data.get("poster_path")),
             json.dumps(
                 [opt_str(n.get("name")) for n in _dicts(data.get("networks"))], ensure_ascii=False
-            ),  # fmt: skip
+            ),
             genres,
             json.dumps(creators, ensure_ascii=False),
             raw_id,
@@ -1132,7 +1149,15 @@ def _enrich_recommendations(
         run.finish("success")
     except ApiError as exc:
         run.finish("failed", str(exc))
-        out(f"Recommendations: TMDB stopped, will continue next time: {exc}")
+        out(
+            sync_report.failed(
+                "TMDB",
+                "details for suggestions",
+                exc,
+                "the remaining film and TV details. Suggestions use what is saved, and the next "
+                "sync tries again",
+            )
+        )
     except Exception as exc:
         run.finish("failed", client.redact(f"{type(exc).__name__}: {exc}"))
         raise

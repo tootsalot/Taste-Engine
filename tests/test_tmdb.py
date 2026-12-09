@@ -129,7 +129,8 @@ def test_film_suggestions_start_from_the_films_i_liked(conn, make_client):
     assert pick.image_url == "https://image.tmdb.org/t/p/w342/poster21.jpg"
     assert pick.subtitle == "2022 · 1h 50m · Ida Director"
     assert pick.reasons == [
-        "Because you loved Example Night Train, and you tend to enjoy drama films."
+        "You loved Example Night Train. This one is a lot like it.",
+        "You often like drama films.",
     ]
     assert pick.facts["tmdb_mean"] == 7.6 and metrics["rated"] == 4
     recommend.dismiss(conn, "film", "21")
@@ -492,6 +493,33 @@ def test_a_rating_with_an_unreadable_date_is_kept_and_removals_still_count(
         assert tuple(row) == (7.0, None)
     finally:
         fresh.close()
+
+
+def test_changing_a_rating_keeps_the_day_it_was_first_rated(conn, make_client):
+    """A new score isn't a new watch: the film stays counted on the day I first rated
+    it, and the core rated event doesn't move into this month."""
+    client, _ = client_for(make_client, FakeTmdb())
+    assert tmdb.sync(conn, client, CFG, out=lambda m: None).status == "success"
+    before = conn.execute(
+        "SELECT rated_at FROM stg_tmdb_account_ratings WHERE media_type = 'movie' AND tmdb_id = 12"
+    ).fetchone()[0]
+    assert before is not None
+
+    rerated = edit_movie(
+        12, account_rating={"value": 3.0, "created_at": "2026-12-06T21:00:00.000Z"}
+    )
+    client, _ = client_for(make_client, OddTmdb(rerated))
+    assert tmdb.sync(conn, client, CFG, out=lambda m: None).status == "success"
+    row = conn.execute(
+        "SELECT rating, rated_at FROM stg_tmdb_account_ratings WHERE media_type = 'movie' "
+        "AND tmdb_id = 12"
+    ).fetchone()
+    assert tuple(row) == (3.0, before)
+    event = conn.execute(
+        "SELECT occurred_at_utc FROM core_behavior_events WHERE source = 'tmdb' "
+        "AND source_event_key = 'movie:12:rated'"
+    ).fetchone()[0]
+    assert event == before
 
 
 def test_ids_that_are_not_numbers_never_reach_staging(conn, make_client):

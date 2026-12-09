@@ -58,7 +58,7 @@ def nav_button(icon: str, text: str = "", accent: str = "lilac") -> NavButton:
 
 
 class NavList(QWidget):
-    currentRowChanged = Signal(int)
+    currentRowChanged = Signal(int)  # noqa: N815 (QListWidget's name)
 
     def __init__(
         self,

@@ -142,7 +142,7 @@ def test_themes_loads_configured_data_directory(tmp_path, monkeypatch, capsys):
 def test_themes_limits_unmapped_terms_and_removes_terminal_controls(conn, monkeypatch, capsys):
     counts = {"titles": 1, "mapped_titles": 1, "tags": 2, "mapped_tags": 1}
     result = {
-        "media": {medium: counts for medium in ("anime", "film", "tv", "book", "music")},
+        "media": dict.fromkeys(("anime", "film", "tv", "book", "music"), counts),
         "unmapped": [(f"example genre {index}", 30 - index) for index in range(21)],
     }
     result["unmapped"][0] = ("example\ncontrol\x1b\tgenre", 30)

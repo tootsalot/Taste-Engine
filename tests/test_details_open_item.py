@@ -23,10 +23,6 @@ def linked_details(n: int = 3) -> details.Details:
     return details.build("Plays in March 2026", "music", rows, noun="track")
 
 
-def item_sheets(parent) -> list[ItemDialog]:
-    return [d for d in parent.findChildren(ItemDialog) if d.isVisible()]
-
-
 def test_a_row_with_details_opens_them_over_the_list_and_closing_brings_the_list_back(
     qtbot,
     me,  # noqa: F811

@@ -260,8 +260,22 @@ def block_real_http(monkeypatch):
     monkeypatch.setattr(requests, "get", refuse)
 
 
+@pytest.fixture(scope="session")
+def fresh_database(tmp_path_factory) -> Path:
+    """A new profile database, set up once per run. Setting one up takes about 0.1 s (every
+    table, view, and default setting), and hundreds of tests start from one."""
+    path = tmp_path_factory.mktemp("fresh") / "fresh.db"
+    db.connect(path).close()
+    return path
+
+
 @pytest.fixture
-def conn(tmp_path):
+def conn(tmp_path, fresh_database):
+    """A new profile database: a copy of `fresh_database`, so opening it skips the setup
+    (db.is_set_up) unless a test changed what the setup writes."""
+    import shutil
+
+    shutil.copyfile(fresh_database, tmp_path / "test.db")
     connection = db.connect(tmp_path / "test.db")
     yield connection
     connection.close()

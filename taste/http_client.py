@@ -35,6 +35,34 @@ def load_requests() -> Any:
     return requests
 
 
+# Headers a redirect to another site may keep. Everything else (X-MAL-CLIENT-ID, say)
+# can carry a key, and requests itself only drops Authorization.
+REDIRECT_SAFE_HEADERS = frozenset(
+    {"user-agent", "accept", "accept-encoding", "accept-language", "connection"}
+)
+
+
+def strip_for_redirect(headers: Any) -> None:
+    """Drop every header not in REDIRECT_SAFE_HEADERS, in place."""
+    for name in list(headers):
+        if name.lower() not in REDIRECT_SAFE_HEADERS:
+            del headers[name]
+
+
+def new_session() -> Any:
+    """A requests session that follows redirects as usual, except that a redirect to
+    another host loses every header that could hold a key, not just Authorization."""
+    requests = load_requests()
+
+    class _Session(requests.Session):
+        def rebuild_auth(self, prepared_request: Any, response: Any) -> None:
+            super().rebuild_auth(prepared_request, response)
+            if self.should_strip_auth(response.request.url, prepared_request.url):
+                strip_for_redirect(prepared_request.headers)
+
+    return _Session()
+
+
 def transient_errors() -> tuple[type[BaseException], ...]:
     """The `requests` errors worth retrying. Empty until `requests` has been imported,
     because nothing can raise one before then."""
@@ -107,7 +135,7 @@ class HttpClient:
     ) -> None:
         # A session made here is closed here (close); a transport passed in is the caller's.
         self._owns_transport = transport is None
-        self.transport = transport if transport is not None else load_requests().Session()
+        self.transport = transport if transport is not None else new_session()
         self.secrets = [s for s in secrets if s]
         self.min_interval = min_interval
         self.max_retries = max_retries

@@ -273,7 +273,7 @@ class CrossIndex:
                 self.index[term].add(seed_id)
         for title in titles:
             self.totals[title.medium, title.item_key] = math.sqrt(
-                sum(self.idf[t] ** 2 for t in title.terms)
+                sum(self.idf[t] ** 2 for t in sorted(title.terms))  # same order every run
             )
 
     def support(self, title: CrossTitle) -> dict:
@@ -296,7 +296,7 @@ class CrossIndex:
             norms = (
                 self.totals[title.medium, title.item_key] * self.totals[seed.medium, seed.item_key]
             )
-            similarity = sum(self.idf[t] ** 2 for t in shared) / norms
+            similarity = sum(self.idf[t] ** 2 for t in sorted(shared)) / norms
             found.append((self.weights[seed_id] * similarity, seed, shared))
         found.sort(key=lambda row: (-row[0], MEDIUM_ORDER[row[1].medium], row[1].item_key))
         best = found[:MAX_SEEDS]
@@ -377,14 +377,12 @@ def _surprise(picks: list[Rec], counts: dict[str, int], order=None) -> Rec | Non
     order = order or _order
     rec = min(picks, key=lambda r: (counts[r.kind], *order(r)))
     count = counts[rec.kind]
-    noun = "rating" if count == 1 else "ratings"
     reason = (
-        f"Among these picks, you have rated {themes.LABELS[rec.kind]} least "
-        f"({count} {noun}). This pick shares specific terms with liked titles "
-        "in other media."
+        f"You've rated the fewest {themes.LABELS[rec.kind]} ({count} so far), so here's "
+        "one to try. It has things in common with titles you liked in your other lists."
     )
     if rec.facts["relative_score"] >= 0:
-        reason += " It is predicted at or above your usual."
+        reason += " You'd probably like it as much as usual, or more."
     return replace(rec, facts={**rec.facts, "outside_usual": True, "surprise_reason": reason})
 
 
@@ -398,8 +396,14 @@ def _match_label(rank: int, total: int) -> str:
 
 
 def _versus_usual(relative: float, medium: str) -> str:
-    direction = "Above" if relative >= 0.25 else "Near" if relative > -0.25 else "Below"
-    return f"{direction} your usual for {themes.LABELS[medium]}"
+    """Simple words for how a pick's score compares with my usual in its medium."""
+    if relative >= 0.25:
+        words = "Likely better than"
+    elif relative > -0.25:
+        words = "Likely about the same as"
+    else:
+        words = "Likely not as good as"
+    return f"{words} your usual {themes.LABELS[medium]}"
 
 
 def _join(words: list[str]) -> str:
@@ -444,13 +448,14 @@ def everything_recommendations(
             seen.add(identity)
             relative = (rec.score - baseline["mean"]) / baseline["spread"]
             # The panel lists the liked titles just above this sentence.
-            noun = "this title" if len(support["cross_seeds"]) == 1 else "these titles"
-            reason = f"Like {noun}: shares {_join(support['shared_terms'])}."
+            noun = "the title" if len(support["cross_seeds"]) == 1 else "the titles"
+            reason = f"It has {_join(support['shared_terms'])}, like {noun} you liked above."
             unit = "stars" if kind == "book" else "points"
             details = [
-                f"Cross support: {support['cross_support']:.3f}.",
-                f"Compared {support['cross_compared']} liked titles in other media.",
-                f"Predicted {rec.score:g} {unit} versus your usual "
+                f"How strongly your other lists point here: {support['cross_support']:.3f}.",
+                f"Checked against {support['cross_compared']} titles you liked in your "
+                "other lists.",
+                f"Your likely score: {rec.score:g} {unit}. You usually give "
                 f"{baseline['mean']:.2f}, from {baseline['count']} ratings.",
             ]
             ranked.append(

@@ -1219,7 +1219,7 @@ class BandChart(QWidget):
         lo, hi = self.x_range()
         width = max(self.width() - self.LEFT - self.RIGHT, 1)
         height = max(self.height() - self.BOTTOM - self.TOP, 1)
-        x = self.LEFT + (mal - lo) / (hi - lo) * width
+        x = self.LEFT + (mal - lo) / max(hi - lo, 1e-9) * width  # one zero-width band
         y = self.TOP + (self.Y_HI - score) / (self.Y_HI - self.Y_LO) * height
         return x, y
 

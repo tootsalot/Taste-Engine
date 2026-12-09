@@ -366,7 +366,7 @@ Films and TV come from my TMDB account: ratings (0.5 to 10, in halves), watchlis
 | season, episode | INTEGER PK | `0` for a film or a show (no NULLs in the key). Episode ratings aren't read yet. |
 | title | TEXT | As listed. |
 | rating | REAL | My rating, 0.5 to 10. |
-| rated_at | TEXT | When I rated it (UTC). Becomes a `rated` event. |
+| rated_at | TEXT | When I first rated it (UTC). Becomes a `rated` event. Changing the rating later keeps this date (the earliest of TMDB's date, the stored one, and `first_seen_at`), since a new score isn't a new watch. |
 | first_seen_at, last_seen_run_id, removed_at, last_raw_page_id | | As in the other staging tables: a full read that no longer has a rating sets `removed_at`. |
 
 ### `stg_tmdb_account_lists`
@@ -568,7 +568,7 @@ Tags on items.
 | capture_scope | TEXT | Last.fm: the profile's capture scope at the time the play was synced. Changing the setting later doesn't relabel old plays. MAL: `self_reported`. |
 | source_event_key | TEXT | Dedupe key, unique per source. Last.fm: `uts\|artist\|track`. MAL: `{anime_id}:started`, `{anime_id}:finished`, or `{anime_id}:ep:{w or r1, r2, ...}:{episode}`. Hardcover: `{user_book_id}:read:{read_id}` per read-through, or `{user_book_id}:read` for a book marked read with only a last read date. TMDB: `{movie or tv}:{id}:rated`. |
 
-**About `fallback_list_updated_at`:** when a completed MAL entry has no finish date, its `watch_finished` event uses the last time I edited the entry. That's an upper bound, not the real finish date. Most of these stand-in dates land on one bulk-edit day, so for timelines, filter to `user_entered` or treat fallbacks as "finished on or before." Fallbacks are never skipped. Start dates have no fallback. Monthly recaps and "this month" numbers count a fallback only when that edit happened after the profile's first MAL sync (seen close to when it happened); all-time numbers count every one.
+**About `fallback_list_updated_at`:** when a completed MAL entry has no finish date, its `watch_finished` event uses the entry's last edit at the sync that first sees it completed, and keeps that time through later edits: a score change is not a new watch. That's an upper bound, not the real finish date. Most of these stand-in dates land on one bulk-edit day, so for timelines, filter to `user_entered` or treat fallbacks as "finished on or before." Fallbacks are never skipped. Start dates have no fallback. Monthly recaps and "this month" numbers count a fallback only when that edit happened after the profile's first MAL sync (seen close to when it happened); all-time numbers count every one.
 
 **About episodes:** MAL keeps only how many episodes I've watched, not when. When a sync sees the count go up, it records one `episode_watched` event per new episode, dated at the entry's last edit (an upper bound). A first sync records none. Periods before this tracking count a finished show's episodes in the month it finished.
 
@@ -736,6 +736,7 @@ One row per recap the app made by itself (the Rev page). A month's recap is made
 | cards | INTEGER | How many cards it has. |
 | final | INTEGER | 1 once the late-data window has passed: no more automatic rebuilds. |
 | announced | INTEGER | 1 once the Dashboard banner has mentioned it. |
+| pictures_missing | INTEGER | 1 when the last drawing had to use a lettered placeholder for a picture that didn't arrive, so the next automatic check draws it again even if the numbers are the same. Added to existing profiles through `db.ADDED_COLUMNS`. |
 
 ---
 

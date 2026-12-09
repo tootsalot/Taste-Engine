@@ -190,8 +190,8 @@ def test_cards_explain_themselves(conn, anime_world):
     # Plain words, the show I liked most first. The numbers go to the tooltip.
     # Drama's lean is +0.15 (worked out above), right at the cutoff for a mention.
     assert one.reasons == [
-        "Because you loved Example Drama A and really liked Example Action F, and you tend "
-        "to enjoy drama anime."
+        "You loved Example Drama A and really liked Example Action F. This one is a lot like them.",
+        "You often like drama anime.",
     ]
     assert one.facts["details"] == [
         "20 MAL users who liked Example Drama A recommend this.",
@@ -199,8 +199,8 @@ def test_cards_explain_themselves(conn, anime_world):
         "You rate Drama shows +0.15 vs your usual.",
     ]
     assert recs[203].reasons == [
-        "It's the sequel to Example Drama A, which you gave a 9.",
-        "You tend to enjoy drama anime.",
+        "It's the next part of Example Drama A. You gave that one a 9.",
+        "You often like drama anime.",
     ]
     assert "chance_8_plus" not in one.facts  # four scored shows are too few to say
 
@@ -210,8 +210,10 @@ def test_reasons_use_english_titles(conn, anime_world):
         "UPDATE stg_mal_anime SET title_en = 'Drama A in English' WHERE mal_anime_id = 101"
     )
     _, recs = anime_keys(conn)
-    assert recs[201].reasons[0].startswith("Because you loved Drama A in English and")
-    assert recs[203].reasons[0] == "It's the sequel to Drama A in English, which you gave a 9."
+    assert recs[201].reasons[0].startswith("You loved Drama A in English and")
+    assert (
+        recs[203].reasons[0] == "It's the next part of Drama A in English. You gave that one a 9."
+    )
 
 
 def test_model_scales_the_mal_mean_when_there_are_enough_shows():
@@ -239,13 +241,13 @@ def test_genre_leans():
 def test_because_sentences():
     because = recommend._because
     assert because([("Show A", 10), ("Show B", 8)], "Award Winning", None) == [
-        "Because you loved Show A and really liked Show B, and you tend to enjoy "
-        "award winning anime."
+        "You loved Show A and really liked Show B. This one is a lot like them.",
+        "You often like award winning anime.",
     ]
-    assert because([("Show A", 7)], None, None) == ["Because you liked Show A."]
+    assert because([("Show A", 7)], None, None) == ["You liked Show A. This one is a lot like it."]
     assert because([], "Samurai", "Mystery") == [
-        "You tend to enjoy samurai anime.",
-        "Heads up: you're usually tougher on mystery anime.",
+        "You often like samurai anime.",
+        "Heads up: you usually like mystery anime a bit less.",
     ]
     assert because([], None, None) == []
 
@@ -339,7 +341,7 @@ def test_discover_scores_by_similarity_and_recent_plays(conn, music_world):
     ]
     x = discover[0]
     assert x.subtitle == "Sounds like 2 artists you play"
-    assert x.reasons == ["Close to Example Seed One (80% similar) and Example Seed Two (60%)."]
+    assert x.reasons == ["It sounds like Example Seed One and Example Seed Two, artists you play."]
     # A label by place in the list instead of an unexplained number.
     assert [r.facts["match_label"] for r in discover] == [
         "Strong match",
@@ -347,11 +349,11 @@ def test_discover_scores_by_similarity_and_recent_plays(conn, music_world):
         "Worth a try",
     ]
     assert x.facts["details"] == [
-        "Match strength 1.00: how similar it is to artists you play, counting the ones you "
-        "play most a little less so one artist doesn't decide the list, times how well its "
+        "Match strength 1.00: how much it sounds like the artists you play (the ones you "
+        "play most count a little less, so one artist can't take over), times how well its "
         "tags fit yours."
     ]
-    assert discover[2].reasons == ["Close to Example Seed One (50% similar), an artist you play."]
+    assert discover[2].reasons == ["It sounds like Example Seed One, an artist you play."]
     assert x.url == "https://www.last.fm/music/Example+New+X"
     assert x.image_url is None  # no cover until fetch_artist_covers runs
 
@@ -450,7 +452,7 @@ def test_runs_are_saved_and_read_back(conn, anime_world):
     assert counts["anime"] == 4
     recs, metrics, created = recommend.latest(conn, "anime")
     assert [r.item_key for r in recs] == ["201", "203", "104", "206"]
-    assert recs[0].reasons[0].startswith("Because you loved Example Drama A")
+    assert recs[0].reasons[0].startswith("You loved Example Drama A")
     assert recs[0].facts["mal_mean"] == 8.2  # facts survive the round trip
     assert metrics["model_overall_bias"] == pytest.approx(-0.275)
     assert created is not None
@@ -551,7 +553,7 @@ def test_refresh_without_data_is_empty_not_an_error(conn):
 
 def test_reasons_read_like_sentences(conn, anime_world):
     _, recs = anime_keys(conn)
-    assert recs[206].reasons == ["Because you really liked Example Action F."]
+    assert recs[206].reasons == ["You really liked Example Action F. This one is a lot like it."]
     assert recs[206].facts["details"] == ["1 MAL user who liked Example Action F recommends this."]
 
 

@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import parse_qsl, quote, urlparse
 
-from taste import core, local_time
+from taste import core, local_time, sync_report
 from taste.config import MalSettings
 from taste.db import transaction, utc_now, utc_to_unix
 from taste.http_client import (
@@ -143,7 +143,14 @@ def sync(
     except ApiError as exc:
         status, error = "failed", str(exc)
         run.finish(status, error)
-        out(f"MAL: sync failed: {error}")
+        out(
+            sync_report.failed(
+                "MyAnimeList",
+                "sync",
+                exc,
+                "nothing from MyAnimeList was saved this time, and the next sync tries again",
+            )
+        )
     except Exception as exc:
         # Unexpected bug: record it (redacted) and let the traceback through.
         run.finish("failed", client.redact(f"{type(exc).__name__}: {exc}"))
@@ -671,8 +678,9 @@ def _load_episode_events(
 def _load_events(conn: sqlite3.Connection, item_id: int, anime_id: int, entry: sqlite3.Row) -> None:
     """watch_started / watch_finished events.
 
-    A completed show with no finish date falls back to the entry's last edit time
-    (labeled as a fallback). Start dates have no fallback.
+    A completed show with no finish date falls back to the entry's last edit time when
+    it is first seen completed (labeled as a fallback, and kept through later edits).
+    Start dates have no fallback.
     """
     started_key = f"{anime_id}:started"
     started = date_event_time(entry["start_date"])
@@ -698,9 +706,15 @@ def _load_events(conn: sqlite3.Connection, item_id: int, anime_id: int, entry: s
     if finished:
         occurred_at, unix, precision, basis = finished[0], None, finished[1], "user_entered"
     elif entry["status"] == "completed":
-        # Fallback: the last time I edited the entry. An upper bound, and it can
-        # drift if I edit the entry again later.
-        occurred_at = entry["mal_updated_at"]
+        # Fallback: the entry's last edit when the show is first seen completed. Set
+        # once and never moved: a later edit (changing my score, say) isn't watching it
+        # again, so it must not make the show "recently finished".
+        kept = conn.execute(
+            "SELECT occurred_at_utc FROM core_behavior_events WHERE source = ? "
+            "AND source_event_key = ? AND time_basis = 'fallback_list_updated_at'",
+            (SOURCE, finished_key),
+        ).fetchone()
+        occurred_at = kept[0] if kept else entry["mal_updated_at"]
         unix = utc_to_unix(occurred_at)
         precision, basis = "second", "fallback_list_updated_at"
     else:

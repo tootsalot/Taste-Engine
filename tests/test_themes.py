@@ -14,7 +14,7 @@ def test_map_covers_genres_and_moods_in_the_invented_library():
     from tests.fill_world import GENRES, World
 
     world = World()
-    assert set(g.casefold() for g in GENRES) <= themes.MAP["mal"].keys()
+    assert {g.casefold() for g in GENRES} <= themes.MAP["mal"].keys()
     for entry in world.hardcover.library:
         for kind in ("Genre", "Mood"):
             for tag in entry["book"]["cached_tags"][kind]:
@@ -164,7 +164,7 @@ def test_cross_page_shows_medium_colors_and_fits_both_window_sizes(qtbot, monkey
         tab = page.lists["everything"]
         assert {r.kind for r in tab.recs} == {"anime", "film", "tv", "book"}
         assert "Experimental" not in tab.note.text()
-        assert "other media" in tab.note.text()
+        assert "your other lists" in tab.note.text()
         pump()
         for tile in tab.tiles:
             assert tile.medium.text()

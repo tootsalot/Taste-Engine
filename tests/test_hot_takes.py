@@ -80,6 +80,39 @@ def test_only_the_titles_in_the_span_count_and_each_side_keeps_five(conn):
     assert hottakes.load(conn, "anime", []).higher == ()
 
 
+def test_how_many_show_is_a_setting_from_1_to_10(conn):
+    for key in range(1, 13):
+        add(conn, "mal", key, 10, 9 - key * 0.5, 1000)
+    settings.set_value(conn, "hot_takes_count", 10)
+    assert len(hottakes.load(conn, "anime").higher) == 10
+    settings.set_value(conn, "hot_takes_count", 1)
+    assert [r.key for r in hottakes.load(conn, "anime").higher] == [12]
+    for wrong in (0, 11):
+        try:
+            settings.set_value(conn, "hot_takes_count", wrong)
+        except settings.SettingError:
+            continue
+        raise AssertionError(f"{wrong} was accepted")
+
+
+def test_dropped_titles_can_be_left_out(conn):
+    dropped = add(conn, "mal", 1, 10, 5.0, 1000)
+    add(conn, "mal", 2, 9, 6.0, 1000)
+    unfinished = add(conn, "hardcover", 11, 5, 2.0, 300)
+    add(conn, "hardcover", 12, 5, 3.0, 300)
+    for item, source, status in (
+        (dropped, "mal", "dropped"),
+        (unfinished, "hardcover", "did_not_finish"),
+    ):
+        core.upsert_curation(
+            conn, item_id=item, source=source, curation_type="list_status", value=status
+        )
+    assert [r.key for r in hottakes.load(conn, "anime").higher] == [1, 2]  # off by default
+    settings.set_value(conn, "hot_takes_skip_dropped", True)
+    assert [r.key for r in hottakes.load(conn, "anime").higher] == [2]
+    assert [r.key for r in hottakes.load(conn, "books").higher] == [12]
+
+
 def test_adult_shows_are_left_out_while_hidden_and_never_pictured(conn):
     add(conn, "mal", 1, 10, 5.0, 1000, art="https://example.com/a.jpg")
     add(conn, "mal", 2, 9, 6.0, 1000)
@@ -138,3 +171,18 @@ def test_each_page_shows_its_hot_takes_and_a_row_opens_its_details(qtbot, librar
 
 def test_music_has_no_hot_takes(library):  # noqa: F811
     assert not hasattr(library.reports.music, "hot")  # Last.fm has no scores (the owner)
+
+
+def test_hot_takes_can_be_turned_off(library):  # noqa: F811
+    win = library
+    conn = win.ctx.connect(win.current_profile())
+    try:
+        settings.set_value(conn, "show_hot_takes", False)
+        conn.commit()
+    finally:
+        conn.close()
+    win.reports.refresh()  # as after Save settings: each section redraws when shown
+    for name, view in (("Anime", "anime"), ("Books", "books"), ("Films and TV", "screen")):
+        win.sidebar.setCurrentRow(PAGES.index(name))
+        pump()
+        assert getattr(win.reports, view).hot.isHidden(), name

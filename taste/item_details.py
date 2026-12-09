@@ -74,6 +74,8 @@ def _names(json_text: str | None, key: str | None = None) -> list[str]:
         found = json.loads(json_text or "[]")
     except ValueError:
         return []
+    if not isinstance(found, list):
+        return []
     names = [(f.get(key) if isinstance(f, dict) else f) for f in found]
     return [n for n in names if isinstance(n, str) and n]
 

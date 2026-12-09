@@ -167,9 +167,11 @@ class ScreenView(SpanLoading, QWidget):
             if self.span != "all" and self.span not in years:
                 self.span = "all"
             stats = screenstats.load(conn, self.span)
+            hot_shown = settings.get(conn, "show_hot_takes")
         finally:
             conn.close()
         self.span_bar.set_years(years)
+        self.hot.setVisible(hot_shown)
         self.show_stats(stats)
 
     def loader(self, conn, span: str) -> ScreenStats:
@@ -218,17 +220,17 @@ class ScreenView(SpanLoading, QWidget):
                 f"~{s.film_hours:,.0f}" if s.film_hours else "0",
                 "hours of film",
                 "from TMDB running times",
-            ),  # fmt: skip
+            ),
             tile(
                 f"{s.film_average:.1f}" if s.film_average is not None else "-",
                 "your film average",
                 "out of 10",
-            ),  # fmt: skip
+            ),
             tile(
                 f"{s.film_diff:+.1f}" if s.film_diff is not None else "-",
                 "vs the TMDB average",
                 "your films",
-            ),  # fmt: skip
+            ),
             tile(s.top_decade or "-", "favorite decade", "by release year"),
         ]
         self.stat_row.set(values)

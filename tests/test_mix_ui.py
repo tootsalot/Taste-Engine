@@ -194,7 +194,7 @@ def test_cross_score_matches_its_own_tab(kind, score):
 def test_cross_note_and_empty_text_explain_the_list():
     assert "Refresh recommendations" in mixed_note({"experimental": True})
     note = mixed_note({"cross_media": 1, "balance": "balanced"})
-    assert "other media" in note and "own model" in note
+    assert "your other lists" in note and "the same way as on that list" in note
     assert "Music" not in note
     for text in (EMPTY["everything"], EMPTY_AFTER_RUN["everything"]):
         assert "at least two" in text and "Refresh recommendations" in text

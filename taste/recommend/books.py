@@ -30,10 +30,15 @@ BOOK_MIN_RATINGS = 20  # Hardcover averages from fewer ratings than this are too
 BOOK_URL = "https://hardcover.app/books/{}"
 
 
-def _book_facts(conn: sqlite3.Connection) -> dict[int, dict[str, Any]]:
-    """Every book in staging, with genres and authors in the model's slots."""
+def _book_facts(
+    conn: sqlite3.Connection, only: set[int] | None = None
+) -> dict[int, dict[str, Any]]:
+    """Every book in staging, with genres and authors in the model's slots (`only`: just
+    these ids)."""
     facts = {}
     for row in conn.execute("SELECT * FROM stg_hardcover_books"):
+        if only is not None and row["book_id"] not in only:
+            continue
         authors = [a.get("name") for a in json.loads(row["authors_json"] or "[]")]
         facts[row["book_id"]] = {
             **dict(row),

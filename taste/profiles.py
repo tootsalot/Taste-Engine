@@ -8,9 +8,11 @@ registry to get out of sync. API keys live outside the database (see secrets_sto
 from __future__ import annotations
 
 import contextlib
+import os
 import re
 import shutil
 import sqlite3
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -30,8 +32,10 @@ def legacy_db() -> Path:
     return data_dir() / "taste.db"
 
 
-# Profile IDs become file names and URL segments, so they're strict.
-_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
+# Profile IDs become file names and URL segments, so they're strict. Checked with
+# fullmatch: `$` also matches before a final line break, so "me\n" used to pass, and a
+# backup's manifest could name a profile file with a line break in it.
+_ID_PATTERN = re.compile(r"[a-z0-9][a-z0-9_-]{0,39}")
 
 # The Phase 1 database was built for the original owner, whose Last.fm only
 # receives desktop scrobbles. The migrated profile keeps that label and note.
@@ -46,6 +50,19 @@ class ProfileError(ValueError):
     """Bad profile ID, or a profile that does or doesn't exist when it should."""
 
 
+def is_junction(path: Path) -> bool:
+    """Whether a path is a Windows folder link (a junction). Path.is_junction is new in
+    Python 3.12, and the app runs from source on 3.10, so this asks the file system."""
+    check = getattr(os.path, "isjunction", None)
+    if check is not None:
+        return bool(check(path))
+    try:
+        tag = getattr(os.lstat(path), "st_reparse_tag", 0)
+    except OSError:
+        return False
+    return tag == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", -1)
+
+
 @dataclass(frozen=True)
 class Profile:
     profile_id: str
@@ -54,7 +71,7 @@ class Profile:
 
 
 def validate_id(profile_id: str) -> str:
-    if not isinstance(profile_id, str) or not _ID_PATTERN.match(profile_id):
+    if not isinstance(profile_id, str) or not _ID_PATTERN.fullmatch(profile_id):
         raise ProfileError(
             "Profile IDs use lowercase letters, numbers, '-' and '_', start with a letter "
             "or number, and are at most 40 characters."
@@ -84,7 +101,7 @@ def list_profiles(root: Path | None = None) -> list[Profile]:
         return []
     profiles = []
     for path in sorted(root.glob("*.db")):
-        if not _ID_PATTERN.match(path.stem):
+        if not _ID_PATTERN.fullmatch(path.stem):
             continue  # not something this app created
         profiles.append(Profile(path.stem, display_name(path.stem, root), path))
     return profiles
@@ -192,7 +209,10 @@ def delete_all_data(store: Any = None) -> Path | None:
         store.delete_all(profile.profile_id)
     for name in OWNED_ENTRIES:
         path = folder / name
-        if path.is_dir() and not path.is_symlink():
+        if is_junction(path):  # a Windows folder link: remove the link, never its target
+            with contextlib.suppress(OSError):
+                path.rmdir()
+        elif path.is_dir() and not path.is_symlink():
             shutil.rmtree(path, ignore_errors=True)
         else:
             with contextlib.suppress(OSError):  # in use; the uninstaller says what's left
@@ -242,7 +262,7 @@ def migrate_legacy(root: Path | None = None, legacy: Path | None = None) -> bool
     return True
 
 
-class readonly:
+class readonly:  # noqa: N801 (used like a function: `with readonly(path)`)
     """Open a database read-only for quick lookups, without running schema setup."""
 
     def __init__(self, path: Path) -> None:

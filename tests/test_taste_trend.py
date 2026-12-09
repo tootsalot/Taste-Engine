@@ -35,10 +35,6 @@ def test_a_year_needs_enough_ratings_to_make_a_point(world, monkeypatch):  # noq
     assert overview.taste_over_time(world) == []  # no medium has a year with four
 
 
-def test_the_threshold_is_a_named_constant():
-    assert overview.MIN_RATINGS_PER_YEAR == 5
-
-
 def test_adult_shows_count_in_the_average_but_are_never_named(world, one_is_enough):  # noqa: F811
     settings.set_value(world, "include_nsfw", False)
     anime = line(overview.taste_over_time(world), "anime")

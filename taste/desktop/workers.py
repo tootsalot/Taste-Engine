@@ -13,7 +13,7 @@ from typing import Any
 
 from PySide6.QtCore import QSize, QThread, Signal
 
-from taste import auto_backup, backup, db, profiles, recap, recommend, runner
+from taste import auto_backup, backup, db, profiles, recap, recommend, runner, sync_report
 from taste.activity import Period
 from taste.desktop import recap_cards
 from taste.desktop.art import decode
@@ -102,20 +102,34 @@ class SyncWorker(QThread):
         self.sync_kwargs = sync_kwargs or {}
         self.recs_kwargs = recs_kwargs or {}
         self._cancelled = False
+        # Collects what went wrong. `summary` is set when the run ends, before `done`, and
+        # stays empty for a cancelled run (nobody is left to read it).
+        self.report = sync_report.Report(self._emit)
+        self.summary: list[str] = []
 
     def cancel(self) -> None:
         """Stop at the next progress message, which always follows a committed page."""
         self._cancelled = True
 
-    def _out(self, message: str) -> None:
+    def _emit(self, message: str) -> None:
         if self._cancelled:
             raise SyncCancelled("Sync cancelled because the app was closed.")
         self.message.emit(message)
+
+    def _out(self, message: str) -> None:
+        self.report.out(message)
+
+    def _problem(self, what: str, exc: BaseException, skipped: str) -> None:
+        """A step stopped on a bug: a line for the log and the summary, not the traceback."""
+        line = sync_report.problem(what, f"an unexpected error ({type(exc).__name__})", skipped)
+        self.report.keep(line)
+        self.message.emit(line)
 
     def run(self) -> None:
         results: dict[str, bool] = {}
         conn = None
         if not self.path.is_file():  # deleted meanwhile: connecting would make an empty one
+            self.summary = ["Summary: this profile is gone, so nothing was synced."]
             self.done.emit({self.source: False})
             return
         try:
@@ -140,12 +154,16 @@ class SyncWorker(QThread):
         except Exception as exc:
             # API failures are already handled and logged (redacted) by the sync code.
             # This is for bugs: show the type, print the traceback for a bug report.
-            self.message.emit(f"The sync stopped on an unexpected error ({type(exc).__name__}).")
+            self._problem(
+                "The sync", exc, "everything after that point, and the next sync tries again"
+            )
             traceback.print_exc()
             results = results or {self.source: False}
         finally:
             if conn is not None:
                 conn.close()
+        if not self._cancelled:
+            self.summary = self.report.summary()
         self.done.emit(results)
 
     def _refresh_recommendations(self, conn) -> None:
@@ -167,8 +185,10 @@ class SyncWorker(QThread):
         except SyncCancelled:
             raise
         except Exception as exc:
-            self.message.emit(
-                f"Recommendations stopped on an unexpected error ({type(exc).__name__})."
+            self._problem(
+                "Refreshing recommendations",
+                exc,
+                "the rest of the refresh. The lists saved before it stopped still show",
             )
             traceback.print_exc()
 

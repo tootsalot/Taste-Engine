@@ -90,7 +90,7 @@ def _inside(child: Path, parent: Path) -> bool:
 
 
 def _is_link(path: Path) -> bool:
-    return path.is_symlink() or path.is_junction()
+    return path.is_symlink() or profiles.is_junction(path)
 
 
 def _reason(exc: OSError) -> str:
@@ -314,7 +314,7 @@ def run(
     found = backups(profile_id, root)
     real = [item for item in found if not _is_future(item[0], now)]
     wrong = sorted((item for item in found if _is_future(item[0], now)), key=lambda i: i[0])
-    for _, old in (real + wrong)[keep:]:
+    for _, old in (real + wrong)[max(keep, 1) :]:  # never the one just written
         old.unlink(missing_ok=True)
     _remove_abandoned_partials(target.parent)
     return target

@@ -26,7 +26,8 @@ ROW_GAP = 8
 
 
 class TakeColumn(QWidget):
-    """A small heading over up to SHOWN rows, or a quiet line when there are none."""
+    """A small heading over as many rows as the hot_takes_count setting asks for, or a
+    quiet line when there are none."""
 
     picked = Signal(object)  # the Row
 
@@ -40,7 +41,7 @@ class TakeColumn(QWidget):
         self.empty = label("", role="muted", wrap=True)
         box.addWidget(self.empty)
         self.rows: list[DetailRow] = []
-        for _ in range(hottakes.SHOWN):
+        for _ in range(hottakes.MOST):  # as many as the setting can ask for
             row = DetailRow(ctx, kind)
             row.picked.connect(self.picked)
             box.addWidget(row)

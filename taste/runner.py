@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, TypeVar
 from urllib.parse import quote
 
-from taste import activity, credentials, db, enrich, raw, recommend, settings
+from taste import activity, credentials, db, enrich, raw, recommend, settings, sync_report
 from taste.config import ConfigError
 from taste.db import optimize, transaction, utc_now
 from taste.http_client import ApiError, HttpClient
@@ -146,6 +146,38 @@ class _Stopped(Exception):
     Exception, not a BaseException, so the source sync marks its run row failed."""
 
 
+class _WatchedOut:
+    """Passes each line to `out` and remembers whether `out` raised. `out` raising means
+    the run is being stopped (the desktop worker was cancelled, or another source
+    stopped the sync), which must stop everything; any other error is a bug in one
+    source, which only that source should pay for."""
+
+    def __init__(self, out: Callable[[str], None]) -> None:
+        self.out = out
+        self.raised = False
+
+    def __call__(self, message: str) -> None:
+        try:
+            self.out(message)
+        except BaseException:
+            self.raised = True
+            raise
+
+
+def _contained(label: str, step: str, out: Callable[[str], None], call: Callable) -> Any:
+    """Run one source's step of a recommendations refresh with a watched `out`. An
+    unexpected error (an answer in a shape nobody planned for, say) gives a problem line
+    and None, and the other sources still get their turn; a stopped run still stops."""
+    watched = _WatchedOut(out)
+    try:
+        return call(watched)
+    except Exception as exc:
+        if watched.raised:
+            raise
+        out(sync_report.failed(label, step, exc, _SKIPPED))
+        return None
+
+
 def _sync_parallel(
     path: Path,
     profile_id: str,
@@ -162,8 +194,9 @@ def _sync_parallel(
     lock (BEGIN IMMEDIATE and a long busy timeout), so Sync everything takes about as
     long as the slowest source instead of all of them added up.
 
-    When anything goes wrong in one thread (a bug, or `out` raising because the desktop
-    worker was cancelled), the others stop at their next message. Every thread is
+    A bug in one source only stops that source (`_sync_one` reports it). When the run is
+    stopped (`out` raising because the desktop worker was cancelled, or Ctrl+C), the
+    others stop at their next message. Every thread is
     joined before the first error is raised again, so no connection is left open."""
     stop = threading.Event()
     errors: list[BaseException] = []
@@ -275,8 +308,10 @@ def _sync_one(
     quick: bool,
     sync_kwargs: dict[str, Any],
 ) -> bool:
-    """Sync one source. A missing key, a failed sign-in refresh, or a credential store
-    that can't be read gives a line and False instead of stopping the others."""
+    """Sync one source. A missing key, a failed sign-in refresh, a credential store
+    that can't be read, or an unexpected error in this source gives a problem line and
+    False instead of stopping the others. A stopped run (`out` raising) still stops."""
+    out = _WatchedOut(out)
     with closing_clients(client_factory) as client_factory:
         try:
             if name == "hardcover":
@@ -305,12 +340,18 @@ def _sync_one(
                     conn, client, cfg, activity.length_spans(conn, now), out, now=now
                 )
             return ok
-        except ConfigError as exc:
-            out(f"{SOURCE_LABELS[name]}: {exc}")
-        except ApiError as exc:  # only Hardcover's sign-in refresh gets here
-            out(f"{SOURCE_LABELS[name]}: {exc}")
-        except SecretStoreError as exc:  # the credential store failed: the others still run
-            out(f"{SOURCE_LABELS[name]}: {exc}")
+        # A missing key, Hardcover's sign-in refresh (the only ApiError that gets here), or
+        # a credential store that failed: this source is skipped, the others still run.
+        except (ConfigError, ApiError, SecretStoreError) as exc:
+            label = SOURCE_LABELS[name]
+            out(sync_report.failed(label, "sync", exc, f"{label} wasn't synced this time"))
+        except Exception as exc:
+            if out.raised:
+                raise
+            # A bug, or an answer in a shape nobody planned for: this source only. Its
+            # committed pages stay and its run row is already marked failed.
+            label = SOURCE_LABELS[name]
+            out(sync_report.failed(label, "sync", exc, f"{label} wasn't synced this time"))
         return False
 
 
@@ -409,6 +450,10 @@ def refresh_recommendations(
         )
 
 
+# What a source skipped in a recommendations refresh leaves out.
+_SKIPPED = "new details for its suggestions. Its list uses what is saved"
+
+
 def _refresh_recommendations(
     conn: sqlite3.Connection,
     profile_id: str,
@@ -459,17 +504,27 @@ def _refresh_recommendations(
         except ConfigError:
             out("Recommendations: skipping MyAnimeList (no key or username).")
         except SecretStoreError as exc:
-            out(f"Recommendations: skipping MyAnimeList ({exc}).")
+            out(sync_report.failed("MyAnimeList", "details for suggestions", exc, _SKIPPED))
         else:
             mal_client = client_factory([mal_cfg.client_id])
-            enrich.enrich_mal(conn, mal_client, mal_cfg, out, now=now)
+            _contained(
+                "MyAnimeList",
+                "details for suggestions",
+                out,
+                lambda o: enrich.enrich_mal(conn, mal_client, mal_cfg, o, now=now),
+            )
             compute(pending.pop(0))
             # Synopses for the shows on the list whose details came before synopses did.
             shown, _, _ = recommend.latest(conn, "anime")
             missing = [
                 int(r.item_key) for r in shown if not r.facts.get("about") and r.item_key.isdigit()
             ]
-            if enrich.fetch_synopses(conn, mal_client, mal_cfg, missing, out, now=now):
+            if _contained(
+                "MyAnimeList",
+                "summaries for suggestions",
+                out,
+                lambda o: enrich.fetch_synopses(conn, mal_client, mal_cfg, missing, o, now=now),
+            ):
                 pool_cache.pop("anime", None)  # rebuilt with the new synopses
                 compute("anime")
         try:
@@ -477,54 +532,85 @@ def _refresh_recommendations(
         except ConfigError:
             out("Recommendations: skipping Last.fm (no key or username).")
         except SecretStoreError as exc:
-            out(f"Recommendations: skipping Last.fm ({exc}).")
+            out(sync_report.failed("Last.fm", "details for suggestions", exc, _SKIPPED))
         else:
-            enrich.enrich_lastfm(
-                conn,
-                client_factory([lastfm_cfg.api_key]),
-                lastfm_cfg,
+            seeds = settings.get(conn, "rec_seed_artists")
+            _contained(
+                "Last.fm",
+                "details for suggestions",
                 out,
-                now=now,
-                seed_count=settings.get(conn, "rec_seed_artists"),
+                lambda o: enrich.enrich_lastfm(
+                    conn,
+                    client_factory([lastfm_cfg.api_key]),
+                    lastfm_cfg,
+                    o,
+                    now=now,
+                    seed_count=seeds,
+                ),
             )
         # A store that can't be read, or an account token left without its read token,
         # skips that source: the other lists are still built from what's cached.
         try:
             if credentials.tmdb_connected(profile_id, store):
                 tmdb_cfg = credentials.tmdb(conn, profile_id, store)
-                tmdb.enrich_recommendations(
-                    conn, client_factory([tmdb_cfg.read_token]), tmdb_cfg, out, now=now
+                _contained(
+                    "TMDB",
+                    "details for suggestions",
+                    out,
+                    lambda o: tmdb.enrich_recommendations(
+                        conn, client_factory([tmdb_cfg.read_token]), tmdb_cfg, o, now=now
+                    ),
                 )
-        except (ConfigError, SecretStoreError) as exc:
+        except ConfigError as exc:
             out(f"Recommendations: skipping TMDB ({exc}).")
+        except SecretStoreError as exc:
+            out(sync_report.failed("TMDB", "details for suggestions", exc, _SKIPPED))
         try:
             if credentials.hardcover_connected(profile_id, store):
                 clock = (lambda: now.timestamp()) if now else None
                 tokens = hardcover_tokens(profile_id, store, client_factory, clock)
-                hardcover.enrich_recommendations(
-                    conn,
-                    client_factory([tokens.access, tokens.refresh]),
-                    tokens.access,
+                _contained(
+                    "Hardcover",
+                    "details for suggestions",
                     out,
-                    now=now,
+                    lambda o: hardcover.enrich_recommendations(
+                        conn,
+                        client_factory([tokens.access, tokens.refresh]),
+                        tokens.access,
+                        o,
+                        now=now,
+                    ),
                 )
-        except (ConfigError, ApiError, SecretStoreError) as exc:
+        except ConfigError as exc:
             out(f"Recommendations: skipping Hardcover ({exc}).")
+        except (ApiError, SecretStoreError) as exc:
+            # A sign-in refresh that failed, or a store that can't be read: a real problem.
+            out(sync_report.failed("Hardcover", "details for suggestions", exc, _SKIPPED))
     counts = compute(*pending)
     if fetch and lastfm_cfg is not None:
         # Tags for the best suggested artists, so their fit to my tags counts (30 days).
         pool, _, _ = recommend.latest_pool(conn, "music_discover")
         names = [r.title for r in pool[: enrich.TAGGED_SUGGESTIONS]]
-        if names and enrich.fetch_artist_tags(
-            conn, client_factory([lastfm_cfg.api_key]), lastfm_cfg, names, now
+        if names and _contained(
+            "Last.fm",
+            "tags for suggestions",
+            out,
+            lambda o: enrich.fetch_artist_tags(
+                conn, client_factory([lastfm_cfg.api_key]), lastfm_cfg, names, now, o
+            ),
         ):
             counts = compute("music")
     if lastfm_cfg is not None:
         # Covers for suggested artists I've never played, then recompute so they show.
         discover, _, _ = recommend.latest(conn, "music_discover")
         missing = [r.title for r in discover if not r.image_url]
-        if missing and enrich.fetch_artist_covers(
-            conn, client_factory([lastfm_cfg.api_key]), lastfm_cfg, missing, now
+        if missing and _contained(
+            "Last.fm",
+            "artist pictures",
+            out,
+            lambda o: enrich.fetch_artist_covers(
+                conn, client_factory([lastfm_cfg.api_key]), lastfm_cfg, missing, now, o
+            ),
         ):
             counts = compute("music")
     if fetch:
@@ -534,15 +620,25 @@ def _refresh_recommendations(
         discover, _, _ = recommend.latest(conn, "music_discover")
         rediscover, _, _ = recommend.latest(conn, "music_rediscover")
         names = [r.title for r in discover + rediscover]
-        if names and enrich.fetch_deezer_pictures(conn, client_factory([]), names, now):
+        if names and _contained(
+            "Deezer",
+            "artist photos",
+            out,
+            lambda o: enrich.fetch_deezer_pictures(conn, client_factory([]), names, now, o),
+        ):
             counts = compute("music")
     if fetch and lastfm_cfg is not None:
         # Who each suggested artist is, and how many people listen (cached 30 days).
         discover, _, _ = recommend.latest(conn, "music_discover")
         rediscover, _, _ = recommend.latest(conn, "music_rediscover")
         names = [r.title for r in discover + rediscover]
-        if names and enrich.fetch_artist_info(
-            conn, client_factory([lastfm_cfg.api_key]), lastfm_cfg, names, now
+        if names and _contained(
+            "Last.fm",
+            "artist bios",
+            out,
+            lambda o: enrich.fetch_artist_info(
+                conn, client_factory([lastfm_cfg.api_key]), lastfm_cfg, names, now, o
+            ),
         ):
             counts = compute("music")
     counts = compute("everything")

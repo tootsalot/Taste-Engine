@@ -2,6 +2,7 @@
 
 import json
 import os
+import sqlite3
 import stat
 import zipfile
 
@@ -102,6 +103,39 @@ def test_rejects_a_backup_from_a_newer_app(tmp_path):
     with pytest.raises(backup.BackupError, match="newer"):
         backup.read_manifest(newer)
     assert not profiles.exists("restored")
+
+
+def test_a_manifest_id_with_a_line_break_is_refused(tmp_path):
+    """An archive names the profile it restores as. A regex `$` also matched before a final
+    line break, so "restored\\n" passed the id check and became part of a file name."""
+    profiles.create("example_user")
+    good = tmp_path / "good.tasteprofile"
+    backup.create("example_user", good)
+    target = tmp_path / "renamed.tasteprofile"
+    with zipfile.ZipFile(good) as source, zipfile.ZipFile(target, "w") as archive:
+        for member in source.infolist():
+            data = source.read(member)
+            if member.filename == "manifest.json":
+                data = json.dumps({**json.loads(data), "profile_id": "restored\n"})
+            archive.writestr(member, data)
+    with pytest.raises(profiles.ProfileError):
+        backup.restore(target)
+    assert [p.profile_id for p in profiles.list_profiles()] == ["example_user"]
+
+
+def test_a_backup_whose_setup_fails_leaves_nothing_behind(tmp_path):
+    """A database that passes the checks but can't be set up (a table where a view of the
+    same name should be indexed) used to leave its staging copy in the profiles folder on
+    Windows: the open connection kept the file from being deleted."""
+    made = tmp_path / "odd.db"
+    conn = sqlite3.connect(made)
+    conn.execute("CREATE TABLE app_settings (setting_key TEXT PRIMARY KEY, setting_value TEXT)")
+    conn.execute("CREATE VIEW core_behavior_events AS SELECT 1 AS event_id")
+    conn.commit()
+    conn.close()
+    with pytest.raises(backup.BackupError):
+        backup.restore(archive_file(tmp_path, [("profile.db", made.read_bytes())]))
+    assert list(profiles.profiles_dir().iterdir()) == []
 
 
 def test_damaged_database_leaves_no_profile(tmp_path):

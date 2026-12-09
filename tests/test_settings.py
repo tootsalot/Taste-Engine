@@ -92,11 +92,12 @@ def test_the_backup_settings_default_to_what_every_profile_did_before(conn):
     assert settings.get(conn, "backup_every") == "weekly"
     assert settings.get(conn, "backup_keep") == "4"
     assert settings.BY_KEY["auto_backup"].label == "Back up automatically"
+    assert not settings.BY_KEY["auto_backup"].advanced
     assert not settings.BY_KEY["backup_every"].advanced
     assert settings.BY_KEY["backup_keep"].advanced
     assert list(settings.BY_KEY["backup_every"].choices) == ["daily", "weekly", "monthly"]
     assert list(settings.BY_KEY["backup_keep"].choices) == ["2", "4", "8", "12"]
-    for key in ("backup_every", "backup_keep"):
+    for key in ("auto_backup", "backup_every", "backup_keep"):
         assert settings.BY_KEY[key].help.endswith(".")
     with pytest.raises(settings.SettingError):
         settings.set_value(conn, "backup_keep", "5")

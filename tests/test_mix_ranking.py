@@ -75,11 +75,11 @@ def test_cross_picks_keep_predictions_and_native_seed_scores(conn):
         assert seed["medium"] != rec.kind
         assert seed["my_score"] == (4.5 if seed["medium"] == "book" else 9)
         assert rec.facts["cross_support"] > 0
-        assert "Like " in rec.reasons[0] and "shares" in rec.reasons[0]
+        assert rec.reasons[0].startswith("It has ") and "you liked above" in rec.reasons[0]
         assert "same" not in rec.reasons[0]
         assert rec.facts["cross_compared"] == 1
         assert len(rec.facts["shared_terms"]) <= 5
-        assert "Predicted" in rec.facts["details"][-1]
+        assert rec.facts["details"][-1].startswith("Your likely score: ")
     assert pools == original
 
 
@@ -93,8 +93,12 @@ def test_only_other_medium_seeds_count_and_below_usual_only_ranks_lower(conn):
     # Equal support: the prediction against my usual breaks the tie, never excludes.
     assert [r.item_key for r in picks] == ["anime:10", "anime:11"]
     assert all(seed["medium"] == "film" for r in picks for seed in r.facts["cross_seeds"])
-    assert picks[0].facts["usual_comparison"] == "Strong match · Above your usual for anime"
-    assert picks[1].facts["usual_comparison"] == "Good match · Below your usual for anime"
+    assert (
+        picks[0].facts["usual_comparison"] == "Strong match · Likely better than your usual anime"
+    )
+    assert picks[1].facts["usual_comparison"] == (
+        "Good match · Likely not as good as your usual anime"
+    )
 
 
 def test_the_list_fills_to_the_same_count_as_other_tabs(conn):
@@ -237,7 +241,7 @@ def test_surprise_is_best_pick_in_least_rated_available_medium_and_unique(conn):
     }
     recs, _ = everything_recommendations(conn, pools)
     assert recs[0].kind == "book" and recs[0].facts["outside_usual"]
-    assert "2 ratings" in recs[0].facts["surprise_reason"]
+    assert "(2 so far)" in recs[0].facts["surprise_reason"]
     assert len({r.item_key for r in recs}) == 3
     assert sum(bool(r.facts.get("outside_usual")) for r in recs) == 1
 

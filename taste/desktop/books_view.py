@@ -654,10 +654,12 @@ class BooksView(SpanLoading, QWidget):
             if self.span != "all" and self.span not in years:
                 self.span = "all"
             stats = bookstats.load(conn, self.span, self.ctx.now())
+            hot_shown = settings.get(conn, "show_hot_takes")
         finally:
             conn.close()
         self.years = years
         self.span_bar.set_years(years)
+        self.hot.setVisible(hot_shown)
         self.show_stats(stats)
 
     def loader(self, conn, span: str) -> BookStats:

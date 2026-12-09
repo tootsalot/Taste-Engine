@@ -5,7 +5,8 @@ against TMDB). A title counts only once enough people have rated it there (the
 `hot_takes_min_*` settings), so an average from a handful of early ratings never tops
 the list. Gaps are on the source's own scale: points out of 10 for MAL and TMDB, stars
 for Hardcover. Adult anime are left out while "Include NSFW anime" is off, since a
-list names its titles.
+list names its titles. How many show (`hot_takes_count`, 1 to 10) and whether titles I
+dropped count (`hot_takes_skip_dropped`) are settings too.
 
 Each take is a `details.Row`, so the card draws it the way a chart's list does, and a
 click opens the same details sheet a search result opens.
@@ -20,7 +21,10 @@ from dataclasses import dataclass
 from taste import activity, settings
 from taste.details import Row
 
-SHOWN = 5  # takes in each direction
+SHOWN = 5  # takes in each direction, unless the hot_takes_count setting says otherwise
+MOST = 10  # the most that setting allows: the card makes this many rows
+# What each source calls a title I stopped (core_curation list_status values).
+DROPPED = ("dropped", "did_not_finish")
 
 
 @dataclass(frozen=True)
@@ -64,6 +68,10 @@ def load(
     external id) pairs, such as ("mal_anime_id", 21); None means every rated title."""
     crowd = CROWDS[kind]
     minimum = settings.get(conn, crowd.setting)
+    shown = min(max(int(settings.get(conn, "hot_takes_count")), 1), MOST)
+    dropped = (
+        _dropped(conn, crowd.source) if settings.get(conn, "hot_takes_skip_dropped") else set()
+    )
     wanted = None if keys is None else {(t, str(k)) for t, k in keys}
     types = [t for t in SHEETS if wanted is None or any(w[0] == t for w in wanted)]
     if not types:
@@ -87,7 +95,7 @@ def load(
     takes = []
     seen = set()
     for item, title, alt, mine, mean, raters, art, id_type, external in rows:
-        if item in seen or item in hidden or not str(external).isdigit():
+        if item in seen or item in hidden or item in dropped or not str(external).isdigit():
             continue
         if wanted is not None and (id_type, str(external)) not in wanted:
             continue
@@ -113,12 +121,25 @@ def load(
     higher = sorted((t for t in gaps if t[0] > 0), key=lambda t: (-t[0], -t[1], t[2]))
     lower = sorted((t for t in gaps if t[0] < 0), key=lambda t: (t[0], -t[1], t[2]))
     return HotTakes(
-        higher=tuple(row(t) for t in higher[:SHOWN]),
-        lower=tuple(row(t) for t in lower[:SHOWN]),
+        higher=tuple(row(t) for t in higher[:shown]),
+        lower=tuple(row(t) for t in lower[:shown]),
         crowd=crowd.name,
         minimum=minimum,
         considered=len(takes),
     )
+
+
+def _dropped(conn: sqlite3.Connection, source: str) -> set[int]:
+    """Titles I stopped: dropped on MAL, Did not finish on Hardcover (TMDB has neither)."""
+    marks = ",".join("?" for _ in DROPPED)
+    return {
+        r[0]
+        for r in conn.execute(
+            "SELECT item_id FROM core_curation WHERE source = ? "
+            f"AND curation_type = 'list_status' AND value IN ({marks})",
+            (source, *DROPPED),
+        )
+    }
 
 
 def _adult_posters(conn: sqlite3.Connection) -> set[int]:

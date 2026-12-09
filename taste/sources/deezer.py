@@ -38,8 +38,11 @@ def check_error(status: int, data: Any) -> None:
 def best_match(name: str, data: Any) -> dict[str, Any] | None:
     """The first result whose name is exactly the artist's, ignoring case."""
     wanted = name.strip().casefold()
-    for artist in (data or {}).get("data") or []:
-        if (artist.get("name") or "").strip().casefold() == wanted:
+    found = data.get("data") if isinstance(data, dict) else None
+    for artist in found if isinstance(found, list) else []:
+        if not isinstance(artist, dict) or not isinstance(artist.get("name"), str):
+            continue  # an odd answer is no match, not an error
+        if artist["name"].strip().casefold() == wanted:
             return artist
     return None
 

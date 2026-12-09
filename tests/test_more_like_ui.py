@@ -38,7 +38,7 @@ def test_more_like_this_swaps_the_tab_and_back_brings_the_list(window, qtbot):  
     first = tiles(window, "anime")[0]
     assert first.score.text() == "8.20"
     shown = detail(window, "anime")
-    assert shown.rec.reasons == ["20 MAL users who liked Example Drama A recommend it."]
+    assert shown.rec.reasons == ["20 people on MAL who liked Example Drama A say to watch it."]
     assert shown.caption.text() == "MAL score" and not shown.chance.isVisible()
     assert page.tabs.tabText(0).startswith("Anime · ")  # the list's count, not the results'
     qtbot.mouseClick(tab.back_button, Qt.MouseButton.LeftButton)

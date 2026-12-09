@@ -15,7 +15,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from taste import credentials, db, raw, runner, settings
+from taste import credentials, db, raw, runner, settings, sync_report
 from taste.secrets_store import SecretStore
 from taste.sources import hardcover, lastfm, mal, tmdb
 from taste.sources.hardcover_auth import Tokens
@@ -146,13 +146,15 @@ def test_one_failing_source_does_not_stop_the_others(conn, store, monkeypatch):
         return "failed" if name == "tmdb" else "success"
 
     install(monkeypatch, body)
-    assert sync_all(conn, store, lines.append) == {
+    report = sync_report.Report(lines.append)
+    assert sync_all(conn, store, report.out) == {
         "mal": True,
         "lastfm": False,
         "tmdb": False,
         "hardcover": True,
     }
-    assert any(line.startswith("Last.fm:") for line in lines)
+    assert any(line.startswith("Problem: Last.fm sync failed. Why: ") for line in lines)
+    assert [p.what for p in report.problems] == ["Last.fm sync"]  # from its own thread
 
 
 def test_results_come_back_in_source_order(conn, store, monkeypatch):
@@ -230,26 +232,35 @@ def test_one_source_still_runs_on_the_callers_connection(conn, store, monkeypatc
     assert runner.sync_sources(conn, PID, "mal", store=store, out=lambda m: None) == {"mal": True}
 
 
-def test_unexpected_error_stops_the_rest_and_is_raised_after_the_join(
-    conn, store, monkeypatch, opened
-):
+def test_an_unexpected_error_in_one_source_lets_the_others_finish(conn, store, monkeypatch, opened):
     barrier = threading.Barrier(len(ALL), timeout=WAIT)
-    stopped = {}
+    mal_failed = threading.Event()
+    lines = []
 
     def body(name, thread_conn, out):
         barrier.wait()  # everyone is running before MAL fails
         if name == "mal":
-            raise ValueError("a bug in the MAL sync")
-        until_stopped(name, out, stopped)
+            mal_failed.set()
+            raise ValueError("an answer in a shape nobody planned for")
+        assert mal_failed.wait(WAIT)
+        out(f"{name}: still going")  # not stopped by MAL's bug
+        return "success"
 
     install(monkeypatch, body)
-    with pytest.raises(ValueError, match="a bug in the MAL sync"):
-        sync_all(conn, store)
-    assert stopped == dict.fromkeys(["lastfm", "tmdb", "hardcover"], "_Stopped")
+    report = sync_report.Report(lines.append)
+    assert sync_all(conn, store, report.out) == {
+        "mal": False,
+        "lastfm": True,
+        "tmdb": True,
+        "hardcover": True,
+    }
+    assert [p.what for p in report.problems] == ["MyAnimeList sync"]
+    assert report.problems[0].why == "An unexpected error (ValueError)"
+    assert {"lastfm: still going", "tmdb: still going", "hardcover: still going"} <= set(lines)
     assert no_sync_threads_left()
     assert len(opened) == len(ALL) and all_closed(opened)
-    left = conn.execute("SELECT COUNT(*) FROM sync_runs WHERE status = 'running'").fetchone()[0]
-    assert left == 0
+    runs = dict(conn.execute("SELECT source, status FROM sync_runs").fetchall())
+    assert runs["mal"] == "failed" and "running" not in runs.values()
 
 
 def test_cancel_in_one_source_stops_the_others(conn, store, monkeypatch, opened):

@@ -188,12 +188,12 @@ def test_refresh_runs_in_the_background_and_fills_the_cards(window, qtbot):
     assert first.rec.item_key == "201"
     assert first.title.text() == "Example Candidate One"
     assert first.score.text() == "8"
-    assert first.caption.text() == "for you (8.2) · MAL 8.20"
+    assert first.caption.text() == "You'd probably give it this (8.2). People on MAL gave it 8.20."
     assert first.chance.isHidden()  # four scored shows are too few to estimate it
     assert first.open_button.text() == "Open on MyAnimeList"
     assert texts(first, "reason") == [
-        "Because you loved Example Drama A and really liked Example Action F, and you tend "
-        "to enjoy drama anime."
+        "You loved Example Drama A and really liked Example Action F. This one is a lot like them.",
+        "You often like drama anime.",
     ]
     # The numbers behind the reason are on the panel itself, and a hover away.
     assert "20 MAL users who liked Example Drama A recommend this." in texts(first, "caption")
@@ -488,11 +488,18 @@ def test_helpers():
     assert safe_link("http://myanimelist.net/anime/1") is None
     assert safe_link("https://myanimelist.net.evil.example/x") is None
     assert safe_link(None) is None
+    assert safe_link("https://someone@myanimelist.net/anime/1") is None
+    assert safe_link("https://myanimelist.net:8443/anime/1") is None
+    assert safe_link("https://myanimelist.net:99999/anime/1") is None  # a bad port, no error
+    assert safe_link("https://[myanimelist.net/anime/1") is None
     anime = Rec("anime", "1", "T", score=7.675, facts={"mal_mean": 8.26})
     # The whole score you'd likely give, with the exact prediction beside MAL's mean.
-    assert score_text("anime", anime) == ("8", "for you (7.7) · MAL 8.26")
+    assert score_text("anime", anime) == (
+        "8",
+        "You'd probably give it this (7.7). People on MAL gave it 8.26.",
+    )
     older = Rec("anime", "1", "T", score=7.675)  # saved before facts existed
-    assert score_text("anime", older) == ("8", "predicted for you (7.7)")
+    assert score_text("anime", older) == ("8", "You'd probably give it this (7.7).")
     assert score_text("anime", Rec("anime", "1", "T", score=7.44))[0] == "7"
     label = {"match_label": "Strong match", "best_match": 0.9}
     # Two seeds both 90% similar sum to 1.62, but the card shows the closest seed.
@@ -509,7 +516,8 @@ def test_helpers():
         "plays",
     )
     assert score_text("anime", Rec("anime", "1", "T")) == ("-", "")
-    assert chance_text(0.684) == "68% chance you'd give it an 8 or more"
+    assert chance_text(0.684) == "Chance you'd love it (8 or more): 68%"
+    assert chance_text(0.5, "book") == "Chance you'd love it (4★ or more): 50%"
     metrics = {"held_out": 87, "community": 1.43, "overall": 1.40, "model": 1.35}
     # Old numeric checks remain readable; the page requests the new plain check.
     assert model_note("anime", metrics).startswith("Usual: recompute")
@@ -646,7 +654,7 @@ def test_tv_tab_follows_films_and_dismisses_tv_only(window, qtbot):
     assert ACCENTS["tv"] == theme.TEAL and "tv" in PORTRAIT
     page.tabs.setCurrentWidget(page.lists["tv"])
     assert page.lists["tv"].detail.score.text() == "8.2"
-    assert "TMDB 7.8" in page.lists["tv"].detail.caption.text()
+    assert "People on TMDB gave it 7.8." in page.lists["tv"].detail.caption.text()
     assert "Not enough ratings to check yet" in page.lists["tv"].note.text()
     page.lists["tv"].detail.dismiss_button.click()
     qtbot.waitUntil(window.ctx.writes.idle, timeout=15000)

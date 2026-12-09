@@ -18,6 +18,7 @@ from PySide6.QtCore import QSize
 from PySide6.QtWidgets import QFileDialog, QHBoxLayout, QPushButton, QVBoxLayout, QWidget
 
 from taste import auto_backup
+from taste.desktop import theme
 from taste.desktop.context import AppContext
 from taste.desktop.sheets import CLOSE_ROOM, Sheet
 from taste.desktop.widgets import ElidedLabel, heading, label, plain_tip
@@ -66,9 +67,9 @@ class BackupFolderSheet(Sheet):
         self.check_worker: CallWorker | None = None
         self.set_preferred(QSize(520, 0))
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(28, 26, 28, 22)
+        layout.setContentsMargins(*theme.DIALOG_MARGINS)
         layout.setSpacing(12)
-        self.heading = heading(TITLE, 22)
+        self.heading = heading(TITLE, theme.DIALOG_TITLE_PX)
         self.heading.setWordWrap(True)
         self.heading.setContentsMargins(0, 0, CLOSE_ROOM - 10, 0)
         layout.addWidget(self.heading)

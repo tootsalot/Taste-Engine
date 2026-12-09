@@ -65,18 +65,18 @@ def test_an_invalid_model_choice_changes_neither_settings_nor_answered_version(c
 @pytest.mark.parametrize(
     ("kind", "distance"),
     (
-        ("anime", "within 1 point of your score"),
-        ("film", "within 1 point of your score"),
-        ("tv", "within 1 point of your score"),
-        ("book", "within half a star of your score"),
-        ("all", "within 1 point of your score (half a star for books)"),
+        ("anime", "within 1 point"),
+        ("film", "within 1 point"),
+        ("tv", "within 1 point"),
+        ("book", "within half a star"),
+        ("all", "within 1 point, half a star for books"),
     ),
 )
 def test_accuracy_uses_plain_words_and_native_book_stars(kind, distance):
     block = {"count": 100, "within_one": 0.61, "top_hits": 0.5, "verdict": "same"}
     assert comparison.accuracy_text(kind, block) == (
-        f"Guessed {distance} 61% of the time. "
-        "Of the titles you rated highest, it ranked 5 in 10 near the top."
+        f"It guesses your score almost right ({distance}) 61 times out of 100. "
+        "Your favorites show up near the top 5 times out of 10."
     )
 
 

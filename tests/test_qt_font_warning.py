@@ -52,7 +52,7 @@ def test_tool_buttons_are_given_point_sized_fonts_by_the_stylesheet():
     from taste.desktop import theme
 
     rules = re.findall(
-        r"([^{}]+)\{([^{}]*)\}", re.sub(r"/\*.*?\*/", "", theme.STYLESHEET, flags=re.S)
+        r"([^{}]+)\{([^{}]*)\}", re.sub(r"/\*.*?\*/", "", theme.STYLESHEET, flags=re.DOTALL)
     )
     sizes = {
         selector.strip(): re.findall(r"font-size:\s*([^;]+);?", body)

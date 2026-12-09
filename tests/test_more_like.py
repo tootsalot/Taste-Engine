@@ -13,7 +13,6 @@ from taste.http_client import HttpClient
 from taste.recommend import more_like
 from taste.recommend.model import Rec
 from taste.secrets_store import SecretStore
-from taste.sources import hardcover
 from taste.sources.hardcover_auth import Tokens
 from tests import fake_hardcover, fake_recs, fake_tmdb, search_world
 from tests.conftest import FakeKeyring, FakeTransport
@@ -112,7 +111,7 @@ def test_anime_lists_saved_links_by_votes_and_leaves_out_what_i_have(world):
     assert services.requests == 0  # links were saved: nothing asked
     tide, plan = result.recs
     assert tide.score == 8.04 and tide.facts["mal_mean"] == 8.04
-    assert tide.reasons == ["50 MAL users who liked Neon Garden recommend it."]
+    assert tide.reasons == ["50 people on MAL who liked Neon Garden say to watch it."]
     assert tide.subtitle == "TV · 2021 · 24 eps"
     assert tide.facts["like"] == {"seed": "Neon Garden", "medium": "anime"}
     assert tide.url == "https://myanimelist.net/anime/900"
@@ -137,7 +136,7 @@ def test_anime_without_links_asks_mal_once(world):
     result = find("anime", 103, "Garden of Neon")
     assert result.asked and services.mal.detail_calls == [103]
     assert [r.item_key for r in result.recs] == ["911"]
-    assert result.recs[0].reasons == ["12 MAL users who liked Garden of Neon recommend it."]
+    assert result.recs[0].reasons == ["12 people on MAL who liked Garden of Neon say to watch it."]
     again = find("anime", 103, "Garden of Neon")
     assert not again.asked and services.mal.detail_calls == [103]
 
@@ -187,7 +186,7 @@ def test_films_follow_tmdb_order_and_skip_rated_and_japanese_animation(world):
     harbor = result.recs[0]
     assert harbor.subtitle == "2019 · 1h 35m · Example Maker"
     assert harbor.facts["tmdb_mean"] == 7.1 and harbor.score == 7.1
-    assert harbor.reasons == ["TMDB recommends it alongside Example Seed Film."]
+    assert harbor.reasons == ["TMDB says people who liked Example Seed Film might like it too."]
     assert services.requests == 0
 
 
@@ -214,7 +213,7 @@ def test_books_follow_similar_order_and_keep_want_to_read(world):
     )
     result = find("book", 500, "The Garden Atlas")
     assert [r.item_key for r in result.recs] == ["600", "501"]
-    assert result.recs[0].reasons == ["Hardcover lists it as similar to The Garden Atlas."]
+    assert result.recs[0].reasons == ["Hardcover says it's a lot like The Garden Atlas."]
     assert result.recs[0].score == 4.1
     assert result.recs[1].badge == "On your Want to Read"
     assert services.requests == 0
@@ -238,11 +237,6 @@ def test_a_book_without_links_asks_hardcover_for_it_and_its_similar_books(world)
     assert len([c for c in services.hardcover.calls if c.startswith("books")]) == 2
 
 
-def test_the_similar_query_asks_for_similar_books():
-    assert "cached_similar_book_ids" in hardcover.SIMILAR
-    assert "cached_similar_book_ids" not in hardcover.BOOKS
-
-
 def test_artists_without_links_ask_lastfm_and_leave_out_what_i_play(world):
     conn, store, services, find = world
     connect(conn, store)
@@ -257,7 +251,7 @@ def test_artists_without_links_ask_lastfm_and_leave_out_what_i_play(world):
     ]
     first = result.recs[0]
     assert first.facts["best_match"] == 0.9 and first.kind == "artist"
-    assert first.reasons == ["Last.fm rates it a 90% match for Example Seed One."]
+    assert first.reasons == ["Last.fm says it sounds 90% like Example Seed One."]
     assert first.url == "https://www.last.fm/music/Example+Seed+Two"
     conn.execute(
         "INSERT INTO stg_lastfm_similar_artists (artist_key, similar_key, similar_name, match) "

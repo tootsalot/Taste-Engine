@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-from taste import credentials, db, recommend, runner
+from taste import credentials, db, recommend, runner, sync_report
 from taste.recommend import runs as rec_runs
 from taste.recommend import selection
 from taste.secrets_store import SecretStore
@@ -43,9 +43,67 @@ def test_a_credential_store_that_cant_be_read_skips_each_source(conn, anime_worl
         conn, "me", store=SecretStore(backend=BrokenKeyring()), out=messages.append, now=NOW_DT
     )
     assert counts["anime"] > 0  # recomputed from the cache
-    assert any("skipping MyAnimeList" in m for m in messages)
-    assert any("skipping Last.fm" in m for m in messages)
+    # Each skip is a problem the sync's summary counts, not a quiet line.
+    problems = [m.problem.what for m in messages if isinstance(m, sync_report.ProblemLine)]
+    assert "MyAnimeList details for suggestions" in problems
+    assert "Last.fm details for suggestions" in problems
     assert messages[-1].startswith("Recommendations ready")
+
+
+class _Client:
+    def close(self):
+        pass
+
+
+def test_an_unexpected_error_in_one_source_lets_the_rest_of_the_refresh_finish(
+    conn, anime_world, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from taste import enrich
+
+    def broken(*args, **kwargs):
+        raise KeyError("node")  # an answer in a shape nobody planned for
+
+    monkeypatch.setattr(credentials, "mal", lambda *a, **k: SimpleNamespace(client_id="x"))
+    monkeypatch.setattr(credentials, "lastfm", lambda *a, **k: SimpleNamespace(api_key="y"))
+    monkeypatch.setattr(enrich, "enrich_mal", broken)
+    monkeypatch.setattr(enrich, "fetch_synopses", lambda *a, **k: False)
+    lastfm_ran = []
+    monkeypatch.setattr(enrich, "enrich_lastfm", lambda *a, **k: lastfm_ran.append(1))
+    for name in ("fetch_artist_tags", "fetch_artist_covers", "fetch_deezer_pictures"):
+        monkeypatch.setattr(enrich, name, lambda *a, **k: False)
+    monkeypatch.setattr(enrich, "fetch_artist_info", lambda *a, **k: False)
+    messages = []
+    counts = runner.refresh_recommendations(
+        conn,
+        "me",
+        store=SecretStore(backend=FakeKeyring()),
+        out=messages.append,
+        client_factory=lambda secrets: _Client(),
+        now=NOW_DT,
+    )
+    assert counts["anime"] > 0
+    problems = [m.problem for m in messages if isinstance(m, sync_report.ProblemLine)]
+    assert [p.what for p in problems] == ["MyAnimeList details for suggestions"]
+    assert problems[0].why == "An unexpected error (KeyError)"
+    assert lastfm_ran == [1]  # the next source still had its turn
+    assert messages[-1].startswith("Recommendations ready")
+
+
+def test_a_stopped_refresh_still_stops_inside_a_source(conn):
+    def out(message):
+        raise RuntimeError("cancelled")  # how the desktop worker stops a run
+
+    def step(o):
+        o("a page")
+        return True
+
+    with pytest.raises(RuntimeError, match="cancelled"):
+        runner._contained("Last.fm", "artist bios", out, step)
+    lines = []
+    assert runner._contained("Last.fm", "artist bios", lines.append, step) is True
+    assert lines == ["a page"]
 
 
 def test_a_tmdb_account_without_its_read_token_skips_tmdb(conn, anime_world):

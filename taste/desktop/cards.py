@@ -289,7 +289,7 @@ class StatTile(Card):
         super().__init__()
         top = QHBoxLayout()
         self.value = label("-")
-        self.value.setFont(theme.number_font(26))
+        self.value.setFont(theme.number_font(theme.NUMBER_SMALL_PX))
         top.addWidget(self.value)
         top.addStretch()
         self.trend = Sparkline()

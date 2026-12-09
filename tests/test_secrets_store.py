@@ -232,3 +232,26 @@ def test_waiting_on_one_profiles_key_file_never_holds_up_another():
     finally:
         release.set()
         holder.join(5)
+
+
+def test_a_plain_copy_goes_once_the_credential_store_has_the_key():
+    profiles.create("me")
+    key_file = profiles.profiles_dir() / "me.keys.json"
+    SecretStore(backend=None).set("me", "LASTFM_API_KEY", KEY)
+    SecretStore(backend=None).set("me", "MAL_CLIENT_ID", "fake-mal-id")
+    ring = FakeKeyring()
+    store = SecretStore(backend=ring)
+    store.set("me", "LASTFM_API_KEY", KEY)  # saved again, now in the store
+    assert KEY not in key_file.read_text(encoding="utf-8")
+    # A key put in the store some other way: reading it clears the plain copy too.
+    ring.saved[("taste-engine", "me:MAL_CLIENT_ID")] = "fake-mal-id"
+    assert store.get_with_source("me", "MAL_CLIENT_ID") == ("fake-mal-id", "keyring")
+    assert not key_file.exists()  # its last name went, so the file did
+
+
+def test_a_damaged_plain_file_never_undoes_a_save_to_the_store():
+    profiles.create("me")
+    (profiles.profiles_dir() / "me.keys.json").write_text("not json", encoding="utf-8")
+    ring = FakeKeyring()
+    SecretStore(backend=ring).set("me", "LASTFM_API_KEY", KEY)
+    assert ring.saved == {("taste-engine", "me:LASTFM_API_KEY"): KEY}

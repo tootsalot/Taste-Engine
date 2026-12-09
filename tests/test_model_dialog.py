@@ -43,8 +43,8 @@ def test_dialog_uses_shared_descriptions_plain_accuracy_and_one_choice(qtbot):
     text = "\n".join(widget.text() for widget in dialog.findChildren(QLabel))
     assert "How should For You guess your ratings?" in text
     assert all(description in text for description in settings.REC_MODEL_DESCRIPTIONS.values())
-    assert "61% of the time" in text
-    assert "it ranked 5 in 10 near the top" in text
+    assert "61 times out of 100" in text
+    assert "near the top 5 times out of 10" in text
     assert "about the same as Usual" in text
     assert "MAE" not in text and "off by" not in text
     assert all(

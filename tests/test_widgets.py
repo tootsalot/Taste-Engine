@@ -727,15 +727,13 @@ def test_progress_counts_only_read_the_apps_own_messages():
 
 
 def test_a_recap_part_is_kept_at_its_own_height_and_says_when_cut(qapp, monkeypatch):
-    import pytest as _pytest
-
     from taste.desktop import recap_cards
 
     monkeypatch.setitem(recap_cards.PAINTERS, "closing", lambda p, data, pictures: 300.0)
     image, height = recap_cards._strip("closing", None, lambda url: None)
     assert height == 300 and image.height() == 300  # not a 2600 px buffer per part
     monkeypatch.setitem(recap_cards.PAINTERS, "closing", lambda p, data, pictures: 4000.0)
-    with _pytest.warns(RuntimeWarning, match="closing"):
+    with pytest.warns(RuntimeWarning, match="closing"):
         image, height = recap_cards._strip("closing", None, lambda url: None)
     assert height == recap_cards.STRIP_MAX == image.height()
 

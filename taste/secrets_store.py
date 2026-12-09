@@ -106,6 +106,11 @@ class SecretStore:
         """Return (value, where it came from): 'keyring', 'file', 'env', or (None, None)."""
         self._check(profile_id, name)
         stored = self._get_stored(profile_id, name)
+        if stored and self.secure and self._file(profile_id).is_file():
+            # Saved before the credential store worked, and in it now: the plain copy
+            # goes, once (the file is gone when its last name is).
+            with contextlib.suppress(SecretStoreError, OSError):
+                self._drop_from_file(profile_id, name)
         if stored:
             return stored, ("keyring" if self.secure else "file")
         env = os.environ.get(name, "").strip()
@@ -129,6 +134,11 @@ class SecretStore:
                 raise SecretStoreError(
                     f"Couldn't save to the credential store ({type(exc).__name__})."
                 ) from None
+            # A copy left in the plain key file from before the credential store worked
+            # would sit on disk unread: once the store has it, the file's copy goes.
+            # A damaged file must not undo a save that worked.
+            with contextlib.suppress(SecretStoreError, OSError):
+                self._drop_from_file(profile_id, name)
         else:
             with self._locked(profile_id):
                 data = self._read_file(profile_id)
@@ -141,13 +151,7 @@ class SecretStore:
             # Raises when nothing is stored, which is fine.
             with contextlib.suppress(Exception):
                 self.backend.delete_password(SERVICE, _entry(profile_id, name))
-        if not self._file(profile_id).is_file():
-            return
-        with self._locked(profile_id):
-            data = self._read_file(profile_id)
-            if name in data:
-                del data[name]
-                self._write_file(profile_id, data)
+        self._drop_from_file(profile_id, name)
 
     def delete_all(self, profile_id: str) -> None:
         validate_id(profile_id)
@@ -180,6 +184,16 @@ class SecretStore:
             return None
         with self._locked(profile_id):  # os.replace fails on Windows while a read has it open
             return self._read_file(profile_id).get(name)
+
+    def _drop_from_file(self, profile_id: str, name: str) -> None:
+        """Remove `name` from the plain key file, if the file has it."""
+        if not self._file(profile_id).is_file():
+            return
+        with self._locked(profile_id):
+            data = self._read_file(profile_id)
+            if name in data:
+                del data[name]
+                self._write_file(profile_id, data)
 
     def _file(self, profile_id: str) -> Path:
         return self.root / f"{profile_id}.keys.json"

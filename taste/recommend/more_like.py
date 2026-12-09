@@ -216,9 +216,9 @@ def _anime(conn: sqlite3.Connection, links, seed: str) -> list[Rec]:
         ]
         who = int(votes)
         rec.reasons.append(
-            f"{who} MAL user who liked {seed} recommends it."
+            f"1 person on MAL who liked {seed} says to watch it."
             if who == 1
-            else f"{who} MAL users who liked {seed} recommend it."
+            else f"{who} people on MAL who liked {seed} say to watch it."
         )
         if anime_id in listed:
             rec.badge = "On your Plan to Watch"
@@ -278,7 +278,7 @@ def _screen(conn: sqlite3.Connection, medium: str, links, seed: str) -> list[Rec
         rec.facts["popularity"] = (
             [f"{short_count(f['vote_count'])} votes on TMDB"] if f.get("vote_count") else []
         )
-        rec.reasons.append(f"TMDB recommends it alongside {seed}.")
+        rec.reasons.append(f"TMDB says people who liked {seed} might like it too.")
         if tmdb_id in watchlist:
             rec.badge = "On your watchlist"
         recs.append(rec)
@@ -326,7 +326,7 @@ def _books(conn: sqlite3.Connection, links, seed: str) -> list[Rec]:
             )
             if text
         ]
-        rec.reasons.append(f"Hardcover lists it as similar to {seed}.")
+        rec.reasons.append(f"Hardcover says it's a lot like {seed}.")
         if book_id in shelf:
             rec.badge = "On your Want to Read"
         recs.append(rec)
@@ -349,7 +349,7 @@ def _artists(conn: sqlite3.Connection, links, seed: str, now: datetime) -> list[
             url=music.lastfm_artist_url(name),
         )
         rec.facts["best_match"] = round(min(match, 1.0), 3)
-        rec.reasons.append(f"Last.fm rates it a {min(match, 1.0):.0%} match for {seed}.")
+        rec.reasons.append(f"Last.fm says it sounds {min(match, 1.0):.0%} like {seed}.")
         music._add_artist_info(conn, rec)
         recs.append(music._with_fallback(conn, rec))
     return recs

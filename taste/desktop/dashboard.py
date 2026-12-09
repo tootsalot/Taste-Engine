@@ -164,8 +164,8 @@ class DashboardPage(LazyPage, QWidget):
         body = QWidget()
         self.scroll.setWidget(body)
         layout = QVBoxLayout(body)
-        layout.setContentsMargins(28, 20, 28, 24)
-        layout.setSpacing(12)
+        layout.setContentsMargins(*theme.PAGE_MARGINS)
+        layout.setSpacing(theme.PAGE_SPACING)
 
         top = QHBoxLayout()
         self.title = page_title("Dashboard")
@@ -706,9 +706,13 @@ class DashboardPage(LazyPage, QWidget):
         # Wait on the worker that sent this, not whichever is newest: a sync started in
         # between would otherwise freeze the window until it ended.
         sender = self.sender()
-        (sender if sender is not None else self.worker).wait()
+        worker = sender if sender is not None else self.worker
+        worker.wait()
         self.sync_button.setEnabled(not self.is_blocked())
-        self.outcome = bool(results) and all(results.values())
-        self.strip.finish(self.outcome)
+        # A step that failed (track lengths, artist photos) counts too: the log says what.
+        summary = list(getattr(worker, "summary", []))
+        problems = getattr(getattr(worker, "report", None), "problems", [])
+        self.outcome = bool(results) and all(results.values()) and not problems
+        self.strip.finish(self.outcome, summary)
         self.refresh_later()  # a Sync now from Settings: the rest when the Dashboard shows
         self.sync_finished.emit(results)

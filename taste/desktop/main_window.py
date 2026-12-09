@@ -426,7 +426,7 @@ class MainWindow(QMainWindow):
         for p in found:
             self.profile_picker.addItem(p.display_name, p.profile_id)
         index = self.profile_picker.findData(select)
-        self.profile_picker.setCurrentIndex(index if index >= 0 else 0)
+        self.profile_picker.setCurrentIndex(max(index, 0))
         self.profile_picker.blockSignals(False)
         self._on_profile_changed()
 
@@ -877,10 +877,18 @@ class MainWindow(QMainWindow):
             return None  # never two drawings of one recap at once; it runs after the batch
         worker = RecapWorker(pid, self.ctx.art.cache, self.ctx.now())
         worker.made.connect(self._on_recaps_made)  # a bound method: Qt drops it with the window
+        worker.finished.connect(self._auto_recap_finished)
         self.auto_recap = worker
         self.ctx.track(worker)
         worker.start()
         return worker
+
+    def _auto_recap_finished(self) -> None:
+        """A switch during the drawing skipped the new profile's check: run it now."""
+        worker = self.sender()
+        if worker is None or self._closing or worker.profile_id == self.current_profile():
+            return
+        QTimer.singleShot(0, self, self.make_recaps)
 
     def _on_recaps_made(self, _made: list) -> None:
         worker = self.sender()

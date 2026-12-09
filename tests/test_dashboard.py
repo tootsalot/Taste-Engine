@@ -173,7 +173,9 @@ def test_a_sync_with_problems_says_so_on_the_status_line(window, qtbot):
         dash.start_sync("mal")
     assert blocker.args[0] == {"mal": False}
     assert dash.log.isHidden()  # folded; Show log has what happened
-    assert "MyAnimeList:" in dash.log.toPlainText()
+    log = dash.log.toPlainText()
+    assert "Problem: MyAnimeList sync failed. Why: MyAnimeList needs: " in log
+    assert "Summary: 1 problem during this sync." in log
     assert dash.strip.toggle.text() == "Show log" and not dash.strip.toggle.isHidden()
     assert dash.strip.dot.property("state") == "error"
     assert dash.strip.text.property("role") == "error"  # the line itself turns red

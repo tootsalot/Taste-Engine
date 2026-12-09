@@ -217,12 +217,12 @@ def load(conn: sqlite3.Connection, span: str = "all", now: datetime | None = Non
                 average=round(mean(b.my_rating for b in scored), 2) if scored else None,
                 covers=[
                     Cover(b.title, name, b.cover, times[b.user_book_id], b.my_rating) for b in best
-                ],  # fmt: skip
+                ],
                 ratings=[
                     books[b].my_rating
                     for b, _ in reads
                     if name in books[b].authors and books[b].my_rating
-                ],  # fmt: skip
+                ],
             )
         )
 
@@ -253,7 +253,7 @@ def load(conn: sqlite3.Connection, span: str = "all", now: datetime | None = Non
                 books[b].my_rating,
             )
             for b in reversed(read_ids)
-        ],  # fmt: skip
+        ],
         per_year=[(y, per_year.get(y, 0)) for y in year_list],
         genres=_shares(genres, len(unique), TOP_SHOWN),
         genres_missing=sum(1 for b in unique if not b.genres),

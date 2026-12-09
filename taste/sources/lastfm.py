@@ -17,20 +17,19 @@ API behavior this relies on (checked against the live API): `from` is inclusive,
 
 from __future__ import annotations
 
-import re
 import sqlite3
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from taste import core, local_time, raw
+from taste import core, local_time, raw, sync_report
 from taste import settings as profile_settings
 from taste.config import LastfmSettings
 from taste.db import transaction, unix_to_utc, utc_now
-from taste.http_client import RETRYABLE_HTTP_STATUSES, ApiError, GaveUpError, HttpClient
+from taste.http_client import RETRYABLE_HTTP_STATUSES, ApiError, HttpClient
 from taste.raw import discard_if_unused, store_page
-from taste.sources.coerce import BadRow, as_int, opt_str, say_skipped
+from taste.sources.coerce import BadRow, as_int, opt_int, opt_str, say_skipped
 from taste.sync_log import SyncRun
 
 SOURCE = "lastfm"
@@ -81,22 +80,6 @@ RETRIES = 2
 def limit_retries(client: HttpClient) -> None:
     """Make this client give up on Last.fm after RETRIES retries."""
     client.max_retries = min(client.max_retries, RETRIES)
-
-
-def plain_failure(exc: ApiError) -> str:
-    """One plain sentence for a failed Last.fm call. A transient outage (the client ran
-    out of retries) says so; any other error (a bad key, say) says what Last.fm said."""
-    if not isinstance(exc, GaveUpError) or exc.last_error is None:
-        return str(exc)
-    text = str(exc.last_error)
-    found = re.search(r"Last\.fm error (\d+): ([^-.]*)", text)
-    if found:
-        detail = f"error {found.group(1)}, {found.group(2).strip().lower()}"
-    elif found := re.search(r"HTTP (\d+)", text):
-        detail = f"HTTP {found.group(1)}"
-    else:
-        detail = "no usable answer"
-    return f"Last.fm is having trouble on its side ({detail}). Tried {exc.attempts} times."
 
 
 @dataclass
@@ -222,13 +205,15 @@ def sync(
     except ApiError as exc:
         status, error = "failed", str(exc)
         run.finish(status, error)
-        reason = plain_failure(exc)
-        if reason == error:
-            out(f"Last.fm: sync failed, will resume next run: {error}")
-        else:
-            out(
-                f"Last.fm: {reason} Nothing is lost: the next sync picks up where this one stopped."
+        out(
+            sync_report.failed(
+                "Last.fm",
+                "sync",
+                exc,
+                "the plays after the last saved page. Nothing is lost: the next sync picks up "
+                "where this one stopped",
             )
+        )
     except Exception as exc:
         run.finish("failed", client.redact(f"{type(exc).__name__}: {exc}"))
         raise
@@ -570,26 +555,56 @@ def load_core(conn: sqlite3.Connection, capture_scope: str) -> int:
     return added
 
 
-def backfill_images(conn: sqlite3.Connection) -> int:
-    """Fill in cover art for scrobbles stored before covers were kept, from raw pages.
+def stored_images(conn: sqlite3.Connection) -> list[tuple[str, int, str, str]]:
+    """(cover, played at, artist, track) from the raw pages of scrobbles that have no
+    cover yet. Only reads, so it can run before the write lock is taken: the pages are
+    parsed again on every enrichment (a scrobble Last.fm gave no cover keeps none).
 
-    No API calls: the raw layer already holds every page as fetched. Returns how
-    many album covers were set.
+    Only those scrobbles: their pages hold hundreds that already have a cover, and
+    setting those again was about 17,000 updates that changed nothing, under the write
+    lock, on every enrichment (2026-12-09). Tracks played at another time are left out
+    before the full parse, which was most of the time this took.
     """
+    missing = {
+        (row[0], row[1], row[2])
+        for row in conn.execute(
+            "SELECT played_at_unix, artist_name, track_name FROM stg_lastfm_scrobbles "
+            "WHERE image_url IS NULL"
+        )
+    }
+    times = {key[0] for key in missing}
     pages = conn.execute(
         "SELECT DISTINCT p.raw_page_id, p.payload, p.payload_encoding FROM raw_api_pages p "
         "JOIN stg_lastfm_scrobbles s ON s.raw_page_id = p.raw_page_id "
         "WHERE s.image_url IS NULL"
     ).fetchall()
+    found = []
     for page in pages:
         recent = raw.read_page(page["payload"], page["payload_encoding"]).get("recenttracks") or {}
-        for s in parse_tracks(recent.get("track")):
-            if s["image_url"]:
-                conn.execute(
-                    "UPDATE stg_lastfm_scrobbles SET image_url = ? WHERE played_at_unix = ? "
-                    "AND artist_name = ? AND track_name = ? AND image_url IS NULL",
-                    (s["image_url"], s["played_at_unix"], s["artist_name"], s["track_name"]),
-                )
+        tracks = recent.get("track")
+        if isinstance(tracks, list):  # a track parse_tracks can't time is skipped there too
+            tracks = [t for t in tracks if opt_int(_dict(_dict(t).get("date")).get("uts")) in times]
+        for s in parse_tracks(tracks):
+            key = (s["played_at_unix"], s["artist_name"], s["track_name"])
+            if s["image_url"] and key in missing:
+                found.append((s["image_url"], *key))
+    return found
+
+
+def backfill_images(
+    conn: sqlite3.Connection, found: list[tuple[str, int, str, str]] | None = None
+) -> int:
+    """Fill in cover art for scrobbles stored before covers were kept, from raw pages
+    (`found`, from stored_images; read here when not given).
+
+    No API calls: the raw layer already holds every page as fetched. Returns how
+    many album covers were set.
+    """
+    conn.executemany(
+        "UPDATE stg_lastfm_scrobbles SET image_url = ? WHERE played_at_unix = ? "
+        "AND artist_name = ? AND track_name = ? AND image_url IS NULL",
+        stored_images(conn) if found is None else found,
+    )
     covers = conn.execute(
         "SELECT artist_name, album_name, image_url FROM stg_lastfm_scrobbles "
         "WHERE album_name <> '' AND image_url IS NOT NULL ORDER BY played_at_unix"
@@ -598,10 +613,27 @@ def backfill_images(conn: sqlite3.Connection) -> int:
     for row in covers:  # newest wins
         key = f"{row['artist_name'].lower()}{KEY_SEPARATOR}{row['album_name'].lower()}"
         latest[key] = row["image_url"]
+    # Every album's id and cover in two reads, and only a changed cover is written: one
+    # lookup and one upsert per album held the write lock about 27 ms for 2,000 albums
+    # whose covers were already right (2026-12-09).
+    albums = dict(
+        conn.execute(
+            "SELECT external_id, item_id FROM core_item_external_ids "
+            "WHERE source = ? AND id_type = 'lastfm_album_key'",
+            (SOURCE,),
+        ).fetchall()
+    )
+    stored = dict(
+        conn.execute(
+            "SELECT item_id, url FROM core_item_images WHERE source = ? AND kind = 'cover'",
+            (SOURCE,),
+        ).fetchall()
+    )
     count = 0
     for key, url in latest.items():
-        item_id = core.find_item(conn, SOURCE, "lastfm_album_key", key)
+        item_id = albums.get(key)
         if item_id is not None:
-            core.set_item_image(conn, item_id, SOURCE, "cover", url)
+            if stored.get(item_id) != url:
+                core.set_item_image(conn, item_id, SOURCE, "cover", url)
             count += 1
     return count

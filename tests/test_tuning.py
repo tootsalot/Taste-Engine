@@ -164,3 +164,21 @@ def test_genre_choices_count_the_pool():
     pool = [pick("a", 8, genres=["Drama", "Action"]), pick("b", 7, genres=["drama"]),
             pick("c", 7, genres=["Drama"])]  # fmt: skip
     assert tuning.genre_choices(pool) == [("Drama", 2), ("Action", 1), ("drama", 1)]
+
+
+def test_hiding_scores_marks_every_card_and_is_kept_but_not_tuning():
+    pool = [pick("a", 8.0), pick("b", 7.0)]
+    hidden = Tuning(wild="off", show_match=False)
+    assert all(r.facts.get("hide_match") for r in tuning.apply("anime", pool, hidden, 10))
+    assert not any("hide_match" in r.facts for r in tuning.apply("anime", pool, None, 10))
+    assert tuning.is_default("anime", Tuning(show_match=False))
+    assert tuning._clean("anime", {"show_match": False}).show_match is False
+    assert tuning._clean("anime", {"show_match": "no"}).show_match is True  # damaged
+
+
+def test_behind_the_score_can_be_hidden_and_is_not_tuning():
+    pool = [pick("a", 8.0, details=["Example detail."])]
+    hidden = Tuning(wild="off", show_details=False)
+    (shown,) = tuning.apply("anime", pool, hidden, 10)
+    assert shown.facts["hide_details"] and "hide_match" not in shown.facts
+    assert tuning.is_default("anime", Tuning(show_details=False))

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import bisect
 import math
+import threading
 from dataclasses import dataclass, field
 from statistics import mean
 from typing import Any
@@ -205,6 +206,8 @@ def build_model(
 # id can't be reused by other facts while an answer for them is remembered.
 _SHRINKAGE_MEMO: dict[tuple, tuple[dict, Shrinkage]] = {}
 _SHRINKAGE_MEMO_SIZE = 32
+# Two worker threads can recompute at once (a sync's refresh and a Settings change, say).
+_SHRINKAGE_LOCK = threading.Lock()
 
 
 def fit_shrinkage(scored: list[tuple[int, float, float]], facts: dict[int, dict]) -> Shrinkage:
@@ -214,7 +217,8 @@ def fit_shrinkage(scored: list[tuple[int, float, float]], facts: dict[int, dict]
     if len(scored) < MIN_RESIDUALS:
         return DEFAULT_SHRINKAGE
     key = (id(facts), tuple(scored))
-    known = _SHRINKAGE_MEMO.get(key)
+    with _SHRINKAGE_LOCK:
+        known = _SHRINKAGE_MEMO.get(key)
     if known is not None and known[0] is facts:
         return known[1]
     folds = [
@@ -243,9 +247,10 @@ def fit_shrinkage(scored: list[tuple[int, float, float]], facts: dict[int, dict]
         value = error(choice)
         if value < best_error:
             best, best_error = choice, value
-    if len(_SHRINKAGE_MEMO) >= _SHRINKAGE_MEMO_SIZE:
-        del _SHRINKAGE_MEMO[next(iter(_SHRINKAGE_MEMO))]
-    _SHRINKAGE_MEMO[key] = (facts, best)
+    with _SHRINKAGE_LOCK:
+        if len(_SHRINKAGE_MEMO) >= _SHRINKAGE_MEMO_SIZE:
+            del _SHRINKAGE_MEMO[next(iter(_SHRINKAGE_MEMO))]
+        _SHRINKAGE_MEMO[key] = (facts, best)
     return best
 
 
@@ -298,9 +303,10 @@ def _because(
     harsh_genre: str | None,
     noun: str = "anime",
 ) -> list[str]:
-    """The card's reasons in plain words, no numbers.
+    """The card's reasons in words simple enough for a small child, no numbers.
 
-    "Because you loved A and really liked B, and you tend to enjoy samurai anime."
+    "You loved A and really liked B. This one is a lot like them. You often like samurai
+    anime."
     """
     sentences = []
     clauses = []  # "loved A", "B", "really liked C": a verb only when it changes
@@ -309,14 +315,13 @@ def _because(
         verb = _loved(score)
         clauses.append(title if verb == last_verb else f"{verb} {title}")
         last_verb = verb
-    genre = f"you tend to enjoy {liked_genre.lower()} {noun}" if liked_genre else ""
     if clauses:
-        sentence = "Because you " + " and ".join(clauses)
-        sentences.append(sentence + (f", and {genre}." if genre else "."))
-    elif genre:
-        sentences.append(genre[0].upper() + genre[1:] + ".")
+        them = "it" if len(clauses) == 1 else "them"
+        sentences.append(f"You {' and '.join(clauses)}. This one is a lot like {them}.")
+    if liked_genre:
+        sentences.append(f"You often like {liked_genre.lower()} {noun}.")
     if harsh_genre:
-        sentences.append(f"Heads up: you're usually tougher on {harsh_genre.lower()} {noun}.")
+        sentences.append(f"Heads up: you usually like {harsh_genre.lower()} {noun} a bit less.")
     return sentences
 
 

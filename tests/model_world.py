@@ -50,7 +50,7 @@ def sync_and_recommend(conn, pid, store, world) -> None:
         out=lambda _: None,
         now=lambda: NOW,
         page_limit=1000,
-    ) == {source: True for source in ("mal", "lastfm", "tmdb", "hardcover")}
+    ) == dict.fromkeys(("mal", "lastfm", "tmdb", "hardcover"), True)
     runner.refresh_recommendations(
         conn,
         pid,

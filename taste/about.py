@@ -32,8 +32,6 @@ from taste.secrets_store import SecretStore, SecretStoreError
 from taste.sources import hardcover
 
 ASK_AGAIN_DAYS = enrich.REFRESH_DAYS
-# Mediums whose text can be fetched on demand (films and TV always have their overview).
-FETCHABLE = ("anime", "book", "artist", "track")
 SERVICE = {"anime": "MyAnimeList", "book": "Hardcover", "artist": "Last.fm", "track": "Last.fm"}
 # The sheet's one-line fallbacks: the service has nothing, or couldn't be asked.
 NOTHING = {

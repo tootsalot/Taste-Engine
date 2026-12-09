@@ -276,6 +276,22 @@ class TuningPanel(Card):
         self.order.changed.connect(self._changed)
         across.addWidget(self.order)
         order.addWidget(self.order_row)
+        # A display choice for this list alone: Reset leaves it as it is.
+        self.show_match = QCheckBox("Show scores and how well each pick fits")
+        self.show_match.setToolTip(
+            plain_tip(
+                "Off, this list's cards show no score, no chance you'd love it, and no "
+                "match words. The reasons stay."
+            )
+        )
+        self.show_match.toggled.connect(self._changed)
+        order.addWidget(self.show_match)
+        self.show_details = QCheckBox("Show “Behind the score”")
+        self.show_details.setToolTip(
+            plain_tip("Off, this list's cards leave out the numbers under Behind the score.")
+        )
+        self.show_details.toggled.connect(self._changed)
+        order.addWidget(self.show_details)
         order.addStretch()
         self.order_column = QWidget()
         self.order_column.setLayout(order)
@@ -416,7 +432,15 @@ class TuningPanel(Card):
                 self.max_length.setValue(current.max_length)
                 self.max_length.blockSignals(False)
                 self.saved.setText(f"Include your {tuning.SAVED_WORDS[kind]}")
-            for box, value in ((self.sequels, current.sequels), (self.saved, current.saved)):
+            # Rediscover's number is plays, and it has no Behind the score.
+            self.show_match.setVisible(kind != "music_rediscover")
+            self.show_details.setVisible(kind != "music_rediscover")
+            for box, value in (
+                (self.sequels, current.sequels),
+                (self.saved, current.saved),
+                (self.show_match, current.show_match),
+                (self.show_details, current.show_details),
+            ):
                 box.blockSignals(True)
                 box.setChecked(value)
                 box.blockSignals(False)
@@ -462,6 +486,8 @@ class TuningPanel(Card):
             max_length=self.max_length.value(),
             sequels=self.sequels.isChecked(),
             saved=self.saved.isChecked(),
+            show_match=self.show_match.isChecked(),
+            show_details=self.show_details.isChecked(),
         )
 
     def _changed(self, *_args) -> None:
@@ -474,8 +500,12 @@ class TuningPanel(Card):
     def reset(self) -> None:
         if not self.kind:
             return
-        self.show_list(self.kind, self.title.text()[5:], self.pool, tuning.defaults(self.kind),
-                       self.stored)  # fmt: skip
+        start = replace(
+            tuning.defaults(self.kind),
+            show_match=self.tuning.show_match,
+            show_details=self.tuning.show_details,
+        )
+        self.show_list(self.kind, self.title.text()[5:], self.pool, start, self.stored)
         self.tuned.emit(self.kind, self.tuning)
 
     def _setting_edited(self, *_args) -> None:

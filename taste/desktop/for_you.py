@@ -142,7 +142,7 @@ EMPTY_AFTER_RUN = {
     "of Anime, Films, TV, and Books, then press Refresh recommendations.",
     "anime": (
         "Nothing to suggest with the current settings. Lowering the minimum MAL raters "
-        "or adding anime types in Settings widens the pool."
+        "or adding anime types under Tune widens the pool."
     ),
     "music_discover": "No new artists found among the ones similar to what you play.",
     "music_rediscover": EMPTY["music_rediscover"],
@@ -154,10 +154,25 @@ EMPTY_AFTER_RUN = {
 
 def safe_link(url: str | None) -> str | None:
     """Only https links to the services the picks come from are opened."""
-    if not url:
+    if not url or not isinstance(url, str):
         return None
-    parts = urlsplit(url)
-    return url if parts.scheme == "https" and parts.hostname in LINK_HOSTS else None
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return None
+    ok = (
+        parts.scheme == "https"
+        and parts.hostname in LINK_HOSTS
+        and parts.username is None
+        and port in (None, 443)
+    )
+    return url if ok else None
+
+
+# A pick's score in words simple enough for a small child (the owner asked, 2026-12-08).
+GUESS = "You'd probably give it this"
+CROWD = " People on {} gave it {}."
 
 
 def score_text(kind: str, rec: Rec) -> tuple[str, str]:
@@ -173,17 +188,19 @@ def score_text(kind: str, rec: Rec) -> tuple[str, str]:
         # with the exact prediction to one decimal (good to about a point, not a hundredth).
         whole, exact = whole_score(rec.score), f"{rec.score:.1f}"
         mal = rec.facts.get("mal_mean")
-        caption = f"for you ({exact}) · MAL {mal:.2f}" if mal else f"predicted for you ({exact})"
-        return str(whole), caption
+        return str(whole), GUESS + f" ({exact})." + (
+            CROWD.format("MAL", f"{mal:.2f}") if mal else ""
+        )
     if kind in ("film", "tv"):
         # TMDB ratings come in half points, so one decimal, not a whole number.
         mean = rec.facts.get("tmdb_mean")
-        return f"{rec.score:.1f}", f"for you · TMDB {mean:.1f}" if mean else "predicted for you"
+        return f"{rec.score:.1f}", GUESS + "." + (
+            CROWD.format("TMDB", f"{mean:.1f}") if mean else ""
+        )
     if kind == "book":
         mean = rec.facts.get("hardcover_mean")
-        return (
-            f"{rec.score:.1f}★",
-            f"for you · Hardcover {mean:.2f}" if mean else "predicted for you",
+        return f"{rec.score:.1f}★", GUESS + "." + (
+            CROWD.format("Hardcover", f"{mean:.2f}★") if mean else ""
         )
     if kind == "music_discover":
         # The closest Last.fm similarity, 0 to 1, as a percentage; the words say which third
@@ -218,8 +235,8 @@ def like_score_text(kind: str, rec: Rec) -> tuple[str, str]:
 
 def chance_text(chance: float, kind: str = "anime") -> str:
     if kind == "book":
-        return f"{chance:.0%} chance you'd give it 4★ or more"
-    return f"{chance:.0%} chance you'd give it an 8 or more"
+        return f"Chance you'd love it (4★ or more): {chance:.0%}"
+    return f"Chance you'd love it (8 or more): {chance:.0%}"
 
 
 class PosterTile(QFrame):
@@ -272,8 +289,12 @@ class PosterTile(QFrame):
             self.medium.setProperty("accent", SWITCH_ACCENTS.get(visual_kind, "music"))
             layout.addWidget(self.medium, 0, Qt.AlignmentFlag.AlignLeft)
         # The score sits beside the title (2.4), not under a two-line gap.
-        number, caption = score_text(list_kind, rec)
-        self.score = label(number if visual_kind != "music_rediscover" else f"{number} plays")
+        number, _ = score_text(list_kind, rec)
+        if rec.facts.get("hide_match"):
+            number = ""  # scores turned off for this list under Tune
+        elif visual_kind == "music_rediscover":
+            number = f"{number} plays"
+        self.score = label(number)
         self.score.setProperty("role", "tile-score")
         self.score.setProperty("accent", visual_kind.split("_")[0])
         self.score.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop)
@@ -291,7 +312,7 @@ class PosterTile(QFrame):
         line.addWidget(self.title, 1)
         line.addWidget(self.score, 0, Qt.AlignmentFlag.AlignTop)
         layout.addLayout(line)
-        if list_kind == "everything":
+        if list_kind == "everything" and not rec.facts.get("hide_match"):
             layout.addWidget(
                 label(rec.facts.get("usual_comparison", ""), role="caption", wrap=True)
             )
@@ -358,27 +379,34 @@ class RecCard(Card):
         side = QVBoxLayout()
         side.setSpacing(4)
         number, caption = score_text(list_kind, rec)
+        hide = bool(rec.facts.get("hide_match"))  # scores turned off for this list under Tune
+        if hide:
+            number, caption = "", ""
         self.score = label(number)
-        self.score.setFont(theme.number_font(40))
+        self.score.setFont(theme.number_font(theme.NUMBER_PX))
         self.score.setStyleSheet(f"color: {accent};")
         side.addWidget(self.score, 0, Qt.AlignmentFlag.AlignLeft)
         if list_kind == "everything":
-            caption = medium_label(rec.kind) + " · " + caption
+            caption = medium_label(rec.kind) + (" · " + caption if caption else "")
         self.caption = label(caption, role="muted", wrap=True)
         side.addWidget(self.caption)
         chance = rec.facts.get("chance_4_plus" if visual_kind == "book" else "chance_8_plus")
+        if hide:
+            chance = None
         self.chance = label(
             chance_text(chance, visual_kind) if chance is not None else "", role="muted", wrap=True
         )
         side.addWidget(self.chance)
         if rec.badge:
-            side.addWidget(label(rec.badge, role="badge"), 0, Qt.AlignmentFlag.AlignLeft)
+            badge = label(rec.badge, role="badge")
+            badge.setProperty("accent", SWITCH_ACCENTS.get(visual_kind, "anime"))
+            side.addWidget(badge, 0, Qt.AlignmentFlag.AlignLeft)
         side.addStretch(1)
         top.addLayout(side, 1)
         self.body.addLayout(top)
 
         self.title = label(rec.title, wrap=True)
-        self.title.setFont(theme.title_font(22))
+        self.title.setFont(theme.title_font(theme.ITEM_TITLE_PX))
         self.body.addWidget(self.title)
         if rec.subtitle:
             self.body.addWidget(label(rec.subtitle, role="muted", wrap=True))
@@ -422,7 +450,8 @@ class RecCard(Card):
                 chips.addWidget(chip, i // 2, i % 2, Qt.AlignmentFlag.AlignLeft)
             chips.setColumnStretch(2, 1)
             self.body.addLayout(chips)
-        details = rec.facts.get("details", [])
+        # Left out when "Behind the score" is turned off for this list under Tune.
+        details = [] if rec.facts.get("hide_details") else rec.facts.get("details", [])
         if details:
             self.body.addSpacing(4)
             self.body.addWidget(section("Behind the score"))
@@ -468,6 +497,7 @@ class RecCard(Card):
         self.body.addStretch(1)
         # Only now do the labels have a parent. Showing a widget without one opens it
         # as its own window, which flashed up on screen for every card.
+        self.score.setVisible(bool(number))
         self.caption.setVisible(bool(caption))
         self.chance.setVisible(chance is not None)
 
@@ -522,7 +552,7 @@ class RecList(QWidget):
         self.back_button.clicked.connect(self.back.emit)
         bar.addWidget(self.back_button)
         self.like_title = label("", wrap=True)
-        self.like_title.setFont(theme.title_font(18))
+        self.like_title.setFont(theme.title_font(theme.ITEM_TITLE_SMALL_PX))
         bar.addWidget(self.like_title, 1)
         layout.addWidget(self.like_bar)
         self.like_bar.setVisible(False)
@@ -822,16 +852,14 @@ class OutsideCard(Card):
         words.setSpacing(4)
         words.addWidget(card_title("Outside your usual"))
         title = label(rec.title, wrap=True)
-        title.setFont(theme.title_font(18))
+        title.setFont(theme.title_font(theme.ITEM_TITLE_SMALL_PX))
         words.addWidget(title)
-        words.addWidget(
-            label(
-                f"{medium_label(rec.kind)} · {score_text('everything', rec)[0]} · "
-                + rec.facts.get("usual_comparison", ""),
-                role="muted",
-                wrap=True,
+        line = medium_label(rec.kind)
+        if not rec.facts.get("hide_match"):  # scores turned off for Across media under Tune
+            line += f" · {score_text('everything', rec)[0]} · " + rec.facts.get(
+                "usual_comparison", ""
             )
-        )
+        words.addWidget(label(line, role="muted", wrap=True))
         words.addWidget(label(rec.facts.get("surprise_reason", ""), wrap=True))
         actions = QHBoxLayout()
         self.open_button = QPushButton("Open pick")
@@ -949,14 +977,14 @@ class ListSwitch(Segmented):
         self._lines = []
         self.reflow(self.wrap_width)
 
-    def minimumSizeHint(self) -> QSize:
+    def minimumSizeHint(self) -> QSize:  # noqa: N802 (Qt naming)
         buttons = getattr(self, "buttons", {})
         return QSize(
             max((b.minimumWidth() for b in buttons.values()), default=0) + 2 * self.MARGIN,
             self.height(),
         )
 
-    def sizeHint(self) -> QSize:
+    def sizeHint(self) -> QSize:  # noqa: N802 (Qt naming)
         return QSize(
             min(
                 self.wrap_width,
@@ -1113,12 +1141,15 @@ class ForYouPage(LazyPage, QWidget):
         self.count = 0  # cards per list
         self.stored: dict[str, object] = {}  # the panel's list settings as saved
         self._tuned_kinds: set[str] = set()  # lists whose controls wait to be saved
+        # Every list whose controls moved on this profile: a read that began before their
+        # save was written would bring back the old ones, so these win over what is read.
+        self._moved: dict[str, tuning.Tuning] = {}
         self._like_generation = 0  # moves on with each More like this, so a late one is dropped
         self.like_worker: CallWorker | None = None
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(28, 24, 28, 24)
-        layout.setSpacing(12)
+        layout.setContentsMargins(*theme.PAGE_MARGINS)
+        layout.setSpacing(theme.PAGE_SPACING)
         top = QHBoxLayout()
         top.addWidget(page_title("For You"))
         top.addStretch()
@@ -1179,7 +1210,7 @@ class ForYouPage(LazyPage, QWidget):
         self._save_timer.setInterval(600)
         self._save_timer.timeout.connect(self._save_tuning)
 
-    def resizeEvent(self, event) -> None:
+    def resizeEvent(self, event) -> None:  # noqa: N802 (Qt naming)
         super().resizeEvent(event)
         self.switch.reflow(max(self.width() - 56, 1))
 
@@ -1198,6 +1229,8 @@ class ForYouPage(LazyPage, QWidget):
     # -- data ---------------------------------------------------------------
 
     def set_profile(self, profile_id: str | None) -> None:
+        self._save_tuning()  # under the profile they were moved on, before it changes
+        self._moved.clear()
         self.profile_id = profile_id
         self._like_generation += 1  # another profile's More like this never lands here
         for tab in self.lists.values():
@@ -1256,7 +1289,7 @@ class ForYouPage(LazyPage, QWidget):
 
     def _apply(self, data) -> None:
         # Controls moved since the read began are the newest word: they stay, and are saved.
-        pending = {k: self.tunings[k] for k in self._tuned_kinds if k in self.tunings}
+        pending = dict(self._moved)
         self._save_tuning()
         self.pools, self.count, self.stored = data.pools, data.count, data.stored
         self.tunings = {**data.tunings, **pending}
@@ -1334,6 +1367,7 @@ class ForYouPage(LazyPage, QWidget):
     def _tuned(self, kind: str, value: tuning.Tuning) -> None:
         """A control moved: reorder from the saved pool now, save a moment later."""
         self.tunings[kind] = value
+        self._moved[kind] = value
         self._tuned_kinds.add(kind)
         self._apply_timer.start()
         self._save_timer.start()
@@ -1547,7 +1581,7 @@ class ForYouPage(LazyPage, QWidget):
         if state.faded and state.error == "" and state.profile_id == self.profile_id:
             if isinstance(state.tab, RecList) and state.tab.like is not None:
                 state.tab.drop(state.item_key)  # a More like this result: gone from it too
-            self.reload()
+            self.refresh_in_front()  # read on a worker: eight reads held the window
 
     # -- refreshing ---------------------------------------------------------
 
@@ -1582,7 +1616,8 @@ class ForYouPage(LazyPage, QWidget):
         self.fetching = fetch
         self.worker = RecsWorker(self.profile_id, self.ctx.store, self.ctx.client_factory, kwargs)
         self.worker.message.connect(self._on_message)
-        self.worker.updated.connect(self.reload)
+        # Each saved list reads them again, off the UI thread (a refresh saves several).
+        self.worker.updated.connect(self.refresh_in_front)
         self.worker.done.connect(self._on_done)
         self.worker.start()
         self.refresh_started.emit()
@@ -1611,7 +1646,7 @@ class ForYouPage(LazyPage, QWidget):
                 (self.status.text() + " " if self.status.text() else "")
                 + "Whatever was fetched is kept; the next refresh continues."
             )
-        self.reload()
+        self.refresh_in_front()  # the lists are read off the UI thread, like each save
         self.refresh_finished.emit(counts)
 
 
@@ -1620,8 +1655,8 @@ def mixed_note(metrics: dict) -> str:
         return "Refresh recommendations to build cross-media picks."
     mode = settings.MIX_BALANCE.get(metrics.get("balance"), "Balanced")
     return (
-        "Picks share tags with titles you liked in other media. "
-        f"Each score uses that medium's own model. {mode} order."
+        "These picks have things in common with titles you liked in your other lists. "
+        f"Each score is guessed the same way as on that list. {mode} order."
     )
 
 

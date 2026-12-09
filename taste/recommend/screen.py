@@ -54,12 +54,17 @@ def is_anime(show: dict[str, Any]) -> bool:
     return show.get("original_language") == "ja" or "JP" in countries
 
 
-def _screen_facts(conn: sqlite3.Connection, kind: str = "movie") -> dict[int, dict[str, Any]]:
-    """Staged titles with genres and directors or creators in the model's slots."""
+def _screen_facts(
+    conn: sqlite3.Connection, kind: str = "movie", only: set[int] | None = None
+) -> dict[int, dict[str, Any]]:
+    """Staged titles with genres and directors or creators in the model's slots (`only`:
+    just these ids)."""
     facts = {}
     table = "stg_tmdb_movies" if kind == "movie" else "stg_tmdb_tv"
     people = "directors_json" if kind == "movie" else "creators_json"
     for row in conn.execute(f"SELECT * FROM {table}"):
+        if only is not None and row["tmdb_id"] not in only:
+            continue
         people_names = [d.get("name") for d in json.loads(row[people] or "[]")]
         facts[row["tmdb_id"]] = {
             **dict(row),

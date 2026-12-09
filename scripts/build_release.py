@@ -207,7 +207,7 @@ def main() -> None:
     if not args.skip_checks:
         run(sys.executable, "-m", "ruff", "check", ".")
         run(sys.executable, "-m", "ruff", "format", "--check", ".")
-        run(sys.executable, "-m", "pytest", "-q")
+        run(sys.executable, str(ROOT / "scripts" / "run_tests.py"))
     exe = build()
     smoke_test(exe, ver)
     if args.no_installer:

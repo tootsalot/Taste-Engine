@@ -1,7 +1,7 @@
 import pytest
 import requests
 
-from taste.http_client import ApiError, GaveUpError, HttpClient
+from taste.http_client import ApiError, GaveUpError, HttpClient, new_session
 from tests.conftest import FAKE_LASTFM_KEY, FakeResponse, FakeTransport, runs_without_requests
 
 
@@ -225,3 +225,27 @@ def test_two_threads_sharing_a_client_still_take_turns():
     for t in threads:
         t.join(5)
     assert len(gaps) == 7 and all(g == pytest.approx(0.3) for g in gaps)
+
+
+def test_a_redirect_to_another_site_drops_every_header_that_could_hold_a_key():
+    session = new_session()
+    try:
+        first = requests.Request(
+            "GET",
+            "https://api.example.test/v2/list",
+            headers={"X-MAL-CLIENT-ID": "fake-id", "Authorization": "Bearer x", "Accept": "*/*"},
+        ).prepare()
+        response = requests.Response()
+        response.request = first
+
+        elsewhere = first.copy()
+        elsewhere.prepare_url("https://other.example.test/v2/list", None)
+        session.rebuild_auth(elsewhere, response)
+        assert dict(elsewhere.headers).keys() <= {"Accept"}
+
+        same_site = first.copy()
+        same_site.prepare_url("https://api.example.test/v2/list?page=2", None)
+        session.rebuild_auth(same_site, response)
+        assert same_site.headers["X-MAL-CLIENT-ID"] == "fake-id"
+    finally:
+        session.close()

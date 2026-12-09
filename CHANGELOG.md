@@ -2,6 +2,72 @@
 
 Each release's notes on GitHub come from its section here.
 
+## [5.1.0]
+
+Syncs say plainly what went wrong, For You talks in plain words and has more switches, and the pages share one set of measurements. Also fixes from audits, and a few things got faster.
+
+Sync problems
+- A step that fails during a sync writes one line in the log: what failed, why, and what was skipped ("Problem: Last.fm sync failed. Why: Last.fm is having trouble on its side (error 16). Skipped: ..."). The reason comes from the service's status or error code, never its reply, and it says when to check a key or username in Settings
+- The side jobs that used to fail without a word (track lengths, artist pictures, bios, tags, Deezer photos, book and film details for suggestions) report the same way
+- Every sync's log ends with a summary: no problems, or one line per problem. Any problem turns the Dashboard's sync line red, even when the main sync finished. The command line prints the same lines
+
+Look
+- Every page has the same edges and the same gap under its title, so titles line up page to page. Dialogs and sheets share one padding and title size
+- One badge style everywhere, colored by medium. Each medium's buttons lighten the same way on hover, instead of turning white
+- Rev's Earlier and Later buttons are round, like the deck's arrows
+- Progress bars are lilac everywhere (coral means music only)
+
+Make it mine
+- Hot takes (Settings, Profile): a switch hides the card on the Anime, Books, and Films and TV pages, each side can list 1 to 10 titles, and titles I dropped on MyAnimeList or marked Did not finish on Hardcover can be left out
+- Each For You list has its own "Show scores and how well each pick fits" and "Show Behind the score" boxes under Tune. With scores off, that list's cards show no score, no chance I'd love it, and no match words, only the reasons. Reset leaves both as they are
+- For You explains its picks in much simpler words: "You loved A. This one is a lot like it.", "You'd probably give it this (7.7). People on MAL gave it 8.26.", "Chance you'd love it (8 or more): 68%". The same goes for the list notes, Across media, More like this, and wild cards. Saved lists pick up the new words on their next refresh
+
+Rating changes aren't watches
+- Changing a score on MyAnimeList no longer moves a completed show without a finish date into "recently finished", this month, or a recap. Its estimated finish is the edit where the app first saw it completed, and it stays there
+- Re-rating a film or show on TMDB keeps it counted on the day I first rated it, instead of moving it to the day of the new score
+
+Fixes from audits
+- A Hardcover sign-in that can't refresh, or a credential store that can't be read, during a suggestions refresh now counts as a problem in the sync's summary instead of passing quietly
+- A "couldn't find it" (HTTP 404) only says to check the username for MyAnimeList and Last.fm, the two that use one. A service's own error message is cut short in the log
+- A show MyAnimeList no longer has isn't asked for its summary again on every refresh
+- While For You refreshes, each saved list is read off the window's thread, so the window no longer stutters through a refresh or after Not interested
+- Switching profiles while a recap was being drawn no longer skips the new profile's recap check until the next sync
+- A poster that arrives empty draws its lettered tile instead of an error, and a score chart with a single narrow band draws
+- Connecting TMDB asks once with the approved request, since it only works once, so a lost answer can't turn into a confusing "not approved"
+- Sign-in tokens never show in a debug print or a traceback
+- A key saved in the plain key file before the credential store worked is removed from that file once the store has it, instead of staying on disk unread
+- A request that a service redirects to another site loses every header that could hold a key (like MyAnimeList's client ID), not only the sign-in header
+- A Deezer answer in an unexpected shape counts as no photo instead of an error
+- CSV exports also quote a cell that starts with spaces or a line break before =, +, - or @
+- Deleting everything at uninstall removes a folder link in the data folder without following it
+- Rotating backups can never delete the backup it just wrote
+- An export still running when the window closes no longer reports into a page that is gone
+- A recap that failed to draw for another profile no longer shows its error on the one I switched to, and a save folder that can't be made says so instead of doing nothing
+- A window settings file saved by Notepad (with a byte order mark) is read instead of being reset
+- A damaged Tune setting or a pick saved without tags falls back to the default instead of stopping For You, and Across media ranks the same way on every run
+- Running from source on Python 3.10 or 3.11 no longer fails at backups, restores or the uninstall cleanup (they asked for a folder-link check that only Python 3.12 has)
+- Two recommendation refreshes at once can no longer trip over each other's saved model fits
+- A pick's link only opens a plain https address on the service's own site (no user name or odd port), and a malformed one is ignored instead of raising an error
+- Music enrichment reads the stored pages for missing covers before it takes the database's write lock, so other work waits less
+- A book or title whose stored author or genre list isn't a list shows no names instead of an error
+- An empty anime list now points to Tune, where the minimum raters and anime types moved in 5.0.1, not Settings
+- An unexpected error in one source (an answer in a shape nobody planned for, say) now stops only that source, in a sync or a recommendations refresh. The others finish, and the summary names the one that failed. Before, it stopped every source
+- After Refresh recommendations, For You reads the new lists off the window's thread
+- An anime with a damaged list of other titles no longer stops search from loading
+- Settings counts the saved pictures in the background, so a full 1 GB picture cache on a slow drive no longer holds up opening its Advanced tab
+- A profile name that ends in a line break is refused, like any other name with characters that aren't allowed. A backup names the profile it restores as, and the old check let that one through
+- A restore that fails partway no longer leaves a copy of the backup behind in the profiles folder: the app now closes the database it was setting up before cleaning up
+
+Faster
+- The database keeps up to 32 MB of recently read pages in memory instead of 2 MB. Reports that read every play jump around the file, and on a made-up library with 140,000 plays a year's new artists went from 1.2 seconds to 0.24
+- For You opens faster (checking a list's saved accuracy reads only my rated titles, not every title the app knows), a year's recap reuses the music numbers it already read, and music enrichment holds the database's write lock about half as long while filling in old album covers
+
+Building it
+- The tests run in one process per CPU (`python scripts/run_tests.py`), about 3 minutes instead of 20 on my PC. A test that times an animation and fails while every process is busy gets one quiet retry, and the run names it
+- A release builds the installer while the tests run, instead of after them. It still publishes only when both pass
+- CI runs Ruff on its own first, which takes seconds, so a lint slip fails before the slower test jobs start. A newer push cancels the checks still running for the older one
+- The .env.example file is gone, since keys go in Settings. A .env file still works when running from source
+
 ## [5.0.1]
 
 Recommendations I can tune: a Tune panel on For You reorders and filters each list at once, from what's saved, and every list's model is now its own. Also fixes from an audit of 5.0.0: a profile deleted while the app is open, pictures and connections left open, and a few slow or fragile corners.

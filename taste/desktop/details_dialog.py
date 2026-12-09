@@ -397,12 +397,12 @@ class DetailsDialog(Sheet):
         self.strip = AccentStrip(accent_color)
         outer.addWidget(self.strip)
         body = QVBoxLayout()
-        body.setContentsMargins(28, 22, 28, 20)
+        body.setContentsMargins(*theme.DIALOG_MARGINS)
         body.setSpacing(12)
         outer.addLayout(body, 1)
 
         # Header: a title and a count line. Placeholders stand in until the rows arrive.
-        self.heading = heading("", 22)
+        self.heading = heading("", theme.DIALOG_TITLE_PX)
         self.heading.setWordWrap(True)
         self.heading.setContentsMargins(0, 0, CLOSE_ROOM - 16, 0)  # the x is up there
         self.heading.setVisible(False)
@@ -447,7 +447,7 @@ class DetailsDialog(Sheet):
         self.rows_grid.setSpacing(10)
         held.addWidget(self.rows_box)
         self.rows_box.setVisible(False)
-        self.empty = label("Nothing to list.", role="muted")
+        self.empty = label("Nothing to list", role="muted")
         held.addWidget(self.empty)
         self.empty.setVisible(False)
         self.more = label("", role="muted")

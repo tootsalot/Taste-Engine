@@ -7,19 +7,22 @@ import sqlite3
 import sys
 from pathlib import Path
 
-from taste import __version__, backup, db, profiles, reports, runner, themes
+from taste import __version__, backup, db, profiles, reports, runner, sync_report, themes
 from taste.config import load_env, reports_dir
 from taste.profiles import DEFAULT_PROFILE, ProfileError
 from taste.recommend import cross_lab, lab
 
 
 def cmd_sync(conn: sqlite3.Connection, profile_id: str, source: str, quick: bool = False) -> int:
+    report = sync_report.Report(print)
     try:
-        results = runner.sync_sources(conn, profile_id, source, quick=quick)
+        results = runner.sync_sources(conn, profile_id, source, quick=quick, out=report.out)
     except KeyboardInterrupt:
         # Every source has already stopped at its next message and closed its connection.
         print("Sync stopped. What was saved is kept, and the next sync resumes.", file=sys.stderr)
         return 130
+    for line in report.summary():
+        print(line)
     return 0 if all(results.values()) else 1
 
 
@@ -126,7 +129,7 @@ def _inspect(args: argparse.Namespace, command, failure: str) -> int:
     """Run a read-only command on an existing database only, without schema setup or
     legacy migration."""
     try:
-        path = args.db if args.db else profiles.db_path(args.profile)
+        path = args.db or profiles.db_path(args.profile)
         if not path.is_file():
             print("The requested profile database does not exist.", file=sys.stderr)
             return 2

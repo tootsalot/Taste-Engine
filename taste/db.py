@@ -20,6 +20,8 @@ ANALYSIS_LIMIT = 1000
 # each on its own connection, and a long write from one (the Last.fm backfill) has to be
 # waited out by the others instead of failing them.
 SYNC_BUSY_TIMEOUT_MS = 300_000
+# Most each connection's page cache may hold, in KiB (see connect).
+CACHE_KIB = 32_768
 
 
 def connect(
@@ -59,15 +61,29 @@ def connect(
             if path.is_file():
                 raise
             raise FileNotFoundError(f"The database {path.name} is gone.") from exc
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    # Wait instead of failing when another connection holds the write lock, and use
-    # WAL so the app can read while a sync thread writes.
-    conn.execute(f"PRAGMA busy_timeout = {int(busy_timeout_ms)}")
-    if str(path) != ":memory:":
-        conn.execute("PRAGMA journal_mode = WAL")
-    if setup and not is_set_up(conn):
-        apply_schema(conn)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        # Wait instead of failing when another connection holds the write lock, and use
+        # WAL so the app can read while a sync thread writes.
+        conn.execute(f"PRAGMA busy_timeout = {int(busy_timeout_ms)}")
+        if str(path) != ":memory:":
+            conn.execute("PRAGMA journal_mode = WAL")
+        # SQLite's default page cache is 2 MB. The reports read every play through an index
+        # in item or artist order, which jumps around the file, and with 2 MB most of those
+        # jumps read their page from the operating system again: a year's new artists took
+        # 1.2 s over 140,000 plays, and 0.24 s with room for 32 MB (2026-12-09). The cache
+        # only grows as pages are read.
+        conn.execute(f"PRAGMA cache_size = -{CACHE_KIB}")
+        if setup and not is_set_up(conn):
+            apply_schema(conn)
+    except BaseException:
+        # Closed here, not left to the garbage collector: the traceback keeps this frame,
+        # and with it the open file, alive. On Windows an open file can't be deleted, so a
+        # restore whose setup failed left its whole staging copy behind in the profiles
+        # folder, and a profile whose setup hit a lock couldn't be deleted meanwhile.
+        conn.close()
+        raise
     return conn
 
 
@@ -378,7 +394,7 @@ def unix_to_utc(seconds: int) -> str:
 
 def iso_to_utc(value: str) -> str:
     """Convert an ISO 8601 timestamp with an offset (as MAL sends) to our UTC text format."""
-    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    parsed = datetime.fromisoformat(value)
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     return parsed.astimezone(timezone.utc).strftime(TIMESTAMP_FORMAT)

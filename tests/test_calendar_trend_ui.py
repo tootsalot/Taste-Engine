@@ -126,7 +126,7 @@ def test_every_month_is_named_over_its_first_week_without_overlap(cal):
     ]  # fmt: skip
     for (a, _), (b, _) in zip(labels, labels[1:], strict=False):
         assert a.right() <= b.left()
-    mar = dict((t, r) for r, t in labels)["Mar"]
+    mar = {t: r for r, t in labels}["Mar"]
     first = cal.cell_rect("2026-03-01")
     assert abs(mar.left() - first.left()) < 1
 
@@ -197,7 +197,7 @@ LINES = [
             overview.TrendPoint("2024", 7.5, 12),
             overview.TrendPoint("2026", 8.0, 6),
         ],
-    ),  # fmt: skip
+    ),
     overview.TrendLine(
         "books",
         "Books",

@@ -109,7 +109,7 @@ def test_suggestions_never_name_a_hidden_show(conn, make_client):
     for rec in recs.values():
         text = " ".join(rec.reasons + rec.facts.get("details", []))
         assert "Example Drama A" not in text, rec.title
-    assert recs["201"].reasons[0].startswith("Because you really liked Example Action F")
+    assert recs["201"].reasons[0].startswith("You really liked Example Action F")
 
 
 def genre_world(conn, make_client):

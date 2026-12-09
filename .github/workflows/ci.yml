@@ -3,24 +3,52 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore: ["**.md", "docs/**"]  # nothing a test or Ruff reads
   pull_request:
+    paths-ignore: ["**.md", "docs/**"]
   workflow_call:
 
 permissions:
   contents: read
 
+# A newer push to the same branch makes the run still going for the older one pointless.
+# A release calls this workflow under its own name ("Release"), so a release's checks are
+# never cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.workflow == 'CI' }}
+
 jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      # Only Ruff, at the version requirements.txt pins: a few seconds, where the full
+      # install (PySide6) takes a minute or more, so a lint or format slip fails first.
+      - name: Install Ruff
+        run: python -m pip install "$(grep -E '^ruff==' requirements.txt)"
+      - name: Ruff check
+        run: python -m ruff check --output-format=github .
+      - name: Ruff format
+        run: python -m ruff format --check .
+
   test:
-    name: Lint and test (${{ matrix.os }})
+    name: Test (${{ matrix.os }})
+    needs: lint
     strategy:
-      fail-fast: false
+      fail-fast: false  # a Windows-only failure and a Linux-only one are both worth seeing
       matrix:
         os: [ubuntu-24.04, windows-latest]
     runs-on: ${{ matrix.os }}
-    # Windows takes about 42 minutes and Ubuntu about 16. A hung test ends itself after
-    # 10 minutes (tests/conftest.py); this catches anything that gets past that. GitHub's
-    # default is six hours.
-    timeout-minutes: 75
+    # The tests run in one process per CPU (scripts/run_tests.py). A hung test ends itself
+    # after 10 minutes (tests/conftest.py); this catches anything that gets past that.
+    # GitHub's default is six hours.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -32,9 +60,5 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libegl1 libxkbcommon0 libfontconfig1 libdbus-1-3
       - name: Install dependencies
         run: python -m pip install -r requirements.txt
-      - name: Lint
-        run: |
-          python -m ruff check .
-          python -m ruff format --check .
       - name: Test
-        run: python -m pytest -q
+        run: python scripts/run_tests.py

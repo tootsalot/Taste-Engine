@@ -95,26 +95,7 @@ def load_data(conn: sqlite3.Connection, medium: str) -> tuple[Rows, Facts, Conte
     Without dates, the epoch is a fixed reference and no rating gets extra weight.
     Books retain the existing doubled-star scale. TMDB uses the profile's prior.
     """
-    if medium == "anime":
-        rows, facts = _scored(conn), _anime_facts(conn)
-        crowd = {
-            key: f["community_mean"] for key, f in facts.items() if f["community_mean"] is not None
-        }
-    elif medium == "book":
-        rows, facts = _book_scored(conn), _book_facts(conn)
-        crowd = {key: f["rating"] * 2 for key, f in facts.items() if f["rating"] is not None}
-    elif medium in ("film", "tv"):
-        kind = "movie" if medium == "film" else "tv"
-        typical = _typical_tmdb_average(conn, kind)
-        prior = settings.get(conn, "film_prior_votes")
-        rows, facts = _screen_scored(conn, typical, prior, kind), _screen_facts(conn, kind)
-        crowd = {
-            key: shrunk(f["vote_average"], f["vote_count"], typical, prior)
-            for key, f in facts.items()
-            if f["vote_average"] is not None
-        }
-    else:
-        raise ValueError("Unknown rating medium.")
+    rows, facts, crowd = _rows_and_facts(conn, medium)
     dates = []
     for stamp in experiments._dates(conn, medium).values():
         try:
@@ -122,6 +103,49 @@ def load_data(conn: sqlite3.Connection, medium: str) -> tuple[Rows, Facts, Conte
         except (ValueError, TypeError):
             continue
     return rows, facts, Context(conn, medium, crowd, max(dates, default=date(1970, 1, 1)))
+
+
+def load_rated(conn: sqlite3.Connection, medium: str) -> tuple[Rows, Facts]:
+    """load_data's rows, with the facts of only the titles they rate: all that checking a
+    saved accuracy reads (selection.saved_calibration). For You read every staged
+    title's facts for it, twice the time of everything else it reads (2026-12-09)."""
+    rows, facts, _ = _rows_and_facts(conn, medium, rated_only=True)
+    return rows, facts
+
+
+def _rows_and_facts(
+    conn: sqlite3.Connection, medium: str, rated_only: bool = False
+) -> tuple[Rows, Facts, dict[int, float]]:
+    """The rated rows, the facts (of the rated titles alone with `rated_only`), and each
+    title's crowd score from those facts."""
+
+    def only(rows: Rows) -> set[int] | None:
+        return {key for key, _, _ in rows} if rated_only else None
+
+    if medium == "anime":
+        rows = _scored(conn)
+        facts = _anime_facts(conn, only(rows))
+        crowd = {
+            key: f["community_mean"] for key, f in facts.items() if f["community_mean"] is not None
+        }
+    elif medium == "book":
+        rows = _book_scored(conn)
+        facts = _book_facts(conn, only(rows))
+        crowd = {key: f["rating"] * 2 for key, f in facts.items() if f["rating"] is not None}
+    elif medium in ("film", "tv"):
+        kind = "movie" if medium == "film" else "tv"
+        typical = _typical_tmdb_average(conn, kind)
+        prior = settings.get(conn, "film_prior_votes")
+        rows = _screen_scored(conn, typical, prior, kind)
+        facts = _screen_facts(conn, kind, only(rows))
+        crowd = {
+            key: shrunk(f["vote_average"], f["vote_count"], typical, prior)
+            for key, f in facts.items()
+            if f["vote_average"] is not None
+        }
+    else:
+        raise ValueError("Unknown rating medium.")
+    return rows, facts, crowd
 
 
 def holdout_predictions(

@@ -4,6 +4,7 @@ list settings moved from Settings (made-up library)."""
 from PySide6.QtCore import Qt
 
 from taste import settings
+from taste.desktop import for_you
 from taste.recommend import tuning
 from tests import test_for_you
 from tests.test_for_you import refreshed, synced, tiles
@@ -117,3 +118,79 @@ def test_settings_points_to_the_panel(window, qtbot):
     qtbot.mouseClick(window.settings.moved_button, Qt.MouseButton.LeftButton)
     assert window.for_you.tune_button.isChecked()
     assert window.for_you.panel.isVisibleTo(window.for_you)
+
+
+def test_scores_can_be_hidden_on_one_list_and_reset_keeps_that(window, qtbot):
+    synced(window, qtbot)
+    refreshed(window, qtbot)
+    page = window.for_you
+    window.show_page("For You")
+    page.show_tuning(True)
+    assert page.panel.show_match.isChecked()
+    assert all(tile.score.text() for tile in tiles(window, "anime"))
+    page.panel.show_match.setChecked(False)
+    qtbot.waitUntil(lambda: not tiles(window, "anime")[0].score.text(), timeout=3000)
+    assert not any(tile.score.text() for tile in tiles(window, "anime"))
+    card = test_for_you.detail(window, "anime")
+    assert card.score.isHidden() and card.caption.isHidden() and card.chance.isHidden()
+    assert test_for_you.texts(card, "reason")  # the reasons stay
+    qtbot.waitUntil(lambda: saved_tuning(window, "anime").show_match is False, timeout=5000)
+    assert not page.panel.reset_button.isEnabled()  # hiding scores isn't tuning the list
+    page.panel.reset()
+    assert not page.panel.show_match.isChecked()
+    # Only this list: Discover music keeps its match numbers.
+    assert all(tile.score.text() for tile in tiles(window, "music_discover"))
+    page.switch.set_value("music_rediscover")
+    page._switch_to("music_rediscover")
+    assert not page.panel.show_match.isVisibleTo(page.panel)  # its number is plays
+    assert not page.panel.show_details.isVisibleTo(page.panel)
+
+
+def test_behind_the_score_can_be_hidden_on_one_list(window, qtbot):
+    synced(window, qtbot)
+    refreshed(window, qtbot)
+    page = window.for_you
+    window.show_page("For You")
+    page.show_tuning(True)
+    card = test_for_you.detail(window, "anime")
+    assert "Behind the score" in test_for_you.texts(card, "section") and card.toolTip()
+    page.panel.show_details.setChecked(False)
+    qtbot.waitUntil(lambda: saved_tuning(window, "anime").show_details is False, timeout=5000)
+    page.reload()  # read back from what was saved
+    card = test_for_you.detail(window, "anime")
+    assert card.rec.facts.get("hide_details")
+    assert test_for_you.texts(card, "caption") == [] and card.toolTip() == ""
+    assert "Behind the score" not in test_for_you.texts(card, "section")
+    assert card.score.text()  # the score itself stays
+
+
+def test_a_read_from_before_a_save_never_brings_old_controls_back(window, qtbot):
+    synced(window, qtbot)
+    refreshed(window, qtbot)
+    page = window.for_you
+    window.show_page("For You")
+    page.show_tuning(True)
+    conn = window.ctx.connect(window.current_profile())
+    try:
+        stale = for_you.read_lists(conn)  # a read that began before the change
+    finally:
+        conn.close()
+    page.panel.show_details.setChecked(False)
+    qtbot.waitUntil(lambda: saved_tuning(window, "anime").show_details is False, timeout=5000)
+    page._apply(stale)  # ...and answered after it was saved
+    assert page.tunings["anime"].show_details is False
+    assert test_for_you.detail(window, "anime").rec.facts.get("hide_details")
+
+
+def test_switching_profile_saves_controls_on_the_profile_they_were_moved_on(window, qtbot):
+    synced(window, qtbot)
+    refreshed(window, qtbot)
+    page = window.for_you
+    profile = window.current_profile()
+    window.show_page("For You")
+    page.show_tuning(True)
+    page.panel.show_match.setChecked(False)  # saved a moment later, unless the profile changes
+    page.set_profile(None)
+    qtbot.waitUntil(lambda: saved_tuning(window, "anime").show_match is False, timeout=5000)
+    assert page._moved == {}
+    page.set_profile(profile)

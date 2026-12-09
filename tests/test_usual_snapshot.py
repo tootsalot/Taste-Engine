@@ -18,6 +18,9 @@ own shrinkage; the music_discover hashes because Discover music has its own mode
 experiment check counts dropped, unscored anime with Not interested, and the anime,
 film, tv, and book hashes because the checks name each switch's setting. The theme
 detail lost its "Experimental" label in 5.1; the capture puts it back so the hashes hold.
+Later in 5.1 the reasons and a few detail lines were reworded in simpler words: every
+hash but music_rediscover's changed, and a before and after capture differed in nothing
+but the reasons, surprise_reason, usual_comparison, and details.
 """
 
 import hashlib

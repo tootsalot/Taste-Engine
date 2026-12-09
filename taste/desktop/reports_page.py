@@ -64,8 +64,9 @@ class SectionContent:
 
 def empty_or(grid: QGridLayout, text: str) -> SectionContent:
     card = Card()
-    card.body.setContentsMargins(40, 36, 40, 36)
-    card.body.addWidget(heading("Nothing here yet", 24))
+    across, down = theme.EMPTY_PADDING
+    card.body.setContentsMargins(across, down, across, down)
+    card.body.addWidget(heading("Nothing here yet", theme.EMPTY_TITLE_PX))
     card.body.addWidget(label(text, role="muted", wrap=True))
     card.body.addStretch()
     grid.addWidget(card, 0, 0, grid.rowCount(), max(grid.columnCount(), 1))
@@ -94,7 +95,7 @@ EMPTY_SECTION = {
 }
 
 
-def section_page(layout_parent: QWidget) -> tuple[QScrollArea, QGridLayout]:
+def section_page() -> tuple[QScrollArea, QGridLayout]:
     """A scrolling page whose rows share the window's height."""
     scroll = QScrollArea()
     scroll.setWidgetResizable(True)
@@ -144,8 +145,8 @@ class ReportsPage(LazyPage, QWidget):
         self.checks_stale: set[str] = set()  # For You checks to redraw when next opened
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(28, 20, 28, 20)
-        layout.setSpacing(12)
+        layout.setContentsMargins(*theme.PAGE_MARGINS)
+        layout.setSpacing(theme.PAGE_SPACING)
         top = QHBoxLayout()
         self.title = page_title("Anime")
         top.addWidget(self.title)
@@ -192,7 +193,7 @@ class ReportsPage(LazyPage, QWidget):
         people I keep coming back to), each its own view."""
         if key in self.built:
             return self.pages.found[key]
-        scroll, grid = section_page(self)
+        scroll, grid = section_page()
         # Marked built first, so anything this build touches finds the view, not a rebuild.
         self.built.add(key)
         self.pages.found[key] = scroll
@@ -514,6 +515,16 @@ class ReportsPage(LazyPage, QWidget):
             lambda written: f"Saved {len(written)} CSV files to {out}",
         )
 
+    def _export_done(self, result, error: str) -> None:
+        worker = self.sender()
+        self.export_button.setEnabled(True)
+        if error or worker is None:
+            self._say(f"Couldn't export ({error or 'stopped'}).")
+            self.exported.emit(None)
+            return
+        self._say(worker.saved_text(result))
+        self.exported.emit(worker.target)
+
     def _export(self, write, target: Path, saved) -> CallWorker:
         """Run `write(conn)` on a worker thread: a big history took seconds, the window
         frozen meanwhile. One export at a time."""
@@ -528,18 +539,10 @@ class ReportsPage(LazyPage, QWidget):
             finally:
                 conn.close()
 
-        def done(result, error: str) -> None:
-            self.export_button.setEnabled(True)
-            if error:
-                self._say(f"Couldn't export ({error}).")
-                self.exported.emit(None)
-                return
-            self._say(saved(result))
-            self.exported.emit(target)
-
         worker = CallWorker(call)
         worker.profile_id = self.profile_id  # deleting the profile waits for the export
-        worker.done.connect(done)
+        worker.saved_text, worker.target = saved, target
+        worker.done.connect(self._export_done)  # a bound method: Qt drops it with the page
         self.ctx.track(worker)
         self.export_button.setEnabled(False)
         self._say("Exporting…")

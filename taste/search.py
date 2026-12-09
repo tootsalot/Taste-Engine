@@ -199,6 +199,8 @@ def _anime(conn: sqlite3.Connection) -> list[_Entry]:
             others = json.loads(synonyms) if synonyms else []
         except ValueError:
             others = []
+        if not isinstance(others, list):
+            others = []
         line = _joined(
             f"You {score}" if score else ANIME_STATUS.get(status, str(status).replace("_", " ")),
             f"MAL {mean:.1f}" if mean else None,
@@ -253,10 +255,11 @@ def _books(conn: sqlite3.Connection) -> list[_Entry]:
         "JOIN stg_hardcover_books b ON b.book_id = ub.book_id WHERE ub.removed_at IS NULL",
     ):
         try:
-            authors = [a.get("name") for a in json.loads(authors_json or "[]")]
+            parsed = json.loads(authors_json or "[]")
         except ValueError:
-            authors = []
-        authors = [a for a in authors if a]
+            parsed = []
+        listed = parsed if isinstance(parsed, list) else []
+        authors = [a.get("name") for a in listed if isinstance(a, dict) and a.get("name")]
         line = _joined(
             ", ".join(authors[:2]),
             f"You {mine:g}★" if mine else BOOK_STATUS.get(status, ""),

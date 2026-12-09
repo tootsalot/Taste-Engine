@@ -2,10 +2,24 @@
 
 [tool.ruff]
 line-length = 100
-target-version = "py310"
+target-version = "py310"  # the oldest Python the README says runs from source
 
 [tool.ruff.lint]
-select = ["E", "F", "W", "I", "B", "UP", "SIM"]
+select = [
+    "E", "F", "W", "I", "B", "UP", "SIM",
+    "C4", "FURB", "PIE", "PT",
+    "N",  # Qt's camelCase overrides carry `# noqa: N802`, which RUF100 keeps honest
+    "RUF028",  # a `# fmt: skip` where the formatter ignores it
+    "RUF100",  # a `# noqa` that no longer suppresses anything
+]
+ignore = [
+    "UP017",  # datetime.UTC is the same object as timezone.utc; not worth 100 changed lines
+    "N818",  # exception names are part of the modules' interfaces
+    "PT006", "PT007",  # parametrize names and values are written either way here
+    "PT011",  # pytest.raises(ValueError) without match= is fine where only the type matters
+    "PT012", "PT017",  # tests that raise inside a `with` or read the exception on purpose
+    "PT018",  # `assert a and b` reads fine and pytest shows both sides
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -46,7 +46,6 @@ CROSS_SHIFT = 0.5  # Across media orders by cross support; a point of shift coun
 WILD_MIN_CHANCE = 0.3  # a wild card still has this chance of an 8 or more, when known
 SHIFT_WORTH_A_WORD = 0.25  # a control that moved a pick this much is named on its card
 
-LENGTH_WORDS = {"anime": "episodes", "film": "minutes", "tv": "episodes", "book": "pages"}
 SAVED_WORDS = {
     "anime": "Plan to Watch",
     "film": "watchlist",
@@ -70,6 +69,11 @@ class Tuning:
     sequels: bool = True  # anime only: sequels and other seasons
     saved: bool = True  # Plan to Watch, watchlist, Want to Read
     order: str = "balanced"  # Across media: balanced, best (first), or rotation
+    # Show each card's score and how well it fits, and its "Behind the score" numbers.
+    # Display choices, not controls: Reset keeps them, and they don't make a list count as
+    # tuned.
+    show_match: bool = True
+    show_details: bool = True
 
 
 RANGES = {"taste": (0.0, 2.0), "discovery": (-1.0, 1.0), "era": (-1.0, 1.0)}
@@ -105,7 +109,7 @@ def _clean(kind: str, raw: Any) -> Tuning:
                 values[f.name] = min(max(value, 0), 100_000)
         elif isinstance(default, str):
             allowed = ORDERS if f.name == "order" else WILD_CHOICES
-            if value in allowed:
+            if isinstance(value, str) and value in allowed:  # a damaged list isn't hashable
                 values[f.name] = value
         elif isinstance(default, list) and isinstance(value, list):
             values[f.name] = sorted({v.strip() for v in value if isinstance(v, str) and v.strip()})[
@@ -133,10 +137,6 @@ def load(conn: sqlite3.Connection, kind: str) -> Tuning:
     return _clean(kind, raw)
 
 
-def load_all(conn: sqlite3.Connection) -> dict[str, Tuning]:
-    return {kind: load(conn, kind) for kind in TUNED_LISTS}
-
-
 def save(conn: sqlite3.Connection, kind: str, tuning: Tuning) -> None:
     """Store one list's controls (a reset stores the defaults)."""
     if kind not in TUNED_LISTS:
@@ -151,7 +151,9 @@ def save(conn: sqlite3.Connection, kind: str, tuning: Tuning) -> None:
 
 
 def is_default(kind: str, tuning: Tuning) -> bool:
-    return asdict(_clean(kind, asdict(tuning))) == asdict(defaults(kind))
+    """The sliders and filters are where they start (what the cards show doesn't count)."""
+    cleaned = replace(_clean(kind, asdict(tuning)), show_match=True, show_details=True)
+    return asdict(cleaned) == asdict(defaults(kind))
 
 
 # -- reordering --------------------------------------------------------------
@@ -176,7 +178,7 @@ def _z(values: dict[str, float]) -> dict[str, float]:
 def _matches(rec: Rec, names: list[str]) -> list[str]:
     """The listed genres or tags this pick has, compared without case."""
     wanted = {n.casefold(): n for n in names}
-    have = {g.casefold() for g in rec.facts.get("tune", {}).get("genres", [])}
+    have = {g.casefold() for g in (rec.facts.get("tune") or {}).get("genres") or []}
     return [wanted[n] for n in wanted if n in have]
 
 
@@ -222,9 +224,11 @@ def _rank(kind: str, recs: list[Rec], tuning: Tuning) -> list[Ranked]:
     ranked = []
     for rec in recs:
         medium = rec.kind if kind == "everything" else kind
-        tune = rec.facts.get("tune", {})
+        tune = rec.facts.get("tune") or {}
         # Discover music has no ratings: its model's match, scaled up, stands in.
-        predicted = tune["value"] if "value" in tune else (_ten(medium, rec.score) or 0.0)
+        predicted = tune.get("value")
+        if predicted is None:
+            predicted = _ten(medium, rec.score) or 0.0
         crowd = tune.get("crowd")
         support = SUPPORT_WEIGHT.get(medium, 0.15) * math.log1p(max(rec.support or 0.0, 0.0))
         shifts = {}
@@ -252,10 +256,10 @@ def _why(kind: str, ranked: Ranked, tuning: Tuning) -> list[str]:
         if tuning.taste > 1:
             words.append("your own taste counts extra")
         else:
-            words.append("the crowd's score counts extra")
+            words.append("what other people think counts extra")
     if abs(shifts.get("discovery", 0)) >= SHIFT_WORTH_A_WORD:
         lesser = (shifts["discovery"] > 0) == (tuning.discovery > 0)
-        words.append("you asked for lesser-known picks" if lesser else "it's well known")
+        words.append("you asked for lesser-known picks" if lesser else "lots of people know it")
     if abs(shifts.get("era", 0)) >= SHIFT_WORTH_A_WORD:
         newer = (shifts["era"] > 0) == (tuning.era > 0)
         words.append("you asked for newer titles" if newer else "you asked for older titles")
@@ -280,7 +284,7 @@ def _with_wild_cards(ranked: list[Ranked], count: int, every: int) -> list[Ranke
     pool, never from the cards already shown."""
     if not every or count < every:
         return ranked[:count]
-    regular = [r for r in ranked]
+    regular = list(ranked)
     shown: list[Ranked] = []
     used: set[str] = set()
     wild_pool = [r for r in ranked[count:] if _wild_ok(r.rec)]
@@ -301,10 +305,7 @@ def _with_wild_cards(ranked: list[Ranked], count: int, every: int) -> list[Ranke
 
 
 def _as_wild(rec: Rec) -> Rec:
-    reason = (
-        "Wild card: outside the genres you usually lean toward, picked because your "
-        "model still thinks it could land."
-    )
+    reason = "Wild card: not your usual kind of thing, but you might still like it."
     return replace(
         rec,
         badge=rec.badge or "Wild card",
@@ -321,7 +322,7 @@ def apply(kind: str, pool: list[Rec], tuning: Tuning | None, count: int) -> list
     if kind == "music_rediscover":
         return _boosted_first(kept, tuning)[:count]  # most played first, as built
     if kind == "everything":
-        return _arrange_everything(kept, tuning, count)
+        return _hide_match(_arrange_everything(kept, tuning, count), tuning)
     ranked = _rank(kind, kept, tuning)
     shown = _with_wild_cards(ranked, count, WILD_CHOICES[tuning.wild])
     result = []
@@ -333,7 +334,20 @@ def apply(kind: str, pool: list[Rec], tuning: Tuning | None, count: int) -> list
         if kind == "music_discover" and "match_label" in rec.facts:
             rec = replace(rec, facts={**rec.facts, "match_label": _third(rank, len(shown))})
         result.append(rec)
-    return result
+    return _hide_match(result, tuning)
+
+
+def _hide_match(recs: list[Rec], tuning: Tuning) -> list[Rec]:
+    """Marks for what a list's cards leave out: with scores off, the score, how likely I'd
+    love it, and the match words; with details off, "Behind the score"."""
+    marks = {}
+    if not tuning.show_match:
+        marks["hide_match"] = True
+    if not tuning.show_details:
+        marks["hide_details"] = True
+    if not marks:
+        return recs
+    return [replace(rec, facts={**rec.facts, **marks}) for rec in recs]
 
 
 def _third(rank: int, total: int) -> str:
@@ -356,7 +370,7 @@ def genre_choices(pool: list[Rec]) -> list[tuple[str, int]]:
     for the panel's boost and block lists."""
     counts: dict[str, int] = {}
     for rec in pool:
-        for g in rec.facts.get("tune", {}).get("genres", []):
+        for g in (rec.facts.get("tune") or {}).get("genres") or []:
             counts[g] = counts.get(g, 0) + 1
     return sorted(counts.items(), key=lambda kv: (-kv[1], kv[0].casefold()))
 

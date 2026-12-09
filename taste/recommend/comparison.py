@@ -66,7 +66,7 @@ def saved_accuracy(conn: sqlite3.Connection, medium: str, model: str) -> dict | 
     if model not in settings.REC_MODELS:
         return None
     try:
-        rows, facts, _ = lab.load_data(conn, medium)
+        rows, facts = lab.load_rated(conn, medium)
         if len(rows) < MIN_RESIDUALS:
             return selection.summary(rows, [], [])
         saved = selection.saved_calibration(conn, medium, model, rows, facts)
@@ -137,10 +137,11 @@ def accuracy_text(kind: str, block: dict) -> str:
     if block.get("count", 0) < MIN_RESIDUALS or within is None or top is None:
         return "Not enough ratings to check yet"
     scale = "half a star" if kind == "book" else "1 point"
-    extra = " (half a star for books)" if kind == "all" else ""
+    extra = ", half a star for books" if kind == "all" else ""
     return (
-        f"Guessed within {scale} of your score{extra} {round(100 * within)}% of the time. "
-        f"Of the titles you rated highest, it ranked {round(10 * top)} in 10 near the top."
+        f"It guesses your score almost right (within {scale}{extra}) "
+        f"{round(100 * within)} times out of 100. Your favorites show up near the top "
+        f"{round(10 * top)} times out of 10."
     )
 
 

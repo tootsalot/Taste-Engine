@@ -239,8 +239,8 @@ class RecapPage(LazyPage, QWidget):
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(28, 20, 28, 20)
-        layout.setSpacing(12)
+        layout.setContentsMargins(*theme.PAGE_MARGINS)
+        layout.setSpacing(theme.PAGE_SPACING)
         top = QHBoxLayout()
         top.setSpacing(10)
         top.addWidget(page_title(TITLE))
@@ -249,12 +249,14 @@ class RecapPage(LazyPage, QWidget):
         self.kind_switch.changed.connect(self.set_kind)
         top.addWidget(self.kind_switch)
         self.back = QPushButton("‹")
+        self.back.setProperty("role", "period-arrow")
         self.back.setToolTip("Earlier")
         self.back.clicked.connect(lambda: self.show_period(self.period.previous()))
         top.addWidget(self.back)
         self.period_label = heading("", 20)
         top.addWidget(self.period_label)
         self.forward = QPushButton("›")
+        self.forward.setProperty("role", "period-arrow")
         self.forward.setToolTip("Later")
         self.forward.clicked.connect(lambda: self.show_period(self.period.next()))
         top.addWidget(self.forward)
@@ -470,7 +472,7 @@ class RecapPage(LazyPage, QWidget):
         if self.sender() is self.worker and self.pending is None:
             self.waiting = False
             self._refresh_buttons()
-        self.status.setText(text)
+            self.status.setText(text)  # an older drawing (another profile's) says nothing
 
     def _worker_finished(self) -> None:
         worker = self.sender()
@@ -594,7 +596,11 @@ class RecapPage(LazyPage, QWidget):
         if target is None or not target.is_dir():
             target = self.change_folder(folder)
         if target is not None:
-            target.mkdir(parents=True, exist_ok=True)
+            try:
+                target.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:  # read-only, or a drive that went away
+                self.status.setText(f"Couldn't use {target} ({type(exc).__name__}).")
+                return None
         return target
 
     @property

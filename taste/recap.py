@@ -372,11 +372,16 @@ def _shows_sentence(now: int, before: int, previous: str) -> str | None:
     return f"{gap} {word} {shows} finished than {previous} ({now} against {before})."
 
 
-def _year(conn: sqlite3.Connection, period: Period) -> YearView | None:
+def _year(conn: sqlite3.Connection, period: Period, music: Music | None) -> YearView | None:
     if period.kind != "year":
         return None
     months = period.months()
-    plays = [activity.play_count(conn, m.start, m.end) for m in months]
+    # The music card already read the year's plays by day and its top artists: thirteen
+    # more queries over the year's plays read them again (2026-12-09).
+    by_month = Counter()
+    for day, count in music.days if music else []:
+        by_month[day[:7]] += count
+    plays = [by_month[m.key] for m in months]
     finished = activity.finished_shows(conn, period.start, period.end)
     shows = [sum(1 for f in finished if f.day[:7] == m.key) for m in months]
     read = activity.books_read(conn, period.start, period.end)
@@ -392,7 +397,7 @@ def _year(conn: sqlite3.Connection, period: Period) -> YearView | None:
         shows_by_month=shows,
         books_by_month=[sum(1 for b in read if b.day[:7] == m.key) for m in months],
         films_by_month=[sum(1 for f in films if f.day[:7] == m.key) for m in months],
-        top_artists=activity.top_artists(conn, period.start, period.end, TOP_SHOWN),
+        top_artists=music.top_artists if music else [],
         top_shows=[_show(f) for f in scored[:TOP_SHOWN]],
         busiest_month=(activity.MONTH_NAMES[busiest], plays[busiest])
         if busiest is not None
@@ -442,7 +447,7 @@ def build(conn: sqlite3.Connection, period: Period, now: datetime | None = None)
     cover += counted(films.rated if films else 0, "film rated", "films rated")
     cover += counted(anime.episodes if anime else 0, "episode", "episodes")
     cover = cover or [("0", "plays")]  # a quiet month still says so
-    year = _year(conn, period)
+    year = _year(conn, period, music)
     cards = ["cover"]
     if music:
         cards += ["music", "clock"]

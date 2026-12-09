@@ -174,9 +174,11 @@ class AnimeView(SpanLoading, QWidget):
             if self.span != "all" and self.span not in years:
                 self.span = "all"
             stats = animestats.load(conn, self.span)
+            hot_shown = settings.get(conn, "show_hot_takes")
         finally:
             conn.close()
         self.span_bar.set_years(years)
+        self.hot.setVisible(hot_shown)
         self.show_stats(stats)
 
     def loader(self, conn, span: str) -> AnimeStats:
@@ -195,14 +197,12 @@ class AnimeView(SpanLoading, QWidget):
                 f"{count:,}",
                 "shows finished",
                 "every completed show" if s.span == "all" else f"in {s.span}",
-            ),  # fmt: skip
+            ),
             tile(f"~{s.hours:,.0f}", "hours watched", "episodes x their length")
             if s.hours or not count
             # MAL hasn't said how long the episodes are: count them instead of a dash.
             else tile(f"{s.episodes:,}", "episodes watched", "episode lengths unknown"),
-            tile(
-                f"{s.average:.1f}" if s.average is not None else "-", "your average", "out of 10"
-            ),  # fmt: skip
+            tile(f"{s.average:.1f}" if s.average is not None else "-", "your average", "out of 10"),
             charts.Tile(
                 f"{s.vs_mal + 0.0:+.2f}" if s.vs_mal is not None else "-",
                 "vs MAL",
@@ -217,7 +217,7 @@ class AnimeView(SpanLoading, QWidget):
                 s.top_genre or "-",
                 "most watched genre",
                 f"{s.top_genre_shows:,} of your shows" if s.top_genre else "",
-            ),  # fmt: skip
+            ),
             tile(s.top_decade or "-", "favorite decade", "by first season"),
         ]
         self.stat_row.set(values)

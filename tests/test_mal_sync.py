@@ -189,6 +189,33 @@ def test_watch_date_events_and_fallback(conn, make_client):
     assert {e["capture_scope"] for e in events.values()} == {"self_reported"}
 
 
+def test_changing_a_score_never_moves_an_estimated_finish(conn, make_client):
+    """A completed show with no finish date is dated at the edit where it was first seen
+    completed. Changing my score later is a new edit, not a new watch: the date stays."""
+    run_sync(conn, make_client)
+    first = events_by_anime(conn)["10002:finished"]
+
+    def rescored(url, params):
+        page = load_fixture(
+            "mal_animelist_page2.json" if "offset=3" in url else "mal_animelist_page1.json"
+        )
+        for entry in page["data"]:
+            if entry["node"]["id"] == 10002:
+                entry["list_status"]["score"] = 3
+                entry["list_status"]["updated_at"] = "2026-12-01T09:30:00+00:00"
+        return FakeResponse(200, page)
+
+    run_sync(conn, make_client, rescored)
+    after = events_by_anime(conn)["10002:finished"]
+    assert after["occurred_at_utc"] == first["occurred_at_utc"] == "2025-06-01 12:00:00"
+    assert after["time_basis"] == "fallback_list_updated_at"
+    score = conn.execute(
+        "SELECT r.raw_score FROM core_ratings r JOIN core_item_external_ids x "
+        "ON x.item_id = r.item_id WHERE x.source = 'mal' AND x.external_id = '10002'"
+    ).fetchone()[0]
+    assert score == 3  # the new score itself is kept
+
+
 def test_core_items_creators_and_tags(conn, make_client):
     run_sync(conn, make_client)
     item = conn.execute(

@@ -34,8 +34,8 @@ def test_model_note_uses_shared_plain_accuracy_and_paired_verdict(kind, name):
     metrics = {} if name == "usual" else {"selected_model": {"name": name}}
     text = model_note(kind, metrics, summary())
     assert text.startswith(settings.REC_MODELS[name])
-    assert "61% of the time" in text
-    assert "it ranked 5 in 10 near the top" in text
+    assert "61 times out of 100" in text
+    assert "near the top 5 times out of 10" in text
     assert ("within half a star" if kind == "book" else "within 1 point") in text
     assert ("About the same as Usual" in text) is (name != "usual")
     assert "MAE" not in text and "off by" not in text
@@ -88,7 +88,7 @@ def test_page_uses_cached_accuracy_for_the_saved_model_in_each_rated_medium(wind
         note = window.for_you.lists[kind].note
         assert note.text().startswith("Similar titles:")
         assert note.textFormat() == Qt.TextFormat.PlainText
-        assert "61%" in note.text() and "5 in 10" in note.text()
+        assert "61 times out of 100" in note.text() and "5 times out of 10" in note.text()
         assert "About the same as Usual" in note.text()
         assert note.toolTip() == plain_tip(
             model_tip(kind, {"selected_model": {"name": "similar"}}, summary())
@@ -234,7 +234,7 @@ def test_old_numeric_anime_metrics_stay_saved_but_the_note_uses_plain_words(conn
 
 def test_accuracy_tooltip_explains_the_same_training_only_folds():
     text = model_tip("anime", {"selected_model": {"name": "details"}}, summary())
-    assert "61%" in text
+    assert "61 times out of 100" in text
     assert "same five folds" in text
     assert "without" in text and "score" in text
     assert "off by" not in text

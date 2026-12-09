@@ -278,8 +278,8 @@ class SearchPage(QWidget):
         self._compact: bool | None = None
 
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(28, 20, 28, 20)
-        outer.setSpacing(14)
+        outer.setContentsMargins(*theme.PAGE_MARGINS)
+        outer.setSpacing(theme.PAGE_SPACING)
         top = QHBoxLayout()
         top.setSpacing(16)
         self.back_button = QPushButton("←  Back")
@@ -414,7 +414,7 @@ class SearchPage(QWidget):
             self.groups = index.search(self.query, include_nsfw=include_nsfw, limit=FETCH)
             if not self.groups:
                 self._message = f"Nothing found for “{self.query}”"
-        self.counts = {"all": 0, **{medium: 0 for medium in MEDIA}}
+        self.counts = {"all": 0, **dict.fromkeys(MEDIA, 0)}
         for group in self.groups:
             self.counts[group.medium] = group.total
             self.counts["all"] += group.total

@@ -195,7 +195,8 @@ def test_tv_reason_is_a_sentence_without_repeating_the_score_details(conn, libra
     recs, _ = recommend.tv_recommendations(conn, NOW.date())
     pick = next(r for r in recs if r.item_key == "41")
     assert pick.reasons == [
-        "Because you really liked Example Harbor Series, and you tend to enjoy drama shows."
+        "You really liked Example Harbor Series. This one is a lot like it.",
+        "You often like drama shows.",
     ]
     assert (
         "TMDB recommends it alongside Example Harbor Series, which you rated 8.5."

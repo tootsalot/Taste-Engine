@@ -93,7 +93,10 @@ FORMULA_START = ("=", "+", "-", "@", "\t", "\r")
 def safe_cell(value):
     """Text that Excel would run as a formula (a title from an API starting with =, say)
     gets a leading quote, so it's shown as text. Numbers are left alone."""
-    if isinstance(value, str) and value.startswith(FORMULA_START):
+    # Spaces or line breaks before the = don't stop a spreadsheet from running it.
+    if isinstance(value, str) and (
+        value.startswith(FORMULA_START) or value.lstrip().startswith(FORMULA_START)
+    ):
         return "'" + value
     return value
 

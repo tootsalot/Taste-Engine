@@ -221,6 +221,31 @@ SETTINGS: list[Setting] = [
         advanced=True,
     ),
     Setting(
+        "show_hot_takes",
+        "Show hot takes",
+        "bool",
+        True,
+        "Show the Hot takes card on the Anime, Books, and Films and TV pages: the titles you "
+        "rate furthest from everyone else. Off, the card is hidden.",
+    ),
+    Setting(
+        "hot_takes_count",
+        "Hot takes to show",
+        "int",
+        5,
+        "How many titles each side of the Hot takes card lists, from 1 to 10.",
+        minimum=1,
+        maximum=10,
+    ),
+    Setting(
+        "hot_takes_skip_dropped",
+        "Leave dropped titles out of hot takes",
+        "bool",
+        False,
+        "Skip anime you dropped on MyAnimeList and books you marked Did not finish on "
+        "Hardcover. TMDB has no dropped list, so Films and TV are unchanged.",
+    ),
+    Setting(
         "lastfm_capture_scope",
         "Which devices scrobble to Last.fm?",
         "choice",

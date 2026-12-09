@@ -60,7 +60,8 @@ def load() -> dict[str, Any]:
     with _lock:
         if _cached is None or _cached[0] != path:
             try:
-                value = json.loads(path.read_text(encoding="utf-8"))
+                # utf-8-sig: a file saved by Notepad starts with a BOM.
+                value = json.loads(path.read_text(encoding="utf-8-sig"))
             except (OSError, ValueError, RecursionError):  # a deeply nested file stopped startup
                 value = {}
             _cached = (path, value if isinstance(value, dict) else {})

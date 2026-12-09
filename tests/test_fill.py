@@ -245,22 +245,16 @@ def test_settings_tiles_flow_into_an_even_grid_under_the_tabs(library):
     assert page.cell_columns == 2
 
 
-@pytest.mark.parametrize("size", [(1920, 1040), (1280, 860), (1180, 820)])
-def test_advanced_settings_never_scroll_sideways(library, size):
+@pytest.mark.parametrize("size", [(1920, 1040), (1180, 820)])
+def test_the_dashboard_card_choices_fit_inside_the_settings_page(library, size):
     # Dashboard cards' eleven long names, four to a row, once pushed the form wider than
-    # a 1920 window and the Simple | Advanced switch off the edge. Now every section.
+    # a 1920 window and the Simple | Advanced switch off the edge. Every section's
+    # sideways scrolling is checked in tests/test_resolutions.py.
     win = library
     page = win.settings
     win.sidebar.setCurrentRow(PAGES.index("Settings"))
     win.resize(*size)
     page.set_mode("advanced", remember=False)
-    for key in page.section_tabs.shown():
-        page.show_section(key)
-        pump(120)
-        assert page.scroll.horizontalScrollBar().maximum() == 0, key
-        for bar in page.findChildren(QScrollBar):
-            if bar.orientation() == Qt.Orientation.Horizontal and bar.isVisible():
-                assert bar.maximum() == 0, key
     page.show_section("profile")
     pump()
     boxes = page.inputs["dashboard_cards"]
@@ -364,7 +358,7 @@ def test_books_films_and_tv_show_up_everywhere(library):
     finally:
         conn.close()
     assert {"books", "films"} <= set(october.cards)
-    assert dict((c, n) for n, c in october.cover_numbers)["books read"] == (
+    assert {c: n for n, c in october.cover_numbers}["books read"] == (
         dash.month.tiles["books"].head.value.text()
     )
 

@@ -43,7 +43,7 @@ SKIP = (
 
 def fetch(url: str) -> bytes:
     request = urllib.request.Request(url, headers={"User-Agent": "taste-engine-notices"})
-    with urllib.request.urlopen(request, timeout=30) as response:  # noqa: S310 (fixed hosts)
+    with urllib.request.urlopen(request, timeout=30) as response:
         return response.read()
 
 

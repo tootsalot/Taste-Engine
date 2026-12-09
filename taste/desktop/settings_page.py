@@ -77,7 +77,6 @@ TMDB_LOGO_HEIGHT = 14  # the app's own logo is 30 px in the top bar
 SAVED_TEXT = "Settings saved."
 SAVED_MS = 6000  # how long it stays beside the Save button
 DELETE_WAIT_MS = 5000  # a cancelled check stops between media, a recap between periods
-PAGE_MARGINS = (28, 24, 28, 24)
 CARD_PAD = theme.CARD_PADDING[0]
 CREDITS = (
     "Built with Python and Qt for Python (PySide6, used under the LGPL 3.0), plus requests, "
@@ -155,8 +154,8 @@ class SettingsPage(QWidget):
         self._loading = False  # the form is being filled in, not edited
 
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(*PAGE_MARGINS)
-        outer.setSpacing(18)
+        outer.setContentsMargins(*theme.PAGE_MARGINS)
+        outer.setSpacing(theme.PAGE_SPACING)
         # The top line: the title, then (right) how the last save went, Save once something
         # changed, and the Simple | Advanced switch.
         top = QHBoxLayout()
@@ -374,6 +373,9 @@ class SettingsPage(QWidget):
             advanced=True,
         )
         self.clear_worker: CallWorker | None = None
+        self.count_worker: CallWorker | None = None  # adds up the picture cache
+        self._count_again = False  # asked again while a count ran
+        self._count_generation = 0  # a clear makes a count already running stale
         self.cache_switch.set_value(str(ui_state.load().get("image_cache_mb", 300)))
         return self._tile_card(
             "Data on this computer", [folder_row, self.picture_row, self.clear_row]
@@ -935,16 +937,46 @@ class SettingsPage(QWidget):
         ui_state.save(image_cache_mb=value)
         self.refresh_picture_use()
 
-    def refresh_picture_use(self) -> None:
-        for _ in range(3):
-            try:
-                used = self.ctx.art.cache.size() / (1 << 20)
-                break
-            except OSError:  # a picture evicted by a download while it was counted
-                continue
-        else:
-            return  # the line keeps its last count
-        self._show_picture_use(used)
+    def refresh_picture_use(self) -> CallWorker | None:
+        """Count the saved pictures in a worker: adding up a 1 GB cache on a slow drive
+        held up Settings. Returns the worker, or None when a count is already running (it
+        counts again when that one ends) or the app is closing."""
+        if self.ctx.closing:
+            return None
+        if self.count_worker is not None:
+            self._count_again = True
+            return None
+        cache = self.ctx.art.cache
+
+        def count() -> int | None:
+            for _ in range(3):
+                try:
+                    return cache.size()
+                except OSError:  # a picture evicted by a download while it was counted
+                    continue
+            return None  # the line keeps its last count
+
+        worker = CallWorker(count)
+        worker.generation = self._count_generation
+        self.count_worker = worker
+        worker.done.connect(self._pictures_counted)
+        worker.finished.connect(self._count_finished)
+        self.ctx.track(worker)
+        worker.start()
+        return worker
+
+    def _pictures_counted(self, size: object, error: str) -> None:
+        worker = self.sender()
+        if getattr(worker, "generation", None) != self._count_generation:
+            return  # counted before a clear: the clear's own count is shown
+        if not error and isinstance(size, int):
+            self._show_picture_use(size / (1 << 20))
+
+    def _count_finished(self) -> None:
+        self.count_worker = None
+        if self._count_again:
+            self._count_again = False
+            self.refresh_picture_use()
 
     def _show_picture_use(self, megabytes: float) -> None:
         self.picture_use.setText(
@@ -962,6 +994,7 @@ class SettingsPage(QWidget):
             cache.clear()
             return cache.size()
 
+        self._count_generation += 1
         self.picture_use.setText("Clearing…")
         self.clear_button.setEnabled(False)
         worker = CallWorker(delete)
@@ -1191,10 +1224,10 @@ class ChoiceBoxes(QWidget):
         self.grid.setColumnStretch(per_row, 1)
         self.updateGeometry()
 
-    def minimumSizeHint(self) -> QSize:
+    def minimumSizeHint(self) -> QSize:  # noqa: N802 (Qt naming)
         return QSize(self._widest(), self.grid.minimumSize().height())
 
-    def resizeEvent(self, event) -> None:
+    def resizeEvent(self, event) -> None:  # noqa: N802 (Qt naming)
         self._place(self.fits(event.size().width()))
         super().resizeEvent(event)
 

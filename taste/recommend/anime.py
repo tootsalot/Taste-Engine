@@ -25,12 +25,12 @@ from taste.recommend.model import (
 )
 
 RELATION_PHRASES = {
-    "sequel": "the sequel to",
-    "prequel": "the prequel to",
-    "side_story": "a side story of",
-    "spin_off": "a spin-off of",
+    "sequel": "the next part of",
+    "prequel": "the part that comes before",
+    "side_story": "an extra story from",
+    "spin_off": "a new story that grew out of",
     "alternative_version": "another version of",
-    "alternative_setting": "set in the world of",
+    "alternative_setting": "set in the same world as",
     "parent_story": "the main story of",
     "full_story": "the full story of",
 }
@@ -48,11 +48,14 @@ MEDIA_LABELS = {
 }
 
 
-def _anime_facts(conn: sqlite3.Connection) -> dict[int, dict[str, Any]]:
-    """Every anime in staging with its genres and studios."""
+def _anime_facts(
+    conn: sqlite3.Connection, only: set[int] | None = None
+) -> dict[int, dict[str, Any]]:
+    """Every anime in staging with its genres and studios (`only`: just these ids)."""
     facts: dict[int, dict[str, Any]] = {}
     for row in conn.execute("SELECT * FROM stg_mal_anime"):
-        facts[row["mal_anime_id"]] = {**dict(row), "genres": [], "studios": []}
+        if only is None or row["mal_anime_id"] in only:
+            facts[row["mal_anime_id"]] = {**dict(row), "genres": [], "studios": []}
     for anime_id, name in conn.execute("SELECT mal_anime_id, genre_name FROM stg_mal_anime_genres"):
         if anime_id in facts:
             facts[anime_id]["genres"].append(name)
@@ -271,7 +274,7 @@ def anime_recommendations(
         if anime_id in related:
             kind, title, score = related[anime_id]
             phrase = RELATION_PHRASES.get(kind, "related to")
-            rec.reasons.append(f"It's {phrase} {title}, which you gave {_a(score)}.")
+            rec.reasons.append(f"It's {phrase} {title}. You gave that one {_a(score)}.")
         seeds = []
         for _, title, score, votes in sorted(sources.get(anime_id, []), reverse=True)[
             :MAX_REASON_SEEDS

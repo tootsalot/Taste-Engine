@@ -114,7 +114,7 @@ def test_views_never_vanish_while_another_connection_sets_up(tmp_path):
         for _ in range(300):
             try:
                 reader.execute("SELECT COUNT(*) FROM rpt_lastfm_by_hour").fetchone()
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 errors.append(str(exc))
     finally:
         stop.set()
@@ -416,6 +416,27 @@ def test_opening_an_existing_database_never_creates_a_missing_one(tmp_path):
     again = db.connect(gone, setup=False)
     assert again.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     again.close()
+
+
+def test_a_setup_that_fails_closes_its_connection(tmp_path, monkeypatch):
+    """Left open, the connection lived on in the traceback, and on Windows its file
+    couldn't be deleted (a failed restore left its staging copy behind)."""
+    opened = []
+    real_connect = sqlite3.connect
+
+    def recording(*args, **kwargs):
+        opened.append(real_connect(*args, **kwargs))
+        return opened[-1]
+
+    def broken(conn):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(db.sqlite3, "connect", recording)
+    monkeypatch.setattr(db, "apply_schema", broken)
+    with pytest.raises(sqlite3.OperationalError):
+        db.connect(tmp_path / "example.db")
+    with pytest.raises(sqlite3.ProgrammingError):  # "Cannot operate on a closed database."
+        opened[0].execute("SELECT 1")
 
 
 def test_unix_times_convert_without_asking_the_os():

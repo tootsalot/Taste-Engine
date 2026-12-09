@@ -194,7 +194,8 @@ def test_interrupted_run_resumes(conn, make_client):
     client, _ = make_client(flaky)
     messages = []
     assert enrich.enrich_mal(conn, client, MAL_SETTINGS, out=messages.append, now=NOW_DT) == 0
-    assert "will continue next time" in messages[-1]
+    assert messages[-1].startswith("Problem: MyAnimeList details for suggestions failed.")
+    assert "HTTP 503" in messages[-1] and "next sync tries again" in messages[-1]
     done = {r[0] for r in conn.execute("SELECT mal_anime_id FROM stg_mal_anime_details")}
     assert done == {101, 106, 201}  # each item committed before the outage
     assert (
@@ -290,7 +291,7 @@ def test_bad_key_stops_the_run_and_caches_nothing(conn, make_client, music):
     messages = []
     count = enrich.enrich_lastfm(conn, client, LASTFM_SETTINGS, out=messages.append, now=NOW_DT)
     assert count == 0
-    assert "Invalid API key" in messages[-1]
+    assert "refused the API key (error 10)" in messages[-1]
     assert conn.execute("SELECT COUNT(*) FROM stg_lastfm_artist_fetches").fetchone()[0] == 0
 
 
