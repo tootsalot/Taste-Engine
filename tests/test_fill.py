@@ -249,24 +249,24 @@ def test_settings_tiles_flow_into_an_even_grid_under_the_tabs(library):
     assert page.cell_columns == 2
 
 
-@pytest.mark.parametrize("size", [(1920, 1040), (1180, 820)])
-def test_the_dashboard_card_choices_fit_inside_the_settings_page(library, size):
+def test_the_dashboard_card_choices_fit_inside_the_settings_page(library):
     # Dashboard cards' eleven long names, four to a row, once pushed the form wider than
     # a 1920 window and the Simple | Advanced switch off the edge. Every section's
     # sideways scrolling is checked in tests/test_resolutions.py.
     win = library
     page = win.settings
     win.sidebar.setCurrentRow(PAGES.index("Settings"))
-    win.resize(*size)
-    page.set_mode("advanced", remember=False)
-    page.show_section("profile")
-    pump()
-    boxes = page.inputs["dashboard_cards"]
-    assert boxes.width() <= 600
-    edge = page.scroll.viewport().width()
-    for box in boxes.boxes.values():  # every checkbox fully inside the page, none clipped
-        assert box.mapTo(page.scroll.viewport(), box.rect().topRight()).x() < edge
-        assert box.width() >= box.sizeHint().width()
+    for size in ((1920, 1040), (1180, 820)):
+        win.resize(*size)
+        page.set_mode("advanced", remember=False)
+        page.show_section("profile")
+        pump()
+        boxes = page.inputs["dashboard_cards"]
+        assert boxes.width() <= 600, size
+        edge = page.scroll.viewport().width()
+        for box in boxes.boxes.values():  # every checkbox fully inside the page, none clipped
+            assert box.mapTo(page.scroll.viewport(), box.rect().topRight()).x() < edge, size
+            assert box.width() >= box.sizeHint().width(), size
 
 
 def test_each_medium_has_its_own_report_page(library):

@@ -33,6 +33,7 @@ from taste.sources.coerce import (
     as_int,
     as_str,
     as_utc,
+    lost_most,
     opt_float,
     opt_id,
     opt_int,
@@ -127,7 +128,7 @@ def sync(
     removed = 0
     try:
         pages, complete = _fetch_all_pages(conn, client, settings, run, out)
-        if complete and len(pages) > 1:
+        if complete:
             extra, complete = _confirm_missing(conn, client, settings, run, out, pages)
             pages += extra
         with transaction(conn):
@@ -257,10 +258,10 @@ def _confirm_missing(
 ) -> tuple[list[tuple[int, dict[str, Any]]], bool]:
     """MAL pages by offset, so an edit between two page requests can shift the list and
     leave an entry on neither page; it would then be treated as removed, history and all.
-    When a read of several pages misses entries that were on the list, the list is read
-    again, and the missing entries it does find are kept (as extra pages). An entry
-    missing from both reads really was removed. Also returns whether the second read
-    was whole."""
+    When a read of several pages misses entries that were on the list, or any read misses
+    most of them (an empty answer, say), the list is read again, and the missing entries
+    it does find are kept (as extra pages). An entry missing from both reads really
+    was removed. Also returns whether the second read was whole."""
     seen = {_entry_id(entry) for _, payload in pages for entry in payload["data"]}
     listed = {
         r[0]
@@ -269,7 +270,7 @@ def _confirm_missing(
         )
     }
     missing = listed - seen
-    if not missing:
+    if not missing or (len(pages) == 1 and not lost_most(missing, listed)):
         return [], True
     out(f"MAL: {len(missing)} entries weren't in that read; reading the list again to be sure")
     fetched = run.rows_fetched

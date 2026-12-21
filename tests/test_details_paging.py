@@ -298,6 +298,7 @@ def test_the_sheet_slides_down_and_fades_when_it_closes(qtbot, me, monkeypatch):
     dialog, _ = open_fake(ctx, parent, many(3))
     host = dialog.host
     qtbot.waitUntil(lambda: host.alpha == 1.0)
+    assert dialog.graphicsEffect() is None and host.graphicsEffect() is None
     dialog.close()
     assert dialog.isVisible() and host.sheet is None  # leaving: still on screen
     qtbot.waitUntil(lambda: dialog.y() > dialog.home.y() or not dialog.isVisible(), timeout=2000)

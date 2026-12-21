@@ -2,7 +2,7 @@
 
 from datetime import timedelta
 
-from taste import enrich, images, recommend
+from taste import enrich, recommend
 from tests.fake_recs import DEEZER_PHOTO, FakeDeezer
 from tests.test_enrich import NOW_DT, guarded
 
@@ -61,10 +61,6 @@ def test_a_quota_error_stops_quietly_and_caches_nothing(conn, make_client, sleep
     run = conn.execute("SELECT status, error_message FROM sync_runs WHERE source = 'deezer'")
     status, message = run.fetchone()
     assert status == "failed" and "Quota limit exceeded" in message
-
-
-def test_deezer_photos_are_an_allowed_image_host():
-    assert images.allowed(DEEZER_PHOTO.format("0123abcd"))
 
 
 def test_artist_pictures_fall_back_to_deezer_last(conn):

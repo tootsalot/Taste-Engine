@@ -2,7 +2,6 @@
 opens, over the list; closing it brings the list back as it was. Real widgets, offscreen,
 made-up data."""
 
-import pytest
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication
 
@@ -190,21 +189,25 @@ def test_an_artists_top_track_opens_its_own_details_over_the_artist(qtbot, libra
     QApplication.processEvents()
 
 
-@pytest.mark.parametrize("medium", ["anime", "film", "tv", "book"])
-def test_sheet_keys_name_each_title_by_what_its_sheet_reads(library, medium):  # noqa: F811
+def test_sheet_keys_name_each_title_by_what_its_sheet_reads(library):  # noqa: F811
     win = library
-    media = {"anime": "anime", "film": "film", "tv": "tv_show", "book": "book"}[medium]
     conn = win.ctx.connect(win.current_profile())
     try:
-        ids = [
-            r[0]
-            for r in conn.execute(
-                "SELECT item_id FROM core_items WHERE media_type = ? LIMIT 5", (media,)
-            )
-        ]
-        keys = details.sheet_keys(conn, ids)
-        assert ids and set(keys) == set(ids)
-        for found, key in keys.values():
-            assert found == medium and isinstance(key, int)
+        for medium, media in (
+            ("anime", "anime"),
+            ("film", "film"),
+            ("tv", "tv_show"),
+            ("book", "book"),
+        ):
+            ids = [
+                r[0]
+                for r in conn.execute(
+                    "SELECT item_id FROM core_items WHERE media_type = ? LIMIT 5", (media,)
+                )
+            ]
+            keys = details.sheet_keys(conn, ids)
+            assert ids and set(keys) == set(ids), medium
+            for found, key in keys.values():
+                assert found == medium and isinstance(key, int)
     finally:
         conn.close()

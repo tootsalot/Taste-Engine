@@ -67,7 +67,11 @@ def transient_errors() -> tuple[type[BaseException], ...]:
     """The `requests` errors worth retrying. Empty until `requests` has been imported,
     because nothing can raise one before then."""
     module = sys.modules.get("requests")
-    return () if module is None else (module.Timeout, module.ConnectionError)
+    if module is None:
+        return ()
+    # ChunkedEncodingError: the connection dropped partway through the answer. It isn't
+    # a ConnectionError in `requests`.
+    return (module.Timeout, module.ConnectionError, module.exceptions.ChunkedEncodingError)
 
 
 def request_errors() -> tuple[type[BaseException], ...]:

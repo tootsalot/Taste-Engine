@@ -135,3 +135,9 @@ def say_skipped(name: str, noun: str, fields: list[str], out: Callable[[str], No
         return
     kinds = ", ".join(sorted(set(fields)))
     out(f"{name}: skipped {len(fields)} {noun} that couldn't be read ({kinds})")
+
+
+def lost_most(missing: set[Any], listed: set[Any]) -> bool:
+    """Whether a read left out more than half of what was on a list. That is more likely a
+    bad answer than me clearing my list, so it's worth a second read before removing."""
+    return 2 * len(missing) > len(listed)

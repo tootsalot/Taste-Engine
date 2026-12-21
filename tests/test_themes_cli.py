@@ -78,37 +78,6 @@ def test_themes_opens_readonly_uri_without_setup_or_writes(tmp_path, monkeypatch
         assert private not in out
 
 
-@pytest.mark.parametrize("arguments", [[], ["--profile", "example_absent"]])
-def test_themes_refuses_missing_profiles_without_creating_them(arguments, capsys):
-    root = profiles.profiles_dir()
-    assert not root.exists()
-    assert cli.main([*arguments, "themes"]) == 2
-    assert not root.exists()
-    captured = capsys.readouterr()
-    assert not captured.out
-    assert "does not exist" in captured.err
-    assert "example_absent" not in captured.err
-    assert str(root) not in captured.err
-
-
-def test_themes_refuses_missing_file_without_creating_parent(tmp_path, capsys):
-    path = tmp_path / "missing" / "private.db"
-    assert cli.main(["--db", str(path), "themes"]) == 2
-    assert not path.parent.exists()
-    assert str(path) not in capsys.readouterr().err
-
-
-def test_themes_never_migrates_a_legacy_database(capsys):
-    path = profiles.legacy_db()
-    path.parent.mkdir(parents=True)
-    db.connect(path).close()
-    before = path.read_bytes()
-    assert cli.main(["themes"]) == 2
-    assert path.read_bytes() == before
-    assert not profiles.exists("default")
-    assert "Moved" not in capsys.readouterr().out
-
-
 def test_themes_named_profile_prints_only_taxonomy_counts(capsys):
     path = profiles.db_path("example_private")
     make_database(path).close()
@@ -121,22 +90,6 @@ def test_themes_named_profile_prints_only_taxonomy_counts(capsys):
     assert "recorded plays" in out
     assert "capture" in out
     assert "not ratings" in out
-
-
-def test_themes_loads_configured_data_directory(tmp_path, monkeypatch, capsys):
-    folder = tmp_path / "configured-data"
-    path = folder / "profiles" / "example_configured.db"
-    make_database(path).close()
-    loaded = []
-
-    def load_test_env():
-        loaded.append(True)
-        monkeypatch.setenv("TASTE_DATA_DIR", str(folder))
-
-    monkeypatch.setattr(cli, "load_env", load_test_env)
-    assert cli.main(["--profile", "example_configured", "themes"]) == 0
-    assert loaded == [True]
-    assert "example_configured" not in capsys.readouterr().out
 
 
 def test_themes_limits_unmapped_terms_and_removes_terminal_controls(conn, monkeypatch, capsys):

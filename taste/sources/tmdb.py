@@ -33,6 +33,7 @@ from taste.raw import store_page
 from taste.sources.coerce import (
     RowGuard,
     as_float,
+    lost_most,
     opt_float,
     opt_id,
     opt_int,
@@ -256,14 +257,15 @@ def _read_list(
 
     TMDB pages by offset, like MAL (see mal._confirm_missing): a removal between two page
     requests shifts the list and can leave an entry on neither page. When a read of
-    several pages misses entries that were on the list, the list is read again, and the
-    missing entries it does find are kept. A list with an entry that couldn't be read
-    isn't whole either: that entry is still on it."""
+    several pages misses entries that were on the list, or any read misses most of them,
+    the list is read again, and the missing entries it does find are kept. A list with an
+    entry that couldn't be read isn't whole either: that entry is still on it."""
     skipped: list[str] = []
     found, total = _pages(conn, client, cfg, run, path, out, skipped)
-    if 1 < total <= MAX_PAGES:
-        missing = _listed(conn, path) - {item["id"] for _, item in found}
-        if missing:
+    if total <= MAX_PAGES:
+        listed = _listed(conn, path)
+        missing = listed - {item["id"] for _, item in found}
+        if missing and (total > 1 or lost_most(missing, listed)):
             out(f"TMDB: {len(missing)} entries weren't in that read; reading it again")
             again, total = _pages(conn, client, cfg, run, path, out, skipped)
             found += [(raw_id, item) for raw_id, item in again if item["id"] in missing]
@@ -1135,8 +1137,19 @@ def _enrich_recommendations(
     fetched = 0
     try:
         for i, tmdb_id in enumerate(todo, 1):
-            _fetch_recommendations(conn, client, cfg, run, kind, tmdb_id, now)
-            fetched += 1
+            try:
+                _fetch_recommendations(conn, client, cfg, run, kind, tmdb_id, now)
+                fetched += 1
+            except ApiError as exc:
+                if exc.status != 404:
+                    raise
+                # Removed from TMDB: noted as asked, so the rest go on and this one waits
+                # as long as any other list. What was saved for it stays.
+                conn.execute(
+                    "INSERT INTO stg_tmdb_fetches (tmdb_id, method, fetched_at) VALUES (?, ?, ?) "
+                    "ON CONFLICT (tmdb_id, method) DO UPDATE SET fetched_at = excluded.fetched_at",
+                    (tmdb_id, method, now.strftime(TIMESTAMP_FORMAT)),
+                )
             if i % 10 == 0 or i == len(todo):
                 out(f"Recommendations: {noun} like the ones you liked, {i} of {len(todo)}")
         support = candidate_support(conn, kind)

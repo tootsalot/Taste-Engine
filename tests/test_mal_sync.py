@@ -510,3 +510,33 @@ def test_episode_events_stop_at_the_shows_length(conn, make_client, monkeypatch,
         "SELECT COUNT(*) FROM core_behavior_events WHERE source_event_key LIKE '%:ep:%'"
     ).fetchone()[0]
     assert count == expected
+
+
+def test_one_empty_answer_keeps_the_list_and_its_episode_history(conn, make_client):
+    """A list of one page used to be taken at its word, so a single empty answer removed
+    every entry, and MAL can't give the episode history back."""
+    node, list_status = fixture_entry()
+
+    def watched(episodes):
+        status = {**list_status, "status": "watching", "num_episodes_watched": episodes}
+        return FakeResponse(200, one_entry_page(node, status))
+
+    def episodes():
+        return conn.execute(
+            "SELECT COUNT(*) FROM core_behavior_events WHERE event_type = 'episode_watched'"
+        ).fetchone()[0]
+
+    run_sync(conn, make_client, lambda url, params: watched(1))
+    run_sync(conn, make_client, lambda url, params: watched(3))
+    history = episodes()
+    assert history > 0
+
+    answers = [FakeResponse(200, {"data": [], "paging": {}}), watched(3)]
+    result, transport = run_sync(conn, make_client, lambda url, params: answers.pop(0))
+    assert (result.status, result.rows_removed, len(transport.calls)) == ("success", 0, 2)
+    assert episodes() == history
+    # Empty both times: the list really was cleared.
+    result, _ = run_sync(
+        conn, make_client, lambda url, params: FakeResponse(200, {"data": [], "paging": {}})
+    )
+    assert result.rows_removed == 1

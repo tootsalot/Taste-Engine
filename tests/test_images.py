@@ -57,6 +57,7 @@ def set_last_used(path, seconds_ago):
         "https://cdn.myanimelist.net:443/images/x.jpg",
         # The host real Last.fm responses use for covers (seen in a live check).
         "https://lastfm-img.freetls.fastly.net/i/u/300x300/0123456789abcdef.jpg",
+        "https://cdn-images.dzcdn.net/images/artist/0123abcd/500x500-000000-80-0-0.jpg",  # Deezer
     ],
 )
 def test_known_image_hosts_are_allowed(url):

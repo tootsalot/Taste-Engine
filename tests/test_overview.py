@@ -90,8 +90,9 @@ def test_score_distribution_counts_each_score_from_1_to_10(anime_world):
     assert overview.score_distribution(anime_world) == [0, 0, 0, 0, 1, 0, 1, 1, 1, 0]
 
 
-def test_score_distribution_is_all_zero_before_a_sync(conn):
+def test_score_distribution_and_vs_crowd_are_empty_before_a_sync(conn):
     assert overview.score_distribution(conn) == [0] * 10
+    assert overview.vs_crowd(conn) == []
 
 
 def test_genre_lean_ranks_against_the_community_without_overlap(anime_world):
@@ -164,10 +165,6 @@ def test_you_vs_the_crowd_has_a_number_per_source_with_data(anime_world, music_w
     assert "rounded to a whole number" in anime.tip
     music = found["music"]
     assert music.value.endswith("%") and music.caption == "of plays outside your top 10 artists"
-
-
-def test_you_vs_the_crowd_is_empty_before_a_sync(conn):
-    assert overview.vs_crowd(conn) == []
 
 
 def test_top_albums_counts_every_play_once(music_world):

@@ -42,47 +42,6 @@ def test_a_due_backup_is_made_in_a_tracked_worker(me, qtbot):
     assert "ackup" not in me.toast.text()  # a backup that worked is quiet
 
 
-def test_nothing_starts_when_the_last_backup_is_under_a_week_old(me):
-    auto_backup.run("me", me.ctx.now() - timedelta(days=6))
-    assert me.check_backup() is None
-    assert len(auto_backup.backups("me")) == 1
-
-
-def test_a_backup_a_week_old_is_replaced(me, qtbot):
-    auto_backup.run("me", me.ctx.now() - timedelta(days=7))
-    assert me.check_backup() is not None
-    qtbot.waitUntil(lambda: me.backup_worker is None, timeout=15000)
-    assert len(auto_backup.backups("me")) == 2
-
-
-def test_the_setting_can_turn_automatic_backups_off(me):
-    set_setting(me, "auto_backup", False)
-    assert me.check_backup() is None
-    assert auto_backup.backups("me") == []
-
-
-def test_no_backup_starts_while_the_window_is_closing(me):
-    me._closing = True
-    assert me.check_backup() is None
-    me._closing = False
-    me.ctx.closing = True
-    assert me.check_backup() is None
-    assert auto_backup.backups("me") == []
-
-
-def test_no_backup_starts_for_a_deleted_profile(me, monkeypatch):
-    from taste import profiles
-
-    # Not shut down first: that sets ctx.closing, which alone would make this pass. The
-    # open window holds the file, so Windows won't let a test unlink it; the check asks
-    # `profiles.exists`, so that is what says the CLI deleted it.
-    assert not me.ctx.closing and not me._closing
-    monkeypatch.setattr(profiles, "exists", lambda profile_id: False)
-    assert me.check_backup() is None
-    assert me.backup_worker is None
-    assert auto_backup.backups("me") == []
-
-
 def test_a_busy_app_asks_again_later_instead_of_backing_up(me, monkeypatch):
     monkeypatch.setattr(me, "is_busy", lambda: True)
     assert me.check_backup() is None
@@ -127,21 +86,6 @@ def test_a_check_during_a_running_backup_asks_again_later(me, qtbot):
     qtbot.waitUntil(lambda: me.backup_worker is None, timeout=15000)
 
 
-def test_settings_says_when_the_last_backup_ran(me, qtbot):
-    page = me.settings
-    assert page.last_backup_line.text().startswith("No automatic backup yet")
-    auto_backup.run("me", me.ctx.now())
-    page.refresh()
-    assert page.last_backup_line.text().startswith("Last automatic backup: today at")
-    assert page.last_backup_line.textFormat().name == "PlainText"
-
-
-def test_the_backup_line_shows_the_folders_size(me):
-    auto_backup.run("me", me.ctx.now())
-    me.settings.refresh_backup_line()
-    assert "backups folder (under 1 MB)" in me.settings.last_backup_line.text()
-
-
 def test_the_backup_line_does_not_raise_when_the_profile_is_gone(me, monkeypatch):
     from taste import profiles
 
@@ -173,16 +117,6 @@ def test_back_up_now_works_with_automatic_backups_off(me, qtbot):
     me.settings.backup_now_button.click()
     qtbot.waitUntil(lambda: me.backup_worker is None, timeout=15000)
     assert len(auto_backup.backups("me")) == 1
-
-
-def test_back_up_now_is_refused_while_closing(me):
-    me._closing = True
-    assert me.back_up_now() is None
-    assert auto_backup.backups("me") == []
-
-
-def test_the_clock_used_is_the_apps_clock(me):
-    assert me.ctx.now().timestamp() == SYNC_NOW
 
 
 def test_switching_profile_checks_that_profile_for_a_backup(me, qtbot):
@@ -309,17 +243,6 @@ def test_no_question_without_a_window(me, qtbot):
     assert me.check_backup() is not None  # the default folder, and no answer recorded
     assert not auto_backup.choice_made() and me._asking_backup_folder is None
     qtbot.waitUntil(lambda: me.backup_worker is None, timeout=15000)
-
-
-def test_no_question_while_the_window_is_closing(shown):
-    shown._closing = True
-    assert shown.check_backup() is None and shown._asking_backup_folder is None
-
-
-def test_nothing_is_asked_when_backups_are_off(shown):
-    set_setting(shown, "auto_backup", False)
-    assert shown.check_backup() is None
-    assert shown._asking_backup_folder is None
 
 
 def test_turning_the_weekly_backup_on_asks_even_when_none_is_due(shown):
@@ -541,14 +464,6 @@ def test_the_backups_card_holds_the_three_settings_and_the_folder_tiles(me):
     assert page.rows["backup_keep"].advanced and not page.rows["backup_every"].advanced
 
 
-def test_the_backup_line_says_how_often_and_how_many(me):
-    set_setting(me, "backup_every", "daily")
-    set_setting(me, "backup_keep", "8")
-    me.settings.refresh()
-    line = me.settings.last_backup_line.text()
-    assert "each day" in line and "the last 8" in line
-
-
 def test_the_question_names_the_profiles_schedule(shown):
     set_setting(shown, "backup_every", "monthly")
     set_setting(shown, "backup_keep", "12")
@@ -656,3 +571,48 @@ def test_a_question_closed_while_the_folder_is_checked_stays_closed(
     qtbot.wait(50)
     assert sheet.picked is None and not auto_backup.is_custom()
     qtbot.waitUntil(lambda: len(auto_backup.backups("me")) == 1, timeout=15000)
+
+
+def test_no_backup_starts_when_off_closing_or_for_a_deleted_profile(me, monkeypatch):
+    from taste import profiles
+
+    set_setting(me, "auto_backup", False)
+    assert me.check_backup() is None
+    set_setting(me, "auto_backup", True)
+    me._closing = True
+    assert me.check_backup() is None
+    assert me.back_up_now() is None
+    me._closing = False
+    me.ctx.closing = True
+    assert me.check_backup() is None
+    me.ctx.closing = False
+    # The open window holds the file, so Windows won't let a test unlink it; the check asks
+    # `profiles.exists`, so that is what says the CLI deleted it.
+    monkeypatch.setattr(profiles, "exists", lambda profile_id: False)
+    assert me.check_backup() is None
+    assert me.backup_worker is None
+    assert auto_backup.backups("me") == []
+
+
+def test_nothing_is_asked_when_backups_are_off_or_the_window_is_closing(shown):
+    set_setting(shown, "auto_backup", False)
+    assert shown.check_backup() is None and shown._asking_backup_folder is None
+    set_setting(shown, "auto_backup", True)
+    shown._closing = True
+    assert shown.check_backup() is None and shown._asking_backup_folder is None
+
+
+def test_the_backup_line_says_when_how_often_how_many_and_the_size(me):
+    page = me.settings
+    assert page.last_backup_line.text().startswith("No automatic backup yet")
+    assert page.last_backup_line.textFormat().name == "PlainText"
+    set_setting(me, "backup_every", "daily")
+    set_setting(me, "backup_keep", "8")
+    page.refresh()
+    line = page.last_backup_line.text()
+    assert "each day" in line and "the last 8" in line
+    auto_backup.run("me", me.ctx.now())
+    page.refresh()
+    line = page.last_backup_line.text()
+    assert line.startswith("Last automatic backup: today at")
+    assert "backups folder (under 1 MB)" in line

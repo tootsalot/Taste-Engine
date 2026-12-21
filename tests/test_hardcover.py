@@ -530,6 +530,24 @@ def test_a_removal_between_pages_doesnt_drop_the_book_that_moved_up(conn, make_c
     assert result.removed == 1 and first not in _shelved(conn)
 
 
+def test_one_empty_answer_keeps_the_library(conn, make_client):
+    synced(conn, make_client)
+    before = _shelved(conn)
+    fake = FakeHardcover()
+
+    def empty_once(url, params):
+        response = fake(url, params)
+        if fake.calls[-1] == "library:0" and fake.calls.count("library:0") == 1:
+            response._body["data"]["user_books"] = []
+        return response
+
+    client, _ = make_client(empty_once)
+    result = hardcover.sync(conn, client, fake.access, lambda m: None, full=True)
+    assert fake.calls.count("library:0") == 2
+    assert result.status == "success" and result.removed == 0
+    assert _shelved(conn) == before
+
+
 def test_the_callback_port_cannot_be_shared():
     """With address reuse (the default) another program on Windows can bind the same
     port and receive the redirect instead of the app."""

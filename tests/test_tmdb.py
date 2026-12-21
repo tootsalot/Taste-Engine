@@ -7,6 +7,7 @@ from taste import db, runner
 from taste.sources import tmdb
 from taste.sources.tmdb import TmdbSettings
 from tests import fake_tmdb
+from tests.conftest import FakeResponse
 from tests.fake_tmdb import ACCOUNT, READ_TOKEN, USER_TOKEN, FakeTmdb
 
 CFG = TmdbSettings(READ_TOKEN, USER_TOKEN, ACCOUNT)
@@ -302,21 +303,18 @@ def test_a_removal_between_pages_doesnt_drop_the_entry_that_moved_up(conn, make_
     assert removed() == {11}
 
 
-def test_tmdb_sync_sets_a_short_interval(conn, make_client):
+def test_tmdb_sync_and_enrichment_set_a_short_interval(conn, make_client):
     client, _ = client_for(make_client, FakeTmdb())
     assert client.min_interval == 0.3  # the client's default, which was the bottleneck
     tmdb.sync(conn, client, CFG, out=lambda m: None)
     assert client.min_interval == tmdb.MIN_INTERVAL == 0.05
+    enricher, _ = client_for(make_client, FakeTmdb())
+    tmdb.enrich_recommendations(conn, enricher, CFG, out=lambda m: None)
+    assert enricher.min_interval == tmdb.MIN_INTERVAL
     quick, _ = make_client(FakeTmdb(), min_interval=0.01)
     quick.secrets += [READ_TOKEN, USER_TOKEN]
     tmdb.sync(conn, quick, CFG, out=lambda m: None)
     assert quick.min_interval == 0.01  # a client already faster stays faster
-
-
-def test_tmdb_enrichment_sets_a_short_interval(conn, make_client):
-    client, _ = client_for(make_client, FakeTmdb())
-    tmdb.enrich_recommendations(conn, client, CFG, out=lambda m: None)
-    assert client.min_interval == tmdb.MIN_INTERVAL
 
 
 def test_a_429_still_waits_after_the_interval_is_shortened(conn, make_client, sleeper):
@@ -601,3 +599,42 @@ def test_details_for_a_different_or_odd_id_are_skipped(conn, make_client):
         == ""
     )
     assert any("skipped" in m for m in messages)
+
+
+def test_one_empty_answer_keeps_the_ratings(conn, make_client):
+    fake = FakeTmdb()
+    client, _ = client_for(make_client, fake)
+    tmdb.sync(conn, client, CFG, out=lambda m: None)
+    empty = [FakeResponse(200, {"page": 1, "results": [], "total_pages": 0, "total_results": 0})]
+
+    def handler(url, params):
+        return empty.pop() if empty and url.endswith("/movie/rated") else fake(url, params)
+
+    before = tmdb._listed(conn, "movie/rated")
+    client, _ = client_for(make_client, handler)
+    assert tmdb.sync(conn, client, CFG, out=lambda m: None).status == "success"
+    assert not empty and before and tmdb._listed(conn, "movie/rated") == before
+
+
+def test_a_liked_title_gone_from_tmdb_doesnt_stop_the_other_suggestions(conn, make_client):
+    fake = FakeTmdb()
+    client, _ = client_for(make_client, fake)
+    tmdb.sync(conn, client, CFG, out=lambda m: None)
+    gone, *others = tmdb.recommendation_seeds(conn, "movie")
+    asked = []
+
+    def handler(url, params):
+        if url.endswith("/recommendations"):
+            asked.append(url)
+            if f"/movie/{gone}/" in url:
+                return FakeResponse(404, {"status_message": "Not found."})
+        return fake(url, params)
+
+    client, _ = client_for(make_client, handler)
+    said = []
+    tmdb.enrich_recommendations(conn, client, CFG, out=said.append)
+    assert others and all(any(f"/movie/{i}/" in url for url in asked) for i in others)
+    assert not any("Problem" in line for line in said)
+    asked.clear()
+    tmdb.enrich_recommendations(conn, client, CFG, out=said.append)
+    assert asked == []  # noted, so the missing title isn't asked for every refresh

@@ -346,110 +346,6 @@ def test_the_calendar_follows_the_years_switch(qtbot, library):  # noqa: F811
     )
 
 
-def test_the_taste_card_shows_a_line_per_medium_and_a_point_opens_its_titles(qtbot, library):  # noqa: F811
-    win = library
-    show_page(win, "Dashboard")
-    board = win.dashboard
-    assert board.trend in board.cards and board.trend.isVisible()
-    lines = board.trend_chart.lines
-    assert lines and lines[0].kind == "anime"
-    point = lines[0].points[-1]
-    index = board.trend_chart.index_for("anime", point.year)
-    board.trend_chart.index_clicked.emit(index)
-    dialog = finish(qtbot, win)
-    assert dialog.heading.text() == f"Shows you finished and scored in {point.year}"
-    assert dialog.summary.text().startswith(f"{point.count:,} show")
-    close_dialog(win)
-
-
-def test_the_taste_card_can_be_hidden_and_shown(qtbot, library):  # noqa: F811
-    win = library
-    show_page(win, "Dashboard")
-    board = win.dashboard
-    conn = win.ctx.connect(board.profile_id)
-    keep = [k for k in settings.DASHBOARD_CARDS if k != "trend"]
-    settings.set_value(conn, "dashboard_cards", keep)
-    conn.close()
-    win._after_settings_saved(["dashboard_cards"])
-    pump(300)
-    assert board.trend.isHidden() and board.grid.indexOf(board.trend) == -1
-    conn = win.ctx.connect(board.profile_id)
-    settings.set_value(conn, "dashboard_cards", list(settings.DASHBOARD_CARDS))
-    conn.close()
-    win._after_settings_saved(["dashboard_cards"])
-    pump(300)
-    assert not board.trend.isHidden() and board.grid.indexOf(board.trend) >= 0
-    assert board.trend.isVisible()
-
-
-def test_a_hidden_taste_card_is_not_computed(qtbot, library, monkeypatch):  # noqa: F811
-    win = library
-    show_page(win, "Dashboard")
-    board = win.dashboard
-    calls = []
-    real = overview.taste_over_time
-    monkeypatch.setattr(overview, "taste_over_time", lambda conn: calls.append(1) or real(conn))
-    conn = win.ctx.connect(board.profile_id)
-    settings.set_value(
-        conn, "dashboard_cards", [k for k in settings.DASHBOARD_CARDS if k != "trend"]
-    )
-    conn.close()
-    board.refresh()
-    assert calls == []
-    conn = win.ctx.connect(board.profile_id)
-    settings.set_value(conn, "dashboard_cards", list(settings.DASHBOARD_CARDS))
-    conn.close()
-    board.refresh()
-    assert calls == [1] and board.trend_chart.lines
-
-
-def test_the_taste_note_says_where_films_and_tv_are_placed(qtbot, library):  # noqa: F811
-    win = library
-    show_page(win, "Dashboard")
-    note = win.dashboard.trend_note.text()
-    assert "year I rated" in note and "TMDB keeps no watch date" in note
-    assert "finished" in note
-
-
-@pytest.mark.parametrize("size", [(1920, 1040), (2560, 1380)])
-def test_the_taste_note_is_never_cut_off_on_a_full_hd_or_larger_window(qtbot, library, size):  # noqa: F811
-    """At 1920 wide the card is a third of the page and two lines ended the note in "…"."""
-    win = library
-    win.resize(*size)
-    show_page(win, "Dashboard")
-    pump(300)
-    note = win.dashboard.trend_note
-    assert note.isVisible()
-    shown = QLabel.text(note)  # what is on screen (ElidedLabel.text() is the whole note)
-    assert "…" not in shown and shown.split() == note.text().split(), shown
-
-
-def test_the_dashboard_fits_2560_by_1440_with_the_taste_card_and_it_has_room(qtbot, library):  # noqa: F811
-    win = library
-    win.resize(2560, 1440)
-    show_page(win, "Dashboard")
-    pump(300)
-    board = win.dashboard
-    assert board.scroll.verticalScrollBar().maximum() == 0
-    assert board.trend.isVisible()
-    assert board.trend.width() >= 300 and board.trend_chart.height() >= 120
-
-
-def test_the_dashboard_places_the_taste_card_without_overlap_at_every_width(qtbot, library):  # noqa: F811
-    win = library
-    show_page(win, "Dashboard")
-    board = win.dashboard
-    for size in ((1180, 820), (1366, 768), (1920, 1080), (3440, 1440)):
-        win.resize(*size)
-        pump(250)
-        rect = board.trend.geometry()
-        assert board.trend.isVisible() and rect.width() > 200, size
-        for other in board.cards:
-            if other is not board.trend and other.isVisible():
-                assert not rect.intersects(other.geometry()), (size, other)
-        assert not board.scroll.horizontalScrollBar().maximum(), size
-
-
 def test_the_weeks_note_names_the_day_the_setting_starts_them_on(window, qtbot):  # noqa: F811
     from tests.test_desktop import set_up_profile
 
@@ -470,3 +366,63 @@ def test_the_weeks_note_names_the_day_the_setting_starts_them_on(window, qtbot):
     assert page.plays_card.note.text() == "Weeks start on Monday, your time."
     page.set_period("month")
     assert page.plays_card.note.isHidden()
+
+
+def test_the_taste_card_fits_the_dashboard_and_a_point_opens_its_titles(qtbot, library):  # noqa: F811
+    win = library
+    show_page(win, "Dashboard")
+    board = win.dashboard
+    assert board.trend in board.cards and board.trend.isVisible()
+    note = board.trend_note
+    assert "year I rated" in note.text() and "TMDB keeps no watch date" in note.text()
+    assert "finished" in note.text()
+    lines = board.trend_chart.lines
+    assert lines and lines[0].kind == "anime"
+    point = lines[0].points[-1]
+    board.trend_chart.index_clicked.emit(board.trend_chart.index_for("anime", point.year))
+    dialog = finish(qtbot, win)
+    assert dialog.heading.text() == f"Shows you finished and scored in {point.year}"
+    assert dialog.summary.text().startswith(f"{point.count:,} show")
+    close_dialog(win)
+    # At 1920 wide the card is a third of the page and two lines ended the note in "...".
+    for size in ((1920, 1040), (2560, 1380)):
+        win.resize(*size)
+        pump(300)
+        shown = QLabel.text(note)  # what is on screen (ElidedLabel.text() is the whole note)
+        assert "…" not in shown and shown.split() == note.text().split(), (size, shown)
+    win.resize(2560, 1440)
+    pump(300)
+    assert board.scroll.verticalScrollBar().maximum() == 0
+    assert board.trend.width() >= 300 and board.trend_chart.height() >= 120
+    for size in ((1180, 820), (1366, 768), (1920, 1080), (3440, 1440)):
+        win.resize(*size)
+        pump(250)
+        rect = board.trend.geometry()
+        assert board.trend.isVisible() and rect.width() > 200, size
+        for other in board.cards:
+            if other is not board.trend and other.isVisible():
+                assert not rect.intersects(other.geometry()), (size, other)
+        assert not board.scroll.horizontalScrollBar().maximum(), size
+
+
+def test_a_hidden_taste_card_leaves_the_grid_and_is_not_computed(qtbot, library, monkeypatch):  # noqa: F811
+    win = library
+    show_page(win, "Dashboard")
+    board = win.dashboard
+    calls = []
+    real = overview.taste_over_time
+    monkeypatch.setattr(overview, "taste_over_time", lambda conn: calls.append(1) or real(conn))
+
+    def choose(cards):
+        conn = win.ctx.connect(board.profile_id)
+        settings.set_value(conn, "dashboard_cards", cards)
+        conn.close()
+        win._after_settings_saved(["dashboard_cards"])
+        pump(300)
+
+    choose([k for k in settings.DASHBOARD_CARDS if k != "trend"])
+    assert board.trend.isHidden() and board.grid.indexOf(board.trend) == -1
+    assert calls == []
+    choose(list(settings.DASHBOARD_CARDS))
+    assert not board.trend.isHidden() and board.grid.indexOf(board.trend) >= 0
+    assert board.trend.isVisible() and calls and board.trend_chart.lines

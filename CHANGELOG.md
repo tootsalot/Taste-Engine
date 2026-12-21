@@ -57,6 +57,9 @@ Fixes from audits
 - Settings counts the saved pictures in the background, so a full 1 GB picture cache on a slow drive no longer holds up opening its Advanced tab
 - A profile name that ends in a line break is refused, like any other name with characters that aren't allowed. A backup names the profile it restores as, and the old check let that one through
 - A restore that fails partway no longer leaves a copy of the backup behind in the profiles folder: the app now closes the database it was setting up before cleaning up
+- When MyAnimeList, TMDB or Hardcover sends back an empty list, or one missing more than half of what was there, the app reads it again before it removes anything. Before, one bad answer could clear a short list
+- A connection that drops partway through an answer is tried again, like any other connection problem
+- A film or show I liked that TMDB has since deleted no longer stops the suggestions based on my other titles
 
 Faster
 - The database keeps up to 32 MB of recently read pages in memory instead of 2 MB. Reports that read every play jump around the file, and on a made-up library with 140,000 plays a year's new artists went from 1.2 seconds to 0.24

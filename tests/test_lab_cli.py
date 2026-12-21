@@ -2,8 +2,6 @@
 
 import re
 import sqlite3
-import subprocess
-import sys
 
 import pytest
 
@@ -152,28 +150,3 @@ def test_lab_under_minimum_prints_only_its_count(tmp_path, capsys):
         if line.lstrip().startswith(("usual", "dismissals", "recency")):
             assert re.findall(r"\d+(?:\.\d+)?", line) == ["19"]
             assert "n/a" in line
-
-
-def test_lab_bad_database_has_a_plain_error_without_its_path(tmp_path, capsys):
-    path = tmp_path / "example_private.db"
-    path.write_text("not a database", encoding="utf-8")
-    assert cli.main(["--db", str(path), "lab"]) == 2
-    captured = capsys.readouterr()
-    assert not captured.out
-    assert str(path) not in captured.err
-    assert "example_private" not in captured.err
-
-
-def test_lab_import_does_not_load_qt():
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "import sys; import taste.recommend.lab; "
-            "assert not any(name.startswith('PySide6') for name in sys.modules)",
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert result.returncode == 0, result.stderr

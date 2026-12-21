@@ -145,9 +145,10 @@ def test_books_in_stars_and_films_and_tv_mixed(conn):
     assert [(r.medium, r.key) for r in screen.higher] == [("tv", 31), ("film", 21)]
 
 
-def test_each_page_shows_its_hot_takes_and_a_row_opens_its_details(qtbot, library):  # noqa: F811
+def test_each_page_shows_its_hot_takes_a_row_opens_and_they_can_be_turned_off(qtbot, library):  # noqa: F811
     win = library
     reports = win.reports
+    assert not hasattr(reports.music, "hot")  # Last.fm has no scores (the owner)
     for name, view in (("Anime", "anime"), ("Books", "books"), ("Films and TV", "screen")):
         win.sidebar.setCurrentRow(PAGES.index(name))
         pump()
@@ -167,14 +168,7 @@ def test_each_page_shows_its_hot_takes_and_a_row_opens_its_details(qtbot, librar
     assert len(opened) == 1 and opened[0].hit.key == row.row.key
     opened[0].reject()
     pump()
-
-
-def test_music_has_no_hot_takes(library):  # noqa: F811
-    assert not hasattr(library.reports.music, "hot")  # Last.fm has no scores (the owner)
-
-
-def test_hot_takes_can_be_turned_off(library):  # noqa: F811
-    win = library
+    # Turned off in Settings, every page hides the card.
     conn = win.ctx.connect(win.current_profile())
     try:
         settings.set_value(conn, "show_hot_takes", False)
@@ -185,4 +179,4 @@ def test_hot_takes_can_be_turned_off(library):  # noqa: F811
     for name, view in (("Anime", "anime"), ("Books", "books"), ("Films and TV", "screen")):
         win.sidebar.setCurrentRow(PAGES.index(name))
         pump()
-        assert getattr(win.reports, view).hot.isHidden(), name
+        assert getattr(reports, view).hot.isHidden(), name

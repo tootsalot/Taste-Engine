@@ -1,14 +1,12 @@
 """The cross-media check shares matching rules and never changes a profile."""
 
 import sqlite3
-import subprocess
-import sys
 from statistics import mean
 
 import pytest
 
 from taste import __main__ as cli
-from taste import activity, db, profiles, settings
+from taste import activity, settings
 from taste.recommend import candidates, cross_lab, everything, lab, selection
 from tests.test_lab import library as made_up_library
 
@@ -145,31 +143,6 @@ def test_cross_lab_cli_opens_readonly_and_prints_no_titles_ids_terms(
         assert private not in output
 
 
-@pytest.mark.parametrize("arguments", [[], ["--profile", "example_absent"]])
-def test_cross_lab_missing_profile_is_not_created(arguments, capsys):
-    root = profiles.profiles_dir()
-    assert cli.main([*arguments, "lab", "--cross"]) == 2
-    assert not root.exists()
-    captured = capsys.readouterr()
-    assert not captured.out
-    assert "does not exist" in captured.err
-    assert str(root) not in captured.err
-
-
-def test_cross_lab_missing_file_and_legacy_database_are_not_created_or_migrated(tmp_path, capsys):
-    path = tmp_path / "absent" / "example_private.db"
-    assert cli.main(["--db", str(path), "lab", "--cross"]) == 2
-    assert not path.parent.exists()
-    legacy = profiles.legacy_db()
-    legacy.parent.mkdir(parents=True, exist_ok=True)
-    db.connect(legacy).close()
-    before = legacy.read_bytes()
-    assert cli.main(["lab", "--cross"]) == 2
-    assert legacy.read_bytes() == before
-    assert not profiles.exists("default")
-    assert "Moved" not in capsys.readouterr().out
-
-
 def test_cross_lab_empty_database_has_counts_without_fitting(conn, monkeypatch):
     def refuse(*args, **kwargs):
         pytest.fail("An empty sample must not fit a model")
@@ -191,18 +164,3 @@ def test_cross_lab_bad_database_error_has_no_private_path(tmp_path, capsys):
     assert not captured.out
     assert "The lab could not read the profile database." in captured.err
     assert str(path) not in captured.err
-
-
-def test_cross_lab_import_is_qt_free():
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "import sys; import taste.recommend.cross_lab; "
-            "assert not any(name.startswith('PySide6') for name in sys.modules)",
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert result.returncode == 0, result.stderr

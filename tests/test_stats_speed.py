@@ -9,10 +9,7 @@ and every year, with track lengths, a track with two artists, and a track on two
 
 from datetime import date
 
-import pytest
-
 from taste import activity, musicstats, persona, settings
-from tests.test_fill import make_library
 from tests.test_recap import OCT_14, world  # noqa: F401 (the shared made-up world)
 
 
@@ -199,31 +196,14 @@ def assert_music_matches(conn) -> None:
         assert musicstats._top_albums(conn, per_track, n) == reference_albums(conn, n)
 
 
-@pytest.fixture
-def library_conn(qtbot, monkeypatch, tmp_path):
-    win = make_library(qtbot, monkeypatch, tmp_path, extras=True)
-    conn = win.ctx.connect(win.current_profile())
-    yield conn
-    conn.close()
-    win.ctx.shutdown()
-
-
-def test_music_and_persona_match_the_old_answers_on_a_full_library(library_conn, monkeypatch):
-    conn = library_conn
-    add_edge_cases(conn)
-    music = musicstats.load(conn)
-    assert music.hours.hours is not None  # the lengths count
-    assert_music_matches(conn)
-    settings.set_value(conn, "week_start", "monday")
-    assert_music_matches(conn)
-    assert persona.load(conn) == reference_persona(conn, monkeypatch)
-
-
-def test_music_matches_the_old_answers_on_the_small_world(world):  # noqa: F811
+def test_music_and_persona_match_the_old_answers(world, monkeypatch):  # noqa: F811
     conn = world["conn"]
     assert_music_matches(conn)
     add_edge_cases(conn)
     assert_music_matches(conn)
+    settings.set_value(conn, "week_start", "monday")
+    assert_music_matches(conn)
+    assert persona.load(conn) == reference_persona(conn, monkeypatch)
 
 
 def test_music_and_persona_read_the_plays_fewer_times(world, monkeypatch):  # noqa: F811

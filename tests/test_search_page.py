@@ -3,7 +3,6 @@ the query in its own field, tabs with counts, cards 15 to a page, a sheet when a
 clicked, and Back to where the search began. Real widgets, offscreen, on the small made-up
 library in tests/search_world.py."""
 
-import pytest
 from PySide6.QtCore import QPoint, Qt
 from PySide6.QtWidgets import QApplication, QScrollBar
 
@@ -217,10 +216,10 @@ def test_a_wide_window_gets_more_columns_not_wider_cards():
     assert search_page.plan(300, 400).cols == 1  # a sliver still gets a plan
 
 
-@pytest.mark.parametrize("size", [(1180, 820), (1920, 1080), (900, 620)])
-def test_the_page_never_scrolls_sideways(qtbot, win, size):  # noqa: F811
+def test_the_page_never_scrolls_sideways_at_the_smallest_window(qtbot, win):  # noqa: F811
+    """1180 x 820 and up are checked in test_resolutions.py; this is the window's minimum."""
     add_anime(qtbot, win, 20)
-    win.resize(*size)
+    win.resize(900, 620)
     page = enter(qtbot, win, "garden tale")
     qtbot.wait(150)
     bars = [
@@ -233,22 +232,22 @@ def test_the_page_never_scrolls_sideways(qtbot, win, size):  # noqa: F811
     assert all(card.mapToGlobal(QPoint(card.width(), 0)).x() <= right for card in page.cards)
 
 
-@pytest.mark.parametrize("size", [(1180, 820), (1920, 1080), (2560, 1380)])
-def test_posters_keep_their_shape_and_music_is_square(qtbot, win, size):  # noqa: F811
+def test_posters_keep_their_shape_and_music_is_square(qtbot, win):  # noqa: F811
     add_anime(qtbot, win, 20)
-    win.resize(*size)
-    page = enter(qtbot, win, "garden tale")
-    qtbot.wait(150)
-    anime = [c for c in page.cards if c.hit.medium == "anime"]
-    assert anime
-    for card in anime:
-        art = card.art.art_size
-        assert art.height() > art.width()  # portrait, never a landscape crop of the cell
-        assert abs(art.width() / art.height() - search_page.ASPECT) < 0.08 or card.vertical is False
-    page.tabs.buttons["all"].click()
-    music = [c for c in page.cards if c.hit.medium in ("artist", "track")]
-    for card in music:
-        assert card.art.art_size.width() == card.art.art_size.height() or not card.vertical
+    for size in ((1180, 820), (1920, 1080), (2560, 1380)):
+        win.resize(*size)
+        page = enter(qtbot, win, "garden tale")
+        qtbot.wait(150)
+        anime = [c for c in page.cards if c.hit.medium == "anime"]
+        assert anime, size
+        for card in anime:
+            art = card.art.art_size
+            assert art.height() > art.width(), size  # portrait, never a landscape crop
+            assert abs(art.width() / art.height() - search_page.ASPECT) < 0.08 or not card.vertical
+        page.tabs.buttons["all"].click()
+        music = [c for c in page.cards if c.hit.medium in ("artist", "track")]
+        for card in music:
+            assert card.art.art_size.width() == card.art.art_size.height() or not card.vertical
 
 
 def test_tall_cards_are_sized_to_a_poster(qtbot, win):  # noqa: F811

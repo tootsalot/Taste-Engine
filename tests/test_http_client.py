@@ -122,6 +122,11 @@ def test_http_client_without_a_transport_builds_a_real_session():
     [
         (requests.Timeout("slow"), True, "network error: Timeout"),
         (requests.ConnectionError("down"), True, "network error: ConnectionError"),
+        (
+            requests.exceptions.ChunkedEncodingError("cut off"),
+            True,
+            "network error: ChunkedEncodingError",
+        ),
         (requests.TooManyRedirects("loop"), False, "request error: TooManyRedirects"),
     ],
 )

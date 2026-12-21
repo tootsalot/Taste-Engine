@@ -47,6 +47,9 @@ def win(qtbot):
     window.resize(1180, 820)
     window.show()
     qtbot.waitExposed(window)
+    # Off the profile picker: work that starts while it has focus moves focus on, and Qt's
+    # way there crosses the search field, which cancels a search these tests just typed.
+    window.sidebar.focus_current()
     rebuild(qtbot, window)
     yield window
     ctx.shutdown()

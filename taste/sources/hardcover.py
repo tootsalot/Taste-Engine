@@ -15,7 +15,7 @@ from taste import __version__, core, local_time, sync_report
 from taste.db import TIMESTAMP_FORMAT, transaction, utc_now
 from taste.http_client import ApiError, HttpClient
 from taste.raw import store_page
-from taste.sources.coerce import INT_MAX, INT_MIN, BadRow, RowGuard, opt_float, opt_str
+from taste.sources.coerce import INT_MAX, INT_MIN, BadRow, RowGuard, lost_most, opt_float, opt_str
 from taste.sync_log import SyncRun
 
 SOURCE = "hardcover"
@@ -297,7 +297,7 @@ def sync(
             since = None
             run.set_mode("full")
             pages, complete = _read_library(conn, client, access_token, run, user_id, None, out)
-        if not since and complete and len(pages) > 1:
+        if not since and complete:
             pages += _confirm_missing(conn, client, access_token, run, user_id, out, pages)
         with transaction(conn):
             guard = RowGuard(conn)
@@ -407,8 +407,9 @@ def _confirm_missing(
 ) -> list[tuple[int, list[dict[str, Any]]]]:
     """The library pages by offset, like MAL (see mal._confirm_missing): a removal between
     two page requests shifts it and can leave a book on neither page. When a read of
-    several pages misses books that were in the library, it's read again, and the missing
-    books that read does find are kept. Returns them as extra pages."""
+    several pages misses books that were in the library, or any read misses most of them,
+    it's read again, and the missing books that read does find are kept. Returns them as
+    extra pages."""
     seen = {row.get("id") for _, rows in pages for row in rows}
     listed = {
         r[0]
@@ -417,7 +418,7 @@ def _confirm_missing(
         )
     }
     missing = listed - seen
-    if not missing:
+    if not missing or (len(pages) == 1 and not lost_most(missing, listed)):
         return []
     out(f"Hardcover: {len(missing)} books weren't in that read; reading the library again")
     again, _ = _read_library(conn, client, access_token, run, user_id, None, out)

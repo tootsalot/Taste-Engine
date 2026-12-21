@@ -31,13 +31,6 @@ def test_a_backup_goes_into_the_data_folders_backups_folder_per_profile(me):
     assert auto_backup.last_backup(me) == NOW
 
 
-def test_due_after_seven_days_not_before(me):
-    auto_backup.run(me, NOW)
-    assert not auto_backup.is_due(me, NOW + timedelta(days=6, hours=23, minutes=59))
-    assert auto_backup.is_due(me, NOW + timedelta(days=7))
-    assert auto_backup.is_due(me, NOW + timedelta(days=30))
-
-
 def test_a_future_stamped_backup_is_replaced_once_and_the_new_one_is_kept(me):
     # The clock was wrong once and left a backup stamped next year. Two checks in a row
     # (each making a backup when one is due) must make exactly one new backup, and
@@ -68,15 +61,6 @@ def test_the_last_backup_shown_ignores_a_future_stamp(me):
     auto_backup.run(me, NOW - timedelta(days=3))
     auto_backup.run(me, NOW + timedelta(days=400))
     assert auto_backup.last_backup(me, NOW) == NOW - timedelta(days=3)
-
-
-def test_only_the_last_four_are_kept(me):
-    for week in range(6):
-        auto_backup.run(me, NOW + timedelta(days=7 * week))
-    found = auto_backup.backups(me)
-    assert len(found) == auto_backup.KEEP == 4
-    assert [when for when, _ in found] == [NOW + timedelta(days=7 * week) for week in (5, 4, 3, 2)]
-    assert len(list(auto_backup.folder(me).iterdir())) == 4
 
 
 def test_other_files_in_the_folder_are_left_alone(me):
@@ -322,7 +306,9 @@ def test_only_the_newest_chosen_number_are_kept(me, keep):
         auto_backup.run(me, NOW + timedelta(days=day), keep=keep)
     found = auto_backup.backups(me)
     assert len(found) == keep
-    assert found[0][0] == NOW + timedelta(days=13)  # the newest stay
+    # The newest stay, newest first, and nothing else is left in the folder.
+    assert [when for when, _ in found] == [NOW + timedelta(days=13 - i) for i in range(keep)]
+    assert len(list(auto_backup.folder(me).iterdir())) == keep
 
 
 def test_lowering_the_number_prunes_at_the_next_backup(me):

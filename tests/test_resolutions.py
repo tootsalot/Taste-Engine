@@ -10,7 +10,6 @@ seven sizes, from the app's smallest to a 4K monitor, and each page is checked f
 - the Dashboard fitting without scrolling from a 2560 x 1440 window up.
 """
 
-import pytest
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QAbstractButton, QLabel, QScrollBar, QWidget
 
@@ -137,11 +136,14 @@ def right_gap(widget: QWidget, parent: QWidget, inner: int) -> int:
     return inner - widget.mapTo(parent, widget.rect().topRight()).x()
 
 
-@pytest.mark.parametrize("size", [(2560, 1440), (3840, 2160), (1920, 1080), (1366, 768)])
-def test_pictures_end_at_the_right_edge(library, size):  # noqa: F811
+def test_pictures_end_at_the_right_edge(library):  # noqa: F811
     """A full row of covers spreads to the card's edge with equal gaps, not a band of
     left-over (up to a whole picture wide) on the right."""
-    win = library
+    for size in ((2560, 1440), (3840, 2160), (1920, 1080), (1366, 768)):
+        pictures_end_at_the_right_edge(library, size)
+
+
+def pictures_end_at_the_right_edge(win, size):
     win.resize(*size)
     win.sidebar.setCurrentRow(PAGES.index("Dashboard"))
     pump(300)

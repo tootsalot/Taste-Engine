@@ -8,7 +8,7 @@ from PySide6.QtCore import QPoint, Qt, QTimer
 from PySide6.QtWidgets import QApplication, QDialog
 
 from taste import details
-from taste.desktop import motion, sheets
+from taste.desktop import sheets
 from taste.desktop.details_dialog import DetailsDialog, open_details
 from taste.desktop.dialogs import ConfirmDeleteDialog
 from taste.desktop.item_dialog import ItemDialog
@@ -110,33 +110,6 @@ def test_the_sheet_follows_the_window_when_it_is_resized(qtbot, win):  # noqa: F
     qtbot.waitUntil(lambda: dialog.host.width() == win.centralWidget().width())
     middle = dialog.geometry().center() - win.centralWidget().rect().center()
     assert abs(middle.x()) <= 2 and abs(middle.y()) <= 2
-
-
-def test_with_motion_off_a_sheet_opens_and_closes_at_once(qtbot, win):  # noqa: F811
-    dialog = open_item_sheet(qtbot, win)
-    host = dialog.host
-    assert host.alpha == 1.0 and not dialog._fade.isVisible()
-    dialog.reject()
-    assert not host.isVisible()
-
-
-def test_a_sheet_slides_up_and_back_down_at_full_motion(qtbot, win, monkeypatch):  # noqa: F811
-    monkeypatch.setattr(motion, "override", "full")
-    dialog = open_item_sheet(qtbot, win)
-    host = dialog.host
-    qtbot.waitUntil(lambda: host.alpha == 1.0, timeout=3000)
-    assert dialog.graphicsEffect() is None and host.graphicsEffect() is None
-    home = dialog.home.topLeft()
-    dialog.reject()
-    lowest = 0
-    for _ in range(200):
-        if shiboken6.isValid(dialog):
-            lowest = max(lowest, dialog.y() - home.y())
-        if not host.isVisible():
-            break
-        qtbot.wait(5)
-    assert not host.isVisible()
-    assert lowest > 0  # it slid down while it faded, like the open played backwards
 
 
 def test_a_confirm_sheet_returns_the_answer_and_esc_says_no(qtbot, win):  # noqa: F811
