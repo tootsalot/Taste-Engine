@@ -85,7 +85,8 @@ CREATE TABLE IF NOT EXISTS raw_api_pages (
     page_number    INTEGER,
     http_status    INTEGER NOT NULL,
     fetched_at     TEXT NOT NULL,
-    payload        TEXT NOT NULL
+    payload        TEXT NOT NULL,
+    payload_encoding TEXT NOT NULL DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS ix_raw_api_pages_source_fetched ON raw_api_pages (source, fetched_at);
@@ -119,7 +120,9 @@ CREATE TABLE IF NOT EXISTS stg_mal_anime (
     num_list_users      INTEGER,
     popularity_rank     INTEGER,
     score_rank          INTEGER,
-    synopsis            TEXT
+    synopsis            TEXT,
+    broadcast_day       TEXT,
+    broadcast_time      TEXT
 );
 
 CREATE TABLE IF NOT EXISTS stg_mal_anime_genres (
@@ -319,7 +322,10 @@ CREATE TABLE IF NOT EXISTS stg_tmdb_tv (
     keywords_json    TEXT,
     creators_json    TEXT NOT NULL DEFAULT '[]',
     raw_page_id      INTEGER REFERENCES raw_api_pages (raw_page_id),
-    fetched_at       TEXT NOT NULL
+    fetched_at       TEXT NOT NULL,
+    overview            TEXT,
+    original_language   TEXT,
+    origin_country_json TEXT
 );
 
 -- TMDB's recommendations for films I rated highly: the film suggestion candidates.

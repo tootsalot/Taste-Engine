@@ -92,7 +92,7 @@ ANIME_FIELDS = [
 ]
 FIELDS = f"list_status{{{','.join(LIST_STATUS_FIELDS)}}},{','.join(ANIME_FIELDS)}"
 
-_DATE = re.compile(r"^\d{4}(-\d{2}(-\d{2})?)?$")
+_DATE = re.compile(r"\d{4}(-\d{2}(-\d{2})?)?")
 
 
 @dataclass
@@ -509,7 +509,7 @@ def date_event_time(value: str | None) -> tuple[str, str] | None:
     These are calendar dates I typed in, with no time of day or time zone, so the
     time part is always 00:00:00 and the precision says how much to trust it.
     """
-    if not value or not _DATE.match(value):
+    if not value or not _DATE.fullmatch(value):
         return None
     if len(value) == 10:
         return f"{value} 00:00:00", "day"

@@ -208,7 +208,8 @@ def _books(
     if top and top.share >= 0.3:
         traits.append(Trait(f"{top.name[:1].upper()}{top.name[1:]} reader",
                             f"{top.share:.0%} of your books", "books", top.share))  # fmt: skip
-    full_years = [n for y, n in stats.per_year[:-1]][-3:]  # the year in progress left out
+    # The year in progress is left out (it isn't in the list until a book is finished in it).
+    full_years = [n for y, n in stats.per_year if y != stats.this_year][-3:]
     if full_years and max(full_years) >= 24:
         traits.append(Trait("Bookworm", f"up to {max(full_years)} books a year",
                             "books", max(full_years) / 24, "bookish"))  # fmt: skip
@@ -241,6 +242,7 @@ def _films(conn: sqlite3.Connection) -> tuple[list[Trait], int]:
             "ON m.tmdb_id = a.tmdb_id WHERE a.media_type = 'movie' AND a.removed_at IS NULL"
         )
         for g in json.loads(raw or "[]")
+        if g and isinstance(g, str)  # films saved by an old version can hold an empty genre
     )
     if genres:
         name, count = genres.most_common(1)[0]

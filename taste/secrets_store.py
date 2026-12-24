@@ -148,9 +148,16 @@ class SecretStore:
     def delete(self, profile_id: str, name: str) -> None:
         self._check(profile_id, name)
         if self.secure:
-            # Raises when nothing is stored, which is fine.
-            with contextlib.suppress(Exception):
+            from keyring.errors import PasswordDeleteError
+
+            try:
                 self.backend.delete_password(SERVICE, _entry(profile_id, name))
+            except PasswordDeleteError:
+                pass  # nothing was stored, which is fine
+            except Exception as exc:  # a locked store: saying "removed" would leave the key
+                raise SecretStoreError(
+                    f"Couldn't remove it from the credential store ({type(exc).__name__})."
+                ) from None
         self._drop_from_file(profile_id, name)
 
     def delete_all(self, profile_id: str) -> None:

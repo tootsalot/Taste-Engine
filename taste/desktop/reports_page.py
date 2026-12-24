@@ -401,6 +401,7 @@ class ReportsPage(LazyPage, QWidget):
         if self.current in self.built and self.isVisible():
             self._show_check(self.current)
 
+    @profile_guard
     def _show_check(self, key: str) -> None:
         """The For You check at the foot of the page, from the latest saved lists."""
         self.checks_stale.discard(key)

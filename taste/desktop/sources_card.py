@@ -463,10 +463,10 @@ class SourcesCard(Card):
         if source == "hardcover":
             self.disconnect_hardcover()
             return
-        if source == "tmdb" and credentials.tmdb_connected(self.profile_id, self.ctx.store):
-            self.disconnect_tmdb()
-            return
         try:
+            if source == "tmdb" and credentials.tmdb_connected(self.profile_id, self.ctx.store):
+                self.disconnect_tmdb()
+                return
             self.ctx.store.delete(self.profile_id, KEYS[source])
             self.say(f"Removed the {SOURCE_LABELS[source]} {KEY_WORDS[source]}.")
         except SecretStoreError as exc:
@@ -553,6 +553,11 @@ class SourcesCard(Card):
             if not (approve or self._approve_in_browser)(url):
                 self._close(client)
                 self.say("")
+                self.refresh_status()
+                return
+            if self.profile_id != profile_id or not self.ctx.may_start_job(profile_id):
+                # Switched, deleted or closing while the approval question was open.
+                self._close(client)
                 self.refresh_status()
                 return
 

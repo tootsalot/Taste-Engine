@@ -2,7 +2,7 @@ import csv
 
 import pytest
 
-from taste import core, local_time, reports, settings
+from taste import core, local_time, overview, reports, settings
 from taste.config import LastfmSettings, MalSettings
 from taste.db import transaction, unix_to_utc
 from taste.sources import lastfm, mal
@@ -241,8 +241,9 @@ def test_summary_with_data(conn, make_client):
 
 
 def test_genre_label_never_prints_negative_zero():
-    row = {"genre": "Music", "avg_diff": -0.0, "shows_scored": 12}
-    assert reports._genre_label(row) == "Music (+0.00, n=12)"
+    for nothing in (-0.0, -0.004):
+        row = overview.GenreLean("Music", 12, 7.0, 7.0, nothing)
+        assert reports._genre_label(row) == "Music (+0.00, n=12)"
 
 
 def test_csv_cells_never_start_a_formula(tmp_path):

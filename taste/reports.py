@@ -8,7 +8,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
-from taste import activity, overview
+from taste import activity, overview, settings
 
 
 @dataclass(frozen=True)
@@ -127,18 +127,12 @@ def summary_lines(conn: sqlite3.Connection) -> list[str]:
             f"(below on {s['share_scored_below']:.0%} of shows, "
             f"above on {s['share_scored_above']:.0%}, against its mean rounded to a whole score)."
         )
-        genres = conn.execute(
-            "SELECT genre, shows_scored, avg_diff FROM rpt_mal_genre_vs_community "
-            "ORDER BY avg_diff DESC, genre"
-        ).fetchall()
-        named = overview._named_genres(conn)
-        if named is not None:
-            genres = [g for g in genres if g["genre"] in named]
-        if genres:
-            top = ", ".join(_genre_label(g) for g in genres[:5])
-            bottom = ", ".join(_genre_label(g) for g in reversed(genres[-5:]))
-            lines.append(f"  Genres where I'm most generous (min 5 shows): {top}")
-            lines.append(f"  Genres where I'm harshest (min 5 shows): {bottom}")
+        generous, harsh = overview.genre_lean(conn, n=5)  # never the same genre in both
+        least = f"(min {settings.get(conn, 'genre_min_sample')} shows)"
+        for word, genres in (("most generous", generous), ("harshest", harsh)):
+            if genres:
+                named = ", ".join(_genre_label(g) for g in genres)
+                lines.append(f"  Genres where I'm {word} {least}: {named}")
 
     dropped = conn.execute(
         "SELECT list_status, COUNT(*) AS n, AVG(pct_complete) AS avg_pct "
@@ -147,7 +141,9 @@ def summary_lines(conn: sqlite3.Connection) -> list[str]:
     if dropped:
         parts = []
         for row in dropped:
-            pct = f", {row['avg_pct']:.0f}% of the way through on average" if row["avg_pct"] else ""
+            pct = ""
+            if row["avg_pct"] is not None:
+                pct = f", {row['avg_pct']:.0f}% of the way through on average"
             parts.append(f"{row['n']} {row['list_status'].replace('_', ' ')}{pct}")
         lines.append(f"  Shows I stopped: {'; '.join(parts)}.")
 
@@ -204,6 +200,5 @@ def run(conn: sqlite3.Connection, out_dir: Path, out: Callable[[str], None] = pr
         out(f"  {path.name} ({count} {'row' if count == 1 else 'rows'})")
 
 
-def _genre_label(genre: sqlite3.Row) -> str:
-    # Adding 0.0 turns SQLite's -0.0 into 0.0, so a tiny negative prints as +0.00.
-    return f"{genre['genre']} ({genre['avg_diff'] + 0.0:+.2f}, n={genre['shows_scored']})"
+def _genre_label(genre: overview.GenreLean) -> str:
+    return f"{genre.genre} ({overview.signed(genre.avg_diff, 2)}, n={genre.shows_scored})"

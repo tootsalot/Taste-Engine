@@ -2,6 +2,50 @@
 
 Each release's notes on GitHub come from its section here.
 
+## [5.1.1]
+
+Fixes from a read of the whole app. Nothing new to learn, and no setting changed.
+
+For You
+- A pick that Tune moved down says what I asked for. It used to say the opposite ("you asked for lesser-known picks" while asking for well-known ones)
+- Across media compares how known a pick is within its own medium. MyAnimeList counts its users in the hundreds of thousands and Hardcover its readers in the hundreds, so the slider used to move whole media instead of picks
+- Across media's top ten looks for a pick from each medium from the best match down, even after Tune has reordered the list
+- More like this never suggests a book I've already rated
+- While adult anime are hidden, film and TV lists saved while they were shown wait for a refresh, like the anime list does. An adult show and a regular one with the same title are no longer mixed up in the reasons
+- A list setting changed under Tune just before switching lists or profiles is saved instead of lost, and one that couldn't be saved goes back to what is saved
+- An older More like this search that fails no longer ends the newer one
+- Genres and tags with an & in the name show it
+
+Syncs
+- When Hardcover is down, the sync says so instead of trying to read the whole library
+- When a list comes back short and is read again, nothing is removed unless the second read reached the end too
+- A book removed from Hardcover and added again no longer counts each read twice until the next full read
+- TMDB entries with no id are reported as skipped, and a page count that shrinks partway no longer hides that a list is incomplete
+- A film removed and later rated again counts on the day of the new rating. A recommendations answer without a list is a problem in the log instead of clearing the saved ones
+
+Numbers
+- "You vs the crowd" counts only the films and books that have a crowd score, the ones its average is made from
+- A book read twice in earlier years and again this year counts all of its reads
+- Reading pace no longer drops last year when nothing is finished yet this year
+- An artist whose name is spelled with different capitals is one artist in themes too
+- The command line report never lists a genre as both my most generous and my harshest, uses the minimum from Settings, and shows 0% for shows I stopped at the start
+- A difference that rounds to nothing reads "the same as" or "+0.0" instead of "0.0 below" or "-0.0"
+
+Window
+- Picking an older year no longer leaves a dark, unreadable label on the year buttons
+- Rebuild waits while recap cards are being saved, and Open folder opens the new folder after I change it
+- Switching profiles while past recaps are being made starts the new profile's own recaps when that one stops, and never shows the other profile's progress
+- Opening a sheet over one still fading in, clicking quickly between tabs, and new recap cards arriving mid-slide all end in the right place
+- The backup folder question says so when a folder can't be used or saved, and makes room for its messages
+- Removing a picture while it is still being made waits, so it can't come back
+- A picture with only a second choice shows it, and a chart squeezed very narrow draws nothing instead of a tangle
+
+Keys and backups
+- Removing a key says so when the credential store refuses, instead of saying it's gone
+- Errors hide every kind of key and token in a web address, including the last error of a request that gave up
+- A restore reads only the two kinds of compression backups are made with, checks that the file is a Taste Engine database before reading it all, and writes everything into the one file it installs
+- An old backup that another program has open is left for next time instead of failing the new one
+
 ## [5.1.0]
 
 Syncs say plainly what went wrong, For You talks in plain words and has more switches, and the pages share one set of measurements. Also fixes from audits, and a few things got faster.

@@ -330,7 +330,8 @@ def load(conn: sqlite3.Connection) -> dict:
             "JOIN core_item_creators ic ON ic.item_id = e.item_id "
             "AND ic.source = 'lastfm' AND ic.role = 'artist' "
             "JOIN core_creators c ON c.creator_id = ic.creator_id "
-            "WHERE e.source = 'lastfm' AND e.event_type = 'play' GROUP BY c.creator_id, c.name"
+            # By the lowercased name: "Abba" and "ABBA" are two creators and one artist here.
+            "WHERE e.source = 'lastfm' AND e.event_type = 'play' GROUP BY lower(c.name)"
         ).fetchall()
     )
     tags = defaultdict(list)

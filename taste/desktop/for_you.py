@@ -1083,7 +1083,7 @@ def read_lists(conn) -> SimpleNamespace:
         tunings=tunings,
         count=count,
         stored=tuning_panel.stored_settings(conn),
-        withheld=any(recommend.withheld(conn, k) for k in ("anime", "everything")),
+        withheld=any(recommend.withheld(conn, k) for k in ("anime", "everything", "film", "tv")),
         scope=settings.lastfm_scope_note(conn),
         tz_name=settings.get(conn, "timezone"),
     )
@@ -1229,7 +1229,8 @@ class ForYouPage(LazyPage, QWidget):
     # -- data ---------------------------------------------------------------
 
     def set_profile(self, profile_id: str | None) -> None:
-        self._save_tuning()  # under the profile they were moved on, before it changes
+        self.panel.flush()  # both saved under the profile they were moved on, before it changes
+        self._save_tuning()
         self._moved.clear()
         self.profile_id = profile_id
         self._like_generation += 1  # another profile's More like this never lands here
@@ -1411,16 +1412,20 @@ class ForYouPage(LazyPage, QWidget):
         self.ctx.writes.submit(
             profile_id,
             partial(tuning_panel.write_settings, values=values),
-            partial(self._panel_settings_written, profile_id, sorted(values)),
+            partial(self._panel_settings_written, profile_id, values),
             owner=self,
             failure="Couldn't save the list settings.",
         )
 
-    def _panel_settings_written(self, profile_id: str, keys: list, _result, error: str) -> None:
-        if error or profile_id != self.profile_id:
+    def _panel_settings_written(self, profile_id: str, values: dict, _result, error: str) -> None:
+        if profile_id != self.profile_id:
             return
+        if error:  # the panel shows what is saved, so the same change can be tried again
+            self.panel.show_settings(self.stored)
+            return
+        self.stored.update(tuning_panel.typed_settings(values))
         self.say("Rebuilding the lists with your new settings.")
-        self.settings_saved.emit(keys)
+        self.settings_saved.emit(sorted(values))
 
     def say(self, text: str) -> None:
         self.status.setText(text)
@@ -1499,6 +1504,9 @@ class ForYouPage(LazyPage, QWidget):
         return worker
 
     def _like_found(self, answer, error: str) -> None:
+        worker = self.sender()
+        if worker is not None and worker is not self.like_worker:
+            return  # an older one: its failure must not end the search that replaced it
         if answer is None:
             if not error:
                 return

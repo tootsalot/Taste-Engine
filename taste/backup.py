@@ -136,6 +136,10 @@ def _members(archive: zipfile.ZipFile) -> dict[str, zipfile.ZipInfo]:
             raise BackupError("The archive has an unexpected or duplicate member.")
         if member.flag_bits & 1:
             raise BackupError("Encrypted archives are not supported.")
+        # The two kinds backups are written with. The others unpack a whole block at once,
+        # past the size limits below.
+        if member.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+            raise BackupError("The archive uses an unsupported kind of compression.")
         total += member.file_size
         members[name] = member
         if total > MAX_UNPACKED_BYTES or len(members) > MAX_MEMBERS:
@@ -204,12 +208,16 @@ def _check_database(path: Path) -> None:
         with contextlib.suppress(AttributeError, sqlite3.Error):  # no setconfig before 3.12
             conn.setconfig(sqlite3.SQLITE_DBCONFIG_DEFENSIVE, True)
         conn.execute("PRAGMA trusted_schema = OFF")
-        if conn.execute("PRAGMA quick_check").fetchone()[0] != "ok":
-            raise BackupError("The backup database is damaged.")
         if not _schema_is_plain(conn) or (
-            conn.execute("SELECT 1 FROM app_settings LIMIT 1").description is None
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'app_settings'"
+            ).fetchone()
+            is None
         ):
             raise BackupError("The backup database has an unsupported schema.")
+        # Last: it reads the whole file, and runs what the schema says while it does.
+        if conn.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+            raise BackupError("The backup database is damaged.")
     finally:
         conn.close()
 
@@ -280,7 +288,9 @@ def restore(
                 # full setup: its stamp could match this build while its views don't.
                 with contextlib.closing(db.connect(stage / "profile.db", setup=False)) as conn:
                     conn.execute("PRAGMA user_version = 0")
-                db.connect(stage / "profile.db").close()
+                with contextlib.closing(db.connect(stage / "profile.db")) as conn:
+                    # Everything into the main file: only that file is installed.
+                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
                 # Each destination is created exclusively. Retained recaps always survive.
                 if (stage / "recaps").exists():
                     recap_root.mkdir(parents=True, exist_ok=True)

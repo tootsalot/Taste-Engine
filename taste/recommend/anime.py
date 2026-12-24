@@ -150,41 +150,40 @@ def anime_recommendations(
     }
     today = (now or datetime.now()).date().isoformat()
 
+    # Adult shows still steer the picks, but are never named on a card while they're hidden.
+    adult = (
+        set()
+        if cfg["include_nsfw"]
+        else {k for k, f in facts.items() if f.get("nsfw_rating") == "black"}
+    )
     # Who recommends each candidate, for the reasons line. English titles when MAL has one.
     sources: dict[int, list[tuple[float, str, int]]] = {}
-    for rec_id, title, score, votes in conn.execute(
+    for rec_id, title, score, votes, seed_id in conn.execute(
         "SELECT r.recommended_id, COALESCE(NULLIF(a.title_en, ''), a.title), l.score, "
-        "r.num_recommendations "
+        "r.num_recommendations, r.mal_anime_id "
         "FROM stg_mal_anime_recommendations r JOIN stg_mal_list_entries l "
         "ON l.mal_anime_id = r.mal_anime_id "
         "JOIN stg_mal_anime a ON a.mal_anime_id = r.mal_anime_id "
         "WHERE l.removed_at IS NULL AND l.score > ?",
         (mine or 10,),
     ):
+        if seed_id in adult:
+            continue
         sources.setdefault(rec_id, []).append(
             ((score - (mine or 0)) * math.log1p(votes), title, score, votes)
         )
     related: dict[int, tuple[str, str, int]] = {}
-    for rel_id, kind, title, score in conn.execute(
+    for rel_id, kind, title, score, seed_id in conn.execute(
         "SELECT r.related_id, r.relation_type, COALESCE(NULLIF(a.title_en, ''), a.title), "
-        "l.score FROM stg_mal_related_anime r "
+        "l.score, r.mal_anime_id FROM stg_mal_related_anime r "
         "JOIN stg_mal_list_entries l ON l.mal_anime_id = r.mal_anime_id "
         "JOIN stg_mal_anime a ON a.mal_anime_id = r.mal_anime_id "
         "WHERE l.removed_at IS NULL AND l.score > ? ORDER BY l.score DESC",
         (mine or 10,),
     ):
-        if kind in enrich.RELATED_KINDS and rel_id not in related:
+        if seed_id not in adult and kind in enrich.RELATED_KINDS and rel_id not in related:
             related[rel_id] = (kind, title, score)
 
-    if not cfg["include_nsfw"]:
-        # Adult shows still steer the picks, but are never named on a card.
-        adult = {k for k, f in facts.items() if f.get("nsfw_rating") == "black"}
-        hidden_titles = {facts[k]["title_en"] or facts[k]["title"] for k in adult}
-        sources = {
-            rec_id: [s for s in found if s[1] not in hidden_titles]
-            for rec_id, found in sources.items()
-        }
-        related = {k: v for k, v in related.items() if v[1] not in hidden_titles}
     # Sequels and other seasons of shows on my list, for the "include sequels" filter.
     sequels = {
         r[0]

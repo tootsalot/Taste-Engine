@@ -220,7 +220,13 @@ def _rank(kind: str, recs: list[Rec], tuning: Tuning) -> list[Ranked]:
         for r in recs
         if r.facts.get("tune", {}).get("year")
     }
-    pop_z, year_z = _z(popularity), _z(years)
+    # Across media, each medium's popularity is compared with its own: MAL counts its users
+    # in hundreds of thousands and Hardcover its readers in hundreds, so in one pile the
+    # slider moved whole media instead of picks.
+    pop_z, year_z = {}, _z(years)
+    for medium in {r.kind for r in recs} if kind == "everything" else {None}:
+        theirs = {r.item_key for r in recs if medium is None or r.kind == medium}
+        pop_z.update(_z({key: value for key, value in popularity.items() if key in theirs}))
     ranked = []
     for rec in recs:
         medium = rec.kind if kind == "everything" else kind
@@ -258,11 +264,16 @@ def _why(kind: str, ranked: Ranked, tuning: Tuning) -> list[str]:
         else:
             words.append("what other people think counts extra")
     if abs(shifts.get("discovery", 0)) >= SHIFT_WORTH_A_WORD:
-        lesser = (shifts["discovery"] > 0) == (tuning.discovery > 0)
-        words.append("you asked for lesser-known picks" if lesser else "lots of people know it")
+        # The slider and the move together say how known the pick is: moved up while asking
+        # for well-known picks means many people know it, moved down means few do.
+        if tuning.discovery > 0:
+            lesser = shifts["discovery"] > 0
+            words.append("you asked for lesser-known picks" if lesser else "lots of people know it")
+        else:
+            known = shifts["discovery"] > 0
+            words.append("lots of people know it" if known else "you asked for well-known picks")
     if abs(shifts.get("era", 0)) >= SHIFT_WORTH_A_WORD:
-        newer = (shifts["era"] > 0) == (tuning.era > 0)
-        words.append("you asked for newer titles" if newer else "you asked for older titles")
+        words.append(f"you asked for {'newer' if tuning.era > 0 else 'older'} titles")
     if shifts.get("boost"):
         boosted = _matches(ranked.rec, tuning.boost)
         words.append(f"you boosted {' and '.join(boosted).lower()}")

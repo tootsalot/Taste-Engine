@@ -274,12 +274,7 @@ class SpanBar(QWidget):
             self.switch.set_value(span)
             self.older.setCurrentIndex(0)
             return
-        # An older year: no button is lit (the group has to let go of the lit one first).
-        self.switch.group.setExclusive(False)
-        for button in self.switch.buttons.values():
-            button.setChecked(False)
-        self.switch.group.setExclusive(True)
-        self.switch.pill.hide()
+        self.switch.clear()  # an older year: no button is lit
         self.older.setCurrentIndex(max(self.older.findData(span), 0))
 
 

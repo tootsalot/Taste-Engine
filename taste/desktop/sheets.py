@@ -210,7 +210,13 @@ class SheetHost(QWidget):
         `sheet` closes. The new one appears at once (the dimming is already there)."""
         focus = self._focus_now()
         self.below.append((old, focus if focus is not None and old.isAncestorOf(focus()) else None))
+        # An opening still under way ends here: it moves whichever sheet is in front, and the
+        # dimming stopped partway.
+        self._stop_animation()
+        self.alpha = 1.0
+        old.set_fade(0.0)
         old.hide()
+        self.update()
         self.sheet = sheet
         sheet.setParent(self, Qt.WindowType.SubWindow)
         sheet.host = self
@@ -244,7 +250,7 @@ class SheetHost(QWidget):
     def dismiss_gone(self) -> None:
         """The sheet that should come back was deleted: close as if nothing were open."""
         self.sheet = None
-        if self.below:
+        while self.below:
             back, _ = self.below.pop()
             if isValid(back):
                 self.sheet = back

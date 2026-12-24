@@ -11,7 +11,7 @@ from PySide6.QtCore import Signal
 from PySide6.QtWidgets import QGridLayout, QHBoxLayout, QPushButton, QWidget
 
 from taste import local_time, recommend, settings
-from taste.desktop.context import AppContext
+from taste.desktop.context import AppContext, profile_guard
 from taste.desktop.details_dialog import PAGE_SIZE, Pager
 from taste.desktop.widgets import Card, ElidedLabel, card_title, label
 from taste.recommend import Hidden
@@ -96,6 +96,7 @@ class HiddenPicksCard(Card):
         self.profile_id = profile_id
         self.page = 0
 
+    @profile_guard
     def refresh(self) -> None:
         """Read the hidden titles again and redraw the rows."""
         found: list[Hidden] = []

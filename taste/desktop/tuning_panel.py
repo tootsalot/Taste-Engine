@@ -102,6 +102,11 @@ class Slider(QWidget):
         self.slider.blockSignals(False)
 
 
+def _literal(text: str) -> str:
+    """Text for a button or a menu, where a lone & is taken as a shortcut and not shown."""
+    return text.replace("&", "&&")
+
+
 class GenrePicker(QToolButton):
     """A button whose menu ticks genres (or tags), most common in the pool first."""
 
@@ -133,7 +138,7 @@ class GenrePicker(QToolButton):
 
     def _add(self, name: str, count: int) -> None:
         text = f"{name} ({count})" if count else name
-        action = self.menu_.addAction(text)
+        action = self.menu_.addAction(_literal(text))
         action.setCheckable(True)
         action.setChecked(any(p.casefold() == name.casefold() for p in self.picked))
         action.toggled.connect(lambda on, n=name: self._toggle(n, on))
@@ -148,7 +153,7 @@ class GenrePicker(QToolButton):
         if not self.picked:
             self.setText(f"{self.title}: none")
         elif len(self.picked) <= 2:
-            self.setText(f"{self.title}: {', '.join(self.picked)}")
+            self.setText(f"{self.title}: {_literal(', '.join(self.picked))}")
         else:
             self.setText(f"{self.title}: {len(self.picked)} picked")
         self.setToolTip(plain_tip(", ".join(self.picked)) if self.picked else "")
@@ -390,7 +395,13 @@ class TuningPanel(Card):
         current: Tuning,
         stored: dict[str, object],
     ) -> None:
-        """Fill the controls for one list. Changes nothing (no signal fires)."""
+        """Fill the controls for one list. Changes nothing, except that a setting typed a
+        moment ago and still waiting on its pause is sent first (it would be lost)."""
+        if self._settings_timer.isActive():
+            before = dict(self.stored)
+            self.flush()
+            sent = {k: v for k, v in self.stored.items() if k not in before or before[k] != v}
+            stored = {**stored, **sent}
         self._filling = True
         try:
             self.kind, self.pool, self.tuning = kind, pool, current
@@ -534,9 +545,7 @@ class TuningPanel(Card):
         self.settings_note.style().unpolish(self.settings_note)
         self.settings_note.style().polish(self.settings_note)
         if changed:
-            self.stored.update(
-                {key: settings.validate(key, value) for key, value in changed.items()}
-            )
+            self.stored.update(typed_settings(changed))
             self.settings_changed.emit(changed)
 
     def flush(self) -> None:
@@ -544,6 +553,11 @@ class TuningPanel(Card):
         if self._settings_timer.isActive():
             self._settings_timer.stop()
             self._send_settings()
+
+
+def typed_settings(values: dict) -> dict[str, object]:
+    """The panel's settings as they read back once saved."""
+    return {key: settings.validate(key, value) for key, value in values.items()}
 
 
 def write_settings(conn, values: dict) -> None:

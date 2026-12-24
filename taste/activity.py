@@ -491,7 +491,10 @@ BOOKS_SQL = (
     "JOIN core_item_external_ids x ON x.item_id = e.item_id AND x.source = 'hardcover' "
     "  AND x.id_type = 'hardcover_book_id' "
     "JOIN stg_hardcover_books b ON b.book_id = CAST(x.external_id AS INTEGER) "
-    "JOIN stg_hardcover_user_books ub ON ub.book_id = b.book_id AND ub.removed_at IS NULL "
+    # The newest library entry only: a book removed and added again has two until the next
+    # full read, and each read-through counted once for both.
+    "JOIN stg_hardcover_user_books ub ON ub.user_book_id = (SELECT MAX(u.user_book_id) "
+    "  FROM stg_hardcover_user_books u WHERE u.book_id = b.book_id AND u.removed_at IS NULL) "
     "WHERE e.source = 'hardcover' AND e.event_type = 'read_finished' "
 )
 

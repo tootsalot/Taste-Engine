@@ -791,3 +791,15 @@ def test_a_segment_label_stays_light_until_the_pill_is_under_it(qtbot, monkeypat
     rules = dict(re.findall(r'(QPushButton\[role="segment"\][^{]*)\{([^}]*)\}', theme.STYLESHEET))
     assert theme.ON_ACCENT not in rules['QPushButton[role="segment"]:checked ']
     assert theme.ON_ACCENT in rules['QPushButton[role="segment"][lit="true"] ']
+
+
+def test_an_older_year_leaves_no_dark_label_on_the_switch(qtbot):
+    from taste.desktop.books_view import SpanBar
+
+    bar = SpanBar("books")
+    qtbot.addWidget(bar)
+    bar.set_years([str(year) for year in range(2024, 2014, -1)])
+    bar.show_span("2023")
+    assert bar.switch.buttons["2023"].property("lit")
+    bar.show_span("2016")
+    assert not any(b.property("lit") for b in bar.switch.buttons.values())

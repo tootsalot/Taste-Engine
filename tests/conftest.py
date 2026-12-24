@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 import requests
+from keyring.errors import PasswordDeleteError
 
 from taste import db
 from taste.http_client import HttpClient
@@ -267,7 +268,7 @@ class FakeKeyring:
 
     def delete_password(self, service, entry):
         if (service, entry) not in self.saved:
-            raise KeyError(entry)
+            raise PasswordDeleteError(entry)
         del self.saved[(service, entry)]
 
 

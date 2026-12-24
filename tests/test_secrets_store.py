@@ -23,8 +23,13 @@ def test_keyring_backend_stores_outside_the_database():
     assert not (profiles.profiles_dir() / "me.keys.json").exists()
     db_bytes = profiles.db_path("me").read_bytes()
     assert KEY.encode() not in db_bytes
+    ring.delete_password, works = lambda *_: 1 / 0, ring.delete_password  # a locked store
+    with pytest.raises(SecretStoreError):  # never "removed" while the key is still there
+        store.delete("me", "LASTFM_API_KEY")
+    ring.delete_password = works
     store.delete("me", "LASTFM_API_KEY")
     assert ring.saved == {}
+    store.delete("me", "LASTFM_API_KEY")  # nothing stored: nothing to say
 
 
 def test_file_fallback_when_no_keyring():

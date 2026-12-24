@@ -510,10 +510,9 @@ def anime(p: QPainter, data: RecapData, pictures: Pictures) -> float:
         line = f"Your favorite: {a.best.title}, you gave it {a.best.my_score:g}."
         y = chip(p, y, line, theme.LILAC) + 20
     if a.avg_diff is not None:
-        direction = "above" if a.avg_diff > 0 else "below"
         level = f", level on {a.level}" if a.level else ""
         line = (
-            f"You averaged {abs(a.avg_diff):.2f} points {direction} MAL. Next to the MAL score "
+            f"{against(a.avg_diff, 2, 'points', 'MAL')} Next to the MAL score "
             f"rounded to a whole point, you were higher on {a.above}{level} and lower on "
             f"{a.below}."
         )
@@ -523,6 +522,14 @@ def anime(p: QPainter, data: RecapData, pictures: Pictures) -> float:
         line = f"Most watched genre: {genre}, {n} {'show' if n == 1 else 'shows'}."
         y = chip(p, y, line, theme.LILAC) + 20
     return y
+
+
+def against(diff: float, places: int, unit: str, crowd: str) -> str:
+    """My average next to the crowd's, in a sentence."""
+    if not round(diff, places):
+        return f"You averaged the same as {crowd}."
+    direction = "above" if diff > 0 else "below"
+    return f"You averaged {abs(diff):.{places}f} {unit} {direction} {crowd}."
 
 
 def books(p: QPainter, data: RecapData, pictures: Pictures) -> float:
@@ -538,8 +545,7 @@ def books(p: QPainter, data: RecapData, pictures: Pictures) -> float:
     if b.best:
         y = chip(p, y, f"Your favorite: {b.best.title}, {b.best.mine:g} stars.", theme.AMBER) + 20
     if b.avg_diff is not None:
-        direction = "above" if b.avg_diff > 0 else "below"
-        line = f"You averaged {abs(b.avg_diff):.2f} stars {direction} everyone else."
+        line = against(b.avg_diff, 2, "stars", "everyone else")
         y = chip(p, y, line, theme.AMBER) + 20
     if b.top_author and b.top_author[1] > 1:
         line = f"Most read author: {b.top_author[0]}, {b.top_author[1]} books."
@@ -557,8 +563,7 @@ def _screen(p: QPainter, s, what: str, noun: str, pictures: Pictures) -> float:
         line = f"Your favorite: {s.best.title}, you rated it {s.best.mine:g}."
         y = chip(p, y, line, theme.TEAL) + 20
     if s.avg_diff is not None:
-        direction = "above" if s.avg_diff > 0 else "below"
-        line = f"You averaged {abs(s.avg_diff):.1f} points {direction} TMDB."
+        line = against(s.avg_diff, 1, "points", "TMDB")
         y = chip(p, y, line, theme.TEAL) + 20
     if s.top_person:
         role = "director" if noun == "film" else "creator"

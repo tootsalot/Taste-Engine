@@ -286,7 +286,11 @@ class ImageCache:
         return path
 
     def size(self) -> int:
-        return sum(f.stat().st_size for f in self._files())
+        total = 0
+        for f in self._files():
+            with contextlib.suppress(OSError):  # evicted by a download while counted
+                total += f.stat().st_size
+        return total
 
     def clear(self) -> None:
         """Delete every cached picture. They download again when next shown."""

@@ -289,7 +289,9 @@ def _books(conn: sqlite3.Connection, links, seed: str) -> list[Rec]:
     hidden = hidden_keys(conn, "book")
     shelf = dict(
         conn.execute(
-            "SELECT book_id, status_id FROM stg_hardcover_user_books WHERE removed_at IS NULL"
+            # A book I rated is read, whatever shelf it is still on (0 is no shelf to suggest).
+            "SELECT book_id, CASE WHEN rating IS NULL THEN status_id ELSE 0 END "
+            "FROM stg_hardcover_user_books WHERE removed_at IS NULL"
         ).fetchall()
     )
     recs = []

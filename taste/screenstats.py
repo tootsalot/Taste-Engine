@@ -74,6 +74,7 @@ class ScreenStats:
     tv_bands: list[Band] = field(default_factory=list)
     people: list[Person] = field(default_factory=list)
     hot: HotTakes = field(default_factory=HotTakes)  # furthest from TMDB, films and TV mixed
+    films_compared: int = 0  # how many films film_diff is over
 
 
 def _local_day(utc_text: str | None, zone: ZoneInfo) -> str:
@@ -193,6 +194,7 @@ def load(conn: sqlite3.Connection, span: str = "all") -> ScreenStats:
         tv_bands=score_bands([(r.average, r.rating) for r in shows if r.average]),
         people=people[:PEOPLE_SHOWN],
         hot=hottakes.load(conn, "screen", [(tmdb.ID_TYPES[r.kind], r.tmdb_id) for r in rated]),
+        films_compared=sum(1 for r in films if r.average),
     )
 
 

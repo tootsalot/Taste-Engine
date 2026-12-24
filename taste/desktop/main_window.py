@@ -544,6 +544,8 @@ class MainWindow(QMainWindow):
 
     def _after_sync(self, _results: dict) -> None:
         """Pages off screen redraw when they're next shown, not now (step 5)."""
+        if self._closing:
+            return
         for page in (self.reports, self.for_you, self.recap):
             page.refresh_later()
         self.make_recaps()
@@ -777,9 +779,16 @@ class MainWindow(QMainWindow):
         self.ctx.track(worker)
         worker.start()
 
-    def _backup_folder_saved(self, _kept: object, _error: str) -> None:
+    def _backup_folder_saved(self, kept: object, error: str) -> None:
+        """`kept` is False when the picked folder went away and the default is used instead."""
         self._saving_backup_folder = False
         self.settings.refresh_backup_folder()
+        if error:
+            # Nothing was recorded. Not check_backup: it would ask again at once.
+            self.say("Couldn't save the backup folder. The next backup check asks again.")
+            return
+        if kept is False:
+            self.say("That folder can't be used any more, so backups go to the default folder.")
         self.check_backup()
 
     def back_up_now(self) -> AutoBackupWorker | None:
@@ -884,11 +893,15 @@ class MainWindow(QMainWindow):
         return worker
 
     def _auto_recap_finished(self) -> None:
-        """A switch during the drawing skipped the new profile's check: run it now."""
+        """Past recaps that waited for this drawing start. A switch during it skipped the
+        new profile's check: run that now."""
         worker = self.sender()
-        if worker is None or self._closing or worker.profile_id == self.current_profile():
+        if worker is None or self._closing:
             return
-        QTimer.singleShot(0, self, self.make_recaps)
+        worker.wait()  # finished is sent just before the thread ends
+        self._start_waiting_past()
+        if worker.profile_id != self.current_profile():
+            QTimer.singleShot(0, self, self.make_recaps)
 
     def _on_recaps_made(self, _made: list) -> None:
         worker = self.sender()
@@ -952,14 +965,13 @@ class MainWindow(QMainWindow):
             return  # closing, or the profile is gone: it goes on at the next launch
         self.dashboard.past.making(0, len(periods))
         if self.auto_recap is not None and self.auto_recap.isRunning():
-            # One drawing at a time: start once the automatic check is done.
+            # One drawing at a time: _auto_recap_finished starts it.
             self._past_waiting = periods
-            self.auto_recap.finished.connect(self._start_waiting_past)
             return
         worker = RecapWorker(
             self.current_profile(), self.ctx.art.cache, self.ctx.now(), batch=periods
         )
-        worker.progress.connect(self.dashboard.past.making)
+        worker.progress.connect(self._past_progress)
         worker.finished.connect(self._past_finished)
         self.past_worker = worker
         self.ctx.track(worker)
@@ -970,10 +982,22 @@ class MainWindow(QMainWindow):
         if periods:
             self._start_past(periods)
 
+    def _past_progress(self, done: int, total: int, name: str = "") -> None:
+        worker = self.sender()
+        if worker is not None and worker.profile_id == self.current_profile():
+            self.dashboard.past.making(done, total, name)
+
     def _past_finished(self) -> None:
         worker = self.sender()
-        if worker is None or worker.profile_id != self.current_profile():
-            return  # another profile's batch, stopped by the switch
+        if worker is None or self._closing:
+            return
+        if worker.profile_id != self.current_profile():
+            # Another profile's batch, stopped by the switch. This profile's own checks were
+            # skipped while it was still drawing: run them now.
+            worker.wait()
+            QTimer.singleShot(0, self, self.make_recaps)
+            QTimer.singleShot(0, self, self.offer_past_recaps)
+            return
         conn = self._connect_or_gone(worker.profile_id)
         if conn is None:
             return
@@ -1352,6 +1376,7 @@ class MainWindow(QMainWindow):
         target = profiles.picture_path(pid)
         worker = CallWorker(lambda: save_picture(path, target))
         self.picture_worker = worker
+        worker.profile_id = pid  # deleting the profile waits for it
         self.picture_profile = pid
         worker.done.connect(self._picture_made)
         self.ctx.track(worker)
@@ -1374,6 +1399,9 @@ class MainWindow(QMainWindow):
     def remove_picture(self) -> None:
         pid = self.current_profile()
         if pid is not None:
+            if self.picture_worker is not None and self.picture_worker.isRunning():
+                self.say("Still making the last picture. Try again in a moment.")
+                return
             try:
                 profiles.picture_path(pid).unlink(missing_ok=True)
             except OSError:  # open in another program on Windows

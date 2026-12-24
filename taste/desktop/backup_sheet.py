@@ -18,7 +18,7 @@ from PySide6.QtCore import QSize
 from PySide6.QtWidgets import QFileDialog, QHBoxLayout, QPushButton, QVBoxLayout, QWidget
 
 from taste import auto_backup
-from taste.desktop import theme
+from taste.desktop import sheets, theme
 from taste.desktop.context import AppContext
 from taste.desktop.sheets import CLOSE_ROOM, Sheet
 from taste.desktop.widgets import ElidedLabel, heading, label, plain_tip
@@ -134,6 +134,7 @@ class BackupFolderSheet(Sheet):
         if checking:
             self.error.hide()
         self.progress.setVisible(checking)
+        sheets.refit(self)  # room for the line that came or went
 
     def _checked(self, result: tuple[Path | None, str] | None, error: str) -> None:
         self._show_checking(False)
@@ -143,6 +144,7 @@ class BackupFolderSheet(Sheet):
         if folder is None:
             self.error.setText(problem or "Couldn't check that folder. Try another.")
             self.error.show()
+            sheets.refit(self)
             return
         self.picked = folder
         self.accept()

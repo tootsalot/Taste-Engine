@@ -157,10 +157,12 @@ class Veil(QWidget):
 
     def paintEvent(self, event) -> None:  # noqa: N802 (Qt naming)
         painter = QPainter(self)
-        color = QColor(self.color)
-        color.setAlphaF(max(0.0, min(self.alpha, 1.0)))
-        painter.fillRect(self.rect(), color)
-        painter.end()
+        try:
+            color = QColor(self.color)
+            color.setAlphaF(max(0.0, min(self.alpha, 1.0)))
+            painter.fillRect(self.rect(), color)
+        finally:
+            painter.end()
 
 
 VEIL_START = 0.5  # how much of the old look the new content starts under (never fully hidden)
@@ -215,15 +217,23 @@ def crossfade(container: QWidget, switch: Callable[[], None], start: float = VEI
 # ---------------------------------------------------------------------------
 
 
+def _forget_deleted(running: dict) -> None:
+    """A widget deleted mid-animation takes its animation with it, so its cleanup never
+    runs: drop those entries."""
+    for widget in [w for w in running if not isValid(w)]:
+        del running[widget]
+
+
 def resize_width(widget: QWidget, width: int, after: Callable[[], None] | None = None) -> None:
     """Animate a fixed width (the sidebar collapsing). Ends fixed at `width`. A change
     while one is running stops that one first: left running, it would end at its own
     width after this one does (a collapsed sidebar that says it's open). `after` is called
     after each step (whatever places the widget beside it)."""
+    _forget_deleted(_resizing)
     running = _resizing.pop(widget, None)
     if running is not None:
         running.stop()  # stop() doesn't send finished, so its last step never runs
-        _keep.discard(running)
+        running.deleteLater()
 
     def set_width(value: int) -> None:
         widget.setFixedWidth(value)
@@ -235,7 +245,7 @@ def resize_width(widget: QWidget, width: int, after: Callable[[], None] | None =
     if not ms or start == width:
         set_width(width)
         return
-    animation = QVariantAnimation()
+    animation = QVariantAnimation(widget)  # goes with the widget, mid-way or not
     animation.setDuration(ms)
     animation.setStartValue(start)
     animation.setEndValue(width)
@@ -246,6 +256,7 @@ def resize_width(widget: QWidget, width: int, after: Callable[[], None] | None =
     def finish() -> None:
         if _resizing.get(widget) is animation:
             del _resizing[widget]
+        animation.deleteLater()
         set_width(width)
 
     _run(animation, finish)
@@ -259,11 +270,14 @@ def reveal(widget: QWidget, shown: bool, done: Callable[[], None] | None = None)
     put back at the end. The widget must already have a parent.
     """
     ms = duration()
+    _forget_deleted(_revealing)
+    _forget_deleted(_targets)
     running = _revealing.pop(widget, None)
+    _targets.pop(widget, None)
     if running is not None:  # changed its mind halfway: start from where it is
         animation, low, high = running
         animation.stop()
-        _keep.discard(animation)
+        animation.deleteLater()
     else:
         low, high = widget.minimumHeight(), widget.maximumHeight()
     if not ms or not widget.parentWidget() or not widget.parentWidget().isVisible():
@@ -278,7 +292,7 @@ def reveal(widget: QWidget, shown: bool, done: Callable[[], None] | None = None)
     end = target if shown else 0
     widget.setFixedHeight(start)
     widget.setVisible(True)
-    animation = QVariantAnimation()
+    animation = QVariantAnimation(widget)  # goes with the widget, mid-way or not
     animation.setDuration(ms)
     animation.setEasingCurve(_curve())
     animation.setStartValue(start)
@@ -287,6 +301,8 @@ def reveal(widget: QWidget, shown: bool, done: Callable[[], None] | None = None)
 
     def finish() -> None:
         _revealing.pop(widget, None)
+        _targets.pop(widget, None)
+        animation.deleteLater()
         widget.setMinimumHeight(low)
         widget.setMaximumHeight(high)
         if not shown:

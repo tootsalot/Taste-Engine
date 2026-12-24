@@ -13,7 +13,7 @@ from functools import partial
 from PySide6.QtCore import QSize
 from PySide6.QtWidgets import QGridLayout, QHBoxLayout, QWidget
 
-from taste import charts, screenstats, settings
+from taste import charts, overview, screenstats, settings
 from taste.desktop import theme
 from taste.desktop.books_view import CoverWall, PersonCard, ShareList, SpanBar, WallItem
 from taste.desktop.cards import StatRow, chart_card
@@ -199,7 +199,7 @@ class ScreenView(SpanLoading, QWidget):
         )
         self.spread_card.note.setText(
             f"Your average {average:.1f}"
-            + (f", {diff:+.1f} against TMDB" if diff is not None else "")
+            + (f", {overview.signed(diff)} against TMDB" if diff is not None else "")
             if average is not None
             else "Half a point to 10"
         )
@@ -227,7 +227,7 @@ class ScreenView(SpanLoading, QWidget):
                 "out of 10",
             ),
             tile(
-                f"{s.film_diff:+.1f}" if s.film_diff is not None else "-",
+                overview.signed(s.film_diff) if s.film_diff is not None else "-",
                 "vs the TMDB average",
                 "your films",
             ),

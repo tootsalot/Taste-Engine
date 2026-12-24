@@ -8,6 +8,7 @@ newest few. Qt-free, so it is tested on its own.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import time
 from datetime import datetime, timedelta, timezone
@@ -315,7 +316,8 @@ def run(
     real = [item for item in found if not _is_future(item[0], now)]
     wrong = sorted((item for item in found if _is_future(item[0], now)), key=lambda i: i[0])
     for _, old in (real + wrong)[max(keep, 1) :]:  # never the one just written
-        old.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):  # held open (a sync tool, say): it goes next time
+            old.unlink(missing_ok=True)
     _remove_abandoned_partials(target.parent)
     return target
 

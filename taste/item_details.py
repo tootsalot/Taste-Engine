@@ -239,7 +239,7 @@ def _book(conn: sqlite3.Connection, book_id: int) -> Card | None:
         "b.pages, b.release_year, b.rating AS average, b.ratings_count, b.image_url, "
         "b.authors_json, b.genres_json "
         "FROM stg_hardcover_user_books ub JOIN stg_hardcover_books b ON b.book_id = ub.book_id "
-        "WHERE b.book_id = ? AND ub.removed_at IS NULL",
+        "WHERE b.book_id = ? AND ub.removed_at IS NULL ORDER BY ub.user_book_id DESC LIMIT 1",
         (book_id,),
     ).fetchone()
     if row is None:

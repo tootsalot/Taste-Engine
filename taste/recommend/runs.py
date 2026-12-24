@@ -20,6 +20,9 @@ from taste.recommend.screen import film_recommendations, tv_recommendations
 
 KEEP_RUNS = 20  # saved runs kept for each list; older ones are pruned after a save
 POOL_MAX = tuning.POOL_MAX
+# Lists whose cards can name an anime. A film or show can be the same title as an adult
+# anime (an anime film rated on both sites), and a card's reasons may name it.
+NAMES_ANIME = ("anime", "everything", "film", "tv")
 
 
 def save_run(
@@ -28,7 +31,7 @@ def save_run(
     params = {
         k: settings.get(conn, k) for k in REC_SETTINGS if k != "mix_balance" or kind == "everything"
     }
-    if kind in ("anime", "everything"):
+    if kind in NAMES_ANIME:
         params["anime_visibility"] = themes.visibility(conn)
     run_id = conn.execute(
         "INSERT INTO rec_runs (kind, created_at, params_json, metrics_json) VALUES (?, ?, ?, ?)",
@@ -122,11 +125,16 @@ def _newest_run(conn: sqlite3.Connection, kind: str) -> sqlite3.Row | None:
 
 def _hidden_run(conn: sqlite3.Connection, kind: str, run: sqlite3.Row) -> bool:
     # Old reasons may name a seed that has since become hidden. Runs saved before 3.0
-    # carry no stamp, so they count as stale too.
-    return (kind == "everything" and json.loads(run["metrics_json"]).get("cross_media") != 1) or (
-        kind in ("anime", "everything")
-        and json.loads(run["params_json"]).get("anime_visibility") != themes.visibility(conn)
-    )
+    # carry no stamp, so they count as stale too. Film and TV runs are stamped since 5.1.1;
+    # an older one is still shown until the next refresh.
+    if kind == "everything" and json.loads(run["metrics_json"]).get("cross_media") != 1:
+        return True
+    if kind not in NAMES_ANIME:
+        return False
+    stamp = json.loads(run["params_json"]).get("anime_visibility")
+    if stamp is None and kind in ("film", "tv"):
+        return False
+    return stamp != themes.visibility(conn)
 
 
 def withheld(conn: sqlite3.Connection, kind: str) -> bool:

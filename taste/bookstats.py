@@ -89,6 +89,7 @@ class BookStats:
     # The current year on the profile's calendar (its time zone), for marking "so far".
     this_year: str = ""
     hot: HotTakes = field(default_factory=HotTakes)  # furthest from Hardcover, books read
+    compared: int = 0  # how many books vs_hardcover is over
 
 
 @dataclass(frozen=True)
@@ -189,8 +190,8 @@ def load(conn: sqlite3.Connection, span: str = "all", now: datetime | None = Non
     rated = [b for b in unique if b.my_rating]
     both = [b for b in rated if b.average]
     # A reread: read twice in the span, or (in a year) read again after an earlier year.
-    earlier = {b for b, d in every if span != "all" and d and d[:4] < span}
-    reread = {b: n + (b in earlier) for b, n in times.items() if n + (b in earlier) > 1}
+    earlier = Counter(b for b, d in every if span != "all" and d and d[:4] < span)
+    reread = {b: n + earlier[b] for b, n in times.items() if n + earlier[b] > 1}
     most = max(reread.items(), key=lambda kv: (kv[1], -kv[0]), default=None)
 
     per_year: Counter = Counter(d[:4] for _, d in every if d)
@@ -269,6 +270,7 @@ def load(conn: sqlite3.Connection, span: str = "all", now: datetime | None = Non
         top_authors=top,
         this_year=str(activity.today(conn, now).year),
         hot=hottakes.load(conn, "books", [("hardcover_book_id", b.book_id) for b in unique]),
+        compared=len(both),
     )
 
 

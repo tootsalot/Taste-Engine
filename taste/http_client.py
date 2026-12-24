@@ -24,7 +24,12 @@ REQUEST_TIMEOUT_SECONDS = 30
 # cut was no longer a whole match and its first half went out.
 MAX_ERROR_CHARS = 320
 
-_KEY_IN_URL = re.compile(r"(api_key|api_sig|client_id)=[^&\s'\"]+", re.IGNORECASE)
+# The names in raw.SECRET_PARAMS. \b: "status_code=500" is not a sign-in's "code=".
+_KEY_IN_URL = re.compile(
+    r"\b(api_key|api_sig|sk|token|client_id|request_token|access_token|refresh_token|code"
+    r"|code_verifier)=[^&\s'\"]+",
+    re.IGNORECASE,
+)
 
 
 # I import `requests` on first real use, not at the top: it took a good share of the
@@ -292,7 +297,8 @@ class HttpClient:
         raise GaveUpError(
             self._message(f"gave up after {retries} retries, last error: {last_error}"),
             attempts=retries + 1,
-            last_error=last_error,
+            last_error=last_error
+            and ApiError(self._message(str(last_error)), retryable=True, status=last_error.status),
         )
 
 

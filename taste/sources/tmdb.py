@@ -182,10 +182,11 @@ def _pages(
     skipped: list[str] | None = None,
 ) -> tuple[list[tuple[int, dict[str, Any]]], int]:
     """Every page of one account list, each stored raw: ([(raw page id, result)], the
-    list's total_pages). Pages past MAX_PAGES aren't read. A result whose id isn't a
-    number is left out and noted in `skipped`."""
+    list's total_pages, the most any page said: one that says fewer partway ends the read
+    early, and the caller must know the list has more). Pages past MAX_PAGES aren't read. A
+    result whose id isn't a number is left out and noted in `skipped`."""
     found: list[tuple[int, dict[str, Any]]] = []
-    page, total = 1, 1
+    page, total, most = 1, 1, 0
     account = urllib.parse.quote(str(cfg.account_id), safe="")
     while page <= min(total, MAX_PAGES):
         params = {"page": page}
@@ -201,6 +202,7 @@ def _pages(
         # decide what was removed from it.
         if not isinstance(results, list) or type(total) is not int or total < 0:
             raise ApiError(f"TMDB sent an incomplete page of {path}", retryable=False)
+        most = max(most, total)
         with transaction(conn):
             raw_id = store_page(
                 conn,
@@ -215,16 +217,14 @@ def _pages(
             run.pages_fetched += 1
             run.save()
         for result in results:
-            if not isinstance(result, dict) or "id" not in result:
-                continue
-            if opt_id(result["id"]) is None:
+            if not isinstance(result, dict) or opt_id(result.get("id")) is None:
                 if skipped is not None:
                     skipped.append("id")
                 continue
             found.append((raw_id, result))
         out(f"TMDB: {path.replace('/', ' ')}, page {page} of {max(total, 1)}")
         page += 1
-    return found, total
+    return found, most
 
 
 def _listed(conn: sqlite3.Connection, path: str) -> set[Any]:
@@ -371,7 +371,7 @@ def _upsert_rating(
         "AND tmdb_id = ? AND season = 0 AND episode = 0 AND removed_at IS NULL",
         (kind, item["id"]),
     ).fetchone()
-    if created and rated_at is None and existing:
+    if rated_at is None and existing:
         rated_at = existing[0]
     elif existing and rated_at is not None:
         # Changing a rating isn't watching the title again: it keeps the day it was first
@@ -385,7 +385,11 @@ def _upsert_rating(
         "ON CONFLICT (media_type, tmdb_id, season, episode) DO UPDATE SET "
         "title = excluded.title, rating = excluded.rating, rated_at = excluded.rated_at, "
         "last_seen_run_id = excluded.last_seen_run_id, "
-        "last_raw_page_id = excluded.last_raw_page_id, removed_at = NULL",
+        "last_raw_page_id = excluded.last_raw_page_id, "
+        # Rated again after it was removed: a new rating, so its first day is this one.
+        "first_seen_at = CASE WHEN stg_tmdb_account_ratings.removed_at IS NULL "
+        "THEN stg_tmdb_account_ratings.first_seen_at ELSE excluded.first_seen_at END, "
+        "removed_at = NULL",
         (kind, item["id"], _title(item), rating, rated_at, now, run_id, raw_id),
     )
     # Until details arrive, what the list said about the title is enough for core.
@@ -1045,6 +1049,10 @@ def _fetch_recommendations(
         headers=bearer(cfg.read_token),
         checker=check_response,
     )
+    results = response.data.get("results") if isinstance(response.data, dict) else None
+    if not isinstance(results, list):
+        # Read as an empty list, this would drop the saved one and not ask again for a month.
+        raise ApiError("TMDB sent recommendations without a list", retryable=False)
     with transaction(conn):
         raw_id = store_page(
             conn,
@@ -1057,8 +1065,7 @@ def _fetch_recommendations(
             payload=response.data,
         )
         conn.execute(f"DELETE FROM {table} WHERE tmdb_id = ?", (tmdb_id,))
-        results = response.data.get("results") if isinstance(response.data, dict) else []
-        for position, item in enumerate(results if isinstance(results, list) else []):
+        for position, item in enumerate(results):
             if not isinstance(item, dict) or opt_id(item.get("id")) is None:
                 continue
             columns = "tmdb_id, recommended_id, recommended_title, position"

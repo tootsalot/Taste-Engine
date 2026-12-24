@@ -221,6 +221,16 @@ def artist_play_counts(conn: sqlite3.Connection) -> list[int]:
     ]
 
 
+def signed(value: float, places: int = 1) -> str:
+    """A difference with its sign: "+0.3", and "+0.0" (never "-0.0") for one that rounds
+    to nothing."""
+    return f"{round(value, places) + 0.0:+.{places}f}"
+
+
+def _count(n: int, noun: str) -> str:
+    return f"{n:,} {noun}{'' if n == 1 else 's'}"
+
+
 def vs_crowd(
     conn: sqlite3.Connection,
     *,
@@ -233,13 +243,16 @@ def vs_crowd(
     found: list[CrowdNumber] = []
     summary = conn.execute("SELECT * FROM rpt_mal_critic_summary").fetchone()
     if summary and summary["shows_scored"]:
+        lean = "Level with"
+        if round(summary["avg_diff"], 2):
+            lean = f"Points {'below' if summary['avg_diff'] < 0 else 'above'}"
         found.append(
             CrowdNumber(
                 "anime",
                 f"{summary['avg_diff'] + 0.0:+.2f}",
                 f"vs MAL · {summary['shows_scored']:,} shows",
-                f"Points {'below' if summary['avg_diff'] < 0 else 'above'} the MAL community "
-                f"on average. You go lower than MAL on {summary['share_scored_below']:.0%} of "
+                f"{lean} the MAL community on average. You go lower than MAL on "
+                f"{summary['share_scored_below']:.0%} of "
                 f"your scored shows and higher on {summary['share_scored_above']:.0%}. Lower and "
                 "higher compare your score with MAL's average rounded to a whole number, the "
                 "closest score you could give.",
@@ -250,8 +263,8 @@ def vs_crowd(
         found.append(
             CrowdNumber(
                 "screen",
-                f"{screen.film_diff:+.1f}",
-                f"vs TMDB · {screen.films:,} films",
+                signed(screen.film_diff),
+                f"vs TMDB · {_count(screen.films_compared, 'film')}",
                 "Your film ratings against TMDB's average for the same films, out of 10.",
             )
         )
@@ -260,8 +273,8 @@ def vs_crowd(
         found.append(
             CrowdNumber(
                 "books",
-                f"{books.vs_hardcover:+.1f}★",
-                f"vs Hardcover · {books.unique:,} books",
+                f"{signed(books.vs_hardcover)}★",
+                f"vs Hardcover · {_count(books.compared, 'book')}",
                 "Your stars against Hardcover's average for the same books, out of 5.",
             )
         )

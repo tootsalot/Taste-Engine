@@ -13,7 +13,7 @@ from typing import Any
 
 from taste import __version__, core, local_time, sync_report
 from taste.db import TIMESTAMP_FORMAT, transaction, utc_now
-from taste.http_client import ApiError, HttpClient
+from taste.http_client import ApiError, GaveUpError, HttpClient
 from taste.raw import store_page
 from taste.sources.coerce import INT_MAX, INT_MIN, BadRow, RowGuard, lost_most, opt_float, opt_str
 from taste.sync_log import SyncRun
@@ -291,14 +291,17 @@ def sync(
         try:
             pages, complete = _read_library(conn, client, access_token, run, user_id, since, out)
         except ApiError as exc:
-            if since is None or exc.retryable or "expired" in str(exc):
+            # An outage isn't "changes-only isn't supported": a full read would fail too.
+            gave_up = exc.retryable or isinstance(exc, GaveUpError)
+            if since is None or gave_up or "expired" in str(exc):
                 raise
             out(f"Hardcover: no changes-only read ({exc}); reading the whole library")
             since = None
             run.set_mode("full")
             pages, complete = _read_library(conn, client, access_token, run, user_id, None, out)
         if not since and complete:
-            pages += _confirm_missing(conn, client, access_token, run, user_id, out, pages)
+            extra, complete = _confirm_missing(conn, client, access_token, run, user_id, out, pages)
+            pages += extra
         with transaction(conn):
             guard = RowGuard(conn)
             for raw_id, rows in pages:
@@ -404,13 +407,13 @@ def _confirm_missing(
     user_id: int,
     out: Callable[[str], None],
     pages: list[tuple[int, list[dict[str, Any]]]],
-) -> list[tuple[int, list[dict[str, Any]]]]:
+) -> tuple[list[tuple[int, list[dict[str, Any]]]], bool]:
     """The library pages by offset, like MAL (see mal._confirm_missing): a removal between
     two page requests shifts it and can leave a book on neither page. When a read of
     several pages misses books that were in the library, or any read misses most of them,
     it's read again, and the missing books that read does find are kept. Returns them as
-    extra pages."""
-    seen = {row.get("id") for _, rows in pages for row in rows}
+    extra pages, and whether that read reached the last page."""
+    seen = {_int(row.get("id")) for _, rows in pages for row in rows}
     listed = {
         r[0]
         for r in conn.execute(
@@ -419,11 +422,11 @@ def _confirm_missing(
     }
     missing = listed - seen
     if not missing or (len(pages) == 1 and not lost_most(missing, listed)):
-        return []
+        return [], True
     out(f"Hardcover: {len(missing)} books weren't in that read; reading the library again")
-    again, _ = _read_library(conn, client, access_token, run, user_id, None, out)
-    found = [(raw_id, [r for r in rows if r.get("id") in missing]) for raw_id, rows in again]
-    return [(raw_id, rows) for raw_id, rows in found if rows]
+    again, complete = _read_library(conn, client, access_token, run, user_id, None, out)
+    found = [(raw_id, [r for r in rows if _int(r.get("id")) in missing]) for raw_id, rows in again]
+    return [(raw_id, rows) for raw_id, rows in found if rows], complete
 
 
 _USER_BOOK = [

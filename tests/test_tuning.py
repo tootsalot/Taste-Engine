@@ -62,6 +62,11 @@ def test_discovery_and_era_reorder_and_say_so():
     assert newer[0].reasons == ["Moved up because you asked for newer titles."]
     older = tuning.apply("anime", pool, Tuning(era=-1.0, wild="off"), 10)
     assert keys(older) == ["famous", "niche"]
+    # A pick moved down is told what I asked for, not the opposite.
+    assert older[1].reasons == ["Moved down because you asked for older titles."]
+    assert newer[1].reasons == ["Moved down because you asked for newer titles."]
+    known = tuning.apply("anime", pool, Tuning(discovery=-1.0, wild="off"), 10)
+    assert known[1].reasons == ["Moved down because you asked for well-known picks."]
 
 
 def test_filters_block_boost_and_limit():

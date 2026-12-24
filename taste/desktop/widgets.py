@@ -301,11 +301,14 @@ class _Pill(QWidget):
 
     def paintEvent(self, event) -> None:  # noqa: N802 (Qt naming)
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(self.color)
-        radius = self.height() / 2
-        painter.drawRoundedRect(QRectF(self.rect()), radius, radius)
+        try:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(self.color)
+            radius = self.height() / 2
+            painter.drawRoundedRect(QRectF(self.rect()), radius, radius)
+        finally:
+            painter.end()
 
 
 class Segmented(QFrame):
@@ -332,6 +335,7 @@ class Segmented(QFrame):
         self.setProperty("role", "segmented")
         self.pill = _Pill(self, accent)
         self.pill.hide()
+        self._pill_anim = None  # the slide under way
         self._lit: QPushButton | None = (
             None  # the segment whose label is dark (the pill is under it)
         )
@@ -413,7 +417,24 @@ class Segmented(QFrame):
         button = self.group.checkedButton()
         return button.geometry() if button is not None else None
 
+    def _stop_pill(self) -> None:
+        if self._pill_anim is not None:
+            self._pill_anim.stop()
+            self._pill_anim = None
+
+    def clear(self) -> None:
+        """No segment chosen: the pill goes, and every label is light again (the one it was
+        on kept its dark label, unreadable on the dark track)."""
+        self.group.setExclusive(False)  # or the group keeps the lit one on
+        for button in self.buttons.values():
+            button.setChecked(False)
+        self.group.setExclusive(True)
+        self._stop_pill()
+        self.pill.hide()
+        self._light(None)
+
     def _move_pill(self, animate: bool) -> None:
+        self._stop_pill()  # an earlier slide would go on moving it to the old segment
         accent = self.accents.get(self.value())
         if accent is not None:
             self.pill.color = QColor(ACCENTS.get(accent, theme.LILAC))
@@ -438,7 +459,7 @@ class Segmented(QFrame):
             )
             self._light(self._under_pill())
 
-        motion.tween(0.0, 1.0, step, motion.duration(220), owner=self)
+        self._pill_anim = motion.tween(0.0, 1.0, step, motion.duration(220), owner=self)
 
     def resizeEvent(self, event) -> None:  # noqa: N802 (Qt naming)
         super().resizeEvent(event)

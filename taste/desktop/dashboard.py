@@ -708,6 +708,8 @@ class DashboardPage(LazyPage, QWidget):
         sender = self.sender()
         worker = sender if sender is not None else self.worker
         worker.wait()
+        if worker is not self.worker:
+            return  # a newer sync is running: it says when it's done
         self.sync_button.setEnabled(not self.is_blocked())
         # A step that failed (track lengths, artist photos) counts too: the log says what.
         summary = list(getattr(worker, "summary", []))

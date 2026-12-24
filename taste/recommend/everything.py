@@ -352,11 +352,12 @@ def balance(picks: list[Rec], mode: str, prefix: tuple[Rec, ...] = (), order=Non
                 if others:
                     allowed = others
             seen = {rec.kind for rec in result}
+            # Not remaining[0]: the Tune controls can put a pick with less support first.
+            best = max(rec.facts["cross_support"] for rec in remaining)
             reachable = {
                 rec.kind
                 for rec in remaining
-                if rec.kind not in seen
-                and rec.facts["cross_support"] >= remaining[0].facts["cross_support"] - WITHIN_REACH
+                if rec.kind not in seen and rec.facts["cross_support"] >= best - WITHIN_REACH
             }
             if len(result) < 10 and 10 - len(result) <= len(reachable):
                 chosen = next(rec for rec in allowed if rec.kind in reachable)

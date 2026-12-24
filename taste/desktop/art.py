@@ -230,9 +230,9 @@ class ArtTile(QWidget):
             self._deferred = False
             if self.url and self._pixmap is None:
                 self._pixmap = self.loader.pixmap(self.url, self._pixels(), self)
-                if self._pixmap is None and not self._waiting():
-                    self._use_fallback()
-                self.update()
+            if self._pixmap is None and not self._waiting():
+                self._use_fallback()  # no picture of its own, or it can't be had
+            self.update()
 
     def set_size(self, size: QSize) -> None:
         """Show the picture at a new size. The old one is drawn scaled until the new

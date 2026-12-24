@@ -290,4 +290,5 @@ def revoke(client: HttpClient, token: str) -> None:
         form={"token": token, "token_type_hint": "refresh_token", "client_id": CLIENT_ID},
         headers={"User-Agent": USER_AGENT},
         checker=lambda status, data: None,  # best effort; signed out here either way
+        max_retries=0,  # a good answer can have no body, which reads as an error
     )

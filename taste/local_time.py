@@ -13,14 +13,16 @@ from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 from taste import settings
-from taste.db import from_unix
+from taste.db import from_unix, transaction
 
 
 def refresh(conn: sqlite3.Connection) -> int:
     """Bring core_event_local_times up to date. Returns how many rows were (re)computed.
 
     Rows in a different time zone, or whose event time changed, are recomputed.
-    Events without an exact time (date-only MAL events) are skipped.
+    Events without an exact time (date-only MAL events) are skipped. Outside a transaction
+    it opens its own, so two processes never fill in the same event at once, and a reader
+    never sees the old zone's rows gone before the new ones are in.
     """
     tz_name = settings.get(conn, "timezone")
     zone = ZoneInfo(tz_name)  # before anything is deleted: a zone that can't load keeps the rows
@@ -31,19 +33,25 @@ def refresh(conn: sqlite3.Connection) -> int:
         "ON e.event_id = l.event_id "
         "WHERE e.occurred_at_unix IS NULL OR e.occurred_at_unix <> l.occurred_at_unix"
     )
-    if conn.execute(
+    outdated = conn.execute(
         f"SELECT 1 FROM core_event_local_times WHERE tz_name <> ? OR event_id IN ({stale}) LIMIT 1",
         (tz_name,),
-    ).fetchone():
+    ).fetchone()
+    without = (
+        "FROM core_behavior_events e WHERE e.occurred_at_unix IS NOT NULL AND NOT EXISTS ("
+        "  SELECT 1 FROM core_event_local_times l WHERE l.event_id = e.event_id)"
+    )
+    if not conn.in_transaction:
+        if not outdated and not conn.execute(f"SELECT 1 {without} LIMIT 1").fetchone():
+            return 0
+        with transaction(conn):
+            return refresh(conn)
+    if outdated:
         conn.execute(
             f"DELETE FROM core_event_local_times WHERE tz_name <> ? OR event_id IN ({stale})",
             (tz_name,),
         )
-    missing = conn.execute(
-        "SELECT e.event_id, e.occurred_at_unix FROM core_behavior_events e "
-        "WHERE e.occurred_at_unix IS NOT NULL AND NOT EXISTS ("
-        "  SELECT 1 FROM core_event_local_times l WHERE l.event_id = e.event_id)"
-    ).fetchall()
+    missing = conn.execute(f"SELECT e.event_id, e.occurred_at_unix {without}").fetchall()
     if not missing:
         return 0
     rows = []

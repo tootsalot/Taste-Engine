@@ -94,17 +94,21 @@ class Deck(QWidget):
     def set_cards(self, cards: list[QImage], index: int = 0) -> None:
         self.cards = list(cards)
         self.index = min(max(index, 0), max(len(self.cards) - 1, 0))
+        self._stop_slide()  # its next step would move the new cards
         self.offset = self.cam_offset = 0.0
         self.update()
+
+    def _stop_slide(self) -> None:
+        if self._slide is not None:
+            self._slide.stop()
+            self._slide = None
 
     def go(self, index: int) -> bool:
         if not self.cards or not 0 <= index < len(self.cards) or index == self.index:
             return False
         # From where the cards are now: a click mid-slide used to start a second slide
         # from the card's resting place while the first kept running (2.0's jumpy deck).
-        if self._slide is not None:
-            self._slide.stop()
-            self._slide = None
+        self._stop_slide()
         start = float(index - self.index) + self.offset
         view = self.camera_for(self.index) + self.cam_offset  # where the view is now
         self.index = index
@@ -555,10 +559,11 @@ class RecapPage(LazyPage, QWidget):
             # Not while another period's cards are on their way: these would be saved
             # under the wrong name.
             button.setEnabled(count > 0 and not self.waiting)
-        # A save in progress: both Save buttons wait, and the one pressed says so.
+        # A save in progress: both Save buttons wait, and the one pressed says so. Rebuild
+        # waits too: it replaces the same files in the save folder.
         many = self.save_worker is not None and self.save_worker.many
         one = self.save_worker is not None and not many
-        for button in (self.save_button, self.save_all_button):
+        for button in (self.save_button, self.save_all_button, self.rebuild_button):
             if self.saving:
                 button.setEnabled(False)
         self.save_button.setText("Saving…" if one else "Save this card")
@@ -587,6 +592,7 @@ class RecapPage(LazyPage, QWidget):
         if not chosen:
             return None
         ui_state.save(recap_folder=str(Path(chosen)))
+        self.saved_path = None  # Open folder opens the new one, not where the last save went
         self._refresh_folder_line()
         return Path(chosen)
 
@@ -686,7 +692,7 @@ class RecapPage(LazyPage, QWidget):
         """Make the recap again now and keep it in its own folder. Pictures that failed
         earlier are asked for again, and cards of this recap already in the save folder
         are replaced with the new ones (the user's call, 2026-10-19)."""
-        if not self.profile_id:
+        if not self.profile_id or self.saving or not self.ctx.may_start_job(self.profile_id):
             return None
         self.status.setText("Rebuilding…")
         worker = RecapWorker(

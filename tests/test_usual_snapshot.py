@@ -68,6 +68,8 @@ def _captured_run(conn, kind):
         (kind,),
     ).fetchone()
     params = json.loads(row[0])
+    if kind in ("film", "tv"):
+        params.pop("anime_visibility")  # stamped since 5.1.1
     for key in SIGNALS:
         params[key] = {"on": True, "off": False}[params[key]]
     assert {key: params.pop(key) for key in MODEL_SETTINGS} == dict.fromkeys(

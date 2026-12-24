@@ -13,6 +13,7 @@ A view mixes this in, sets `loader` (a function of a connection and the span), a
 from __future__ import annotations
 
 import sqlite3
+import traceback
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
@@ -46,6 +47,7 @@ def read_span(
         finally:
             conn.close()
     except Exception:  # locked, damaged, or a bug: the page keeps what it shows
+        traceback.print_exc()
         return SpanRead(generation, profile_id, None)
 
 

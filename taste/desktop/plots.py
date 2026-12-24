@@ -731,6 +731,8 @@ class AreaChart(_Clickable, QWidget):
             geometry["points"] = [QPointF(plot.center().x(), y_for(values[0]))]
             return geometry
         left, width = plot.left() + self.PAD, plot.width() - 2 * self.PAD
+        if width <= 0:  # narrower than its own margins, before a layout has its width
+            return geometry
         step = width / (n - 1)
         points = [QPointF(left + i * step, y_for(v)) for i, v in enumerate(values)]
         tangents = monotone_tangents([p.y() for p in points], step)
